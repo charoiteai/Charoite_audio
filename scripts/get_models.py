@@ -152,6 +152,23 @@ STT_MODELS = {
 }
 STT_DEFAULT = "sensevoice"
 
+# Детектор речи Silero VAD v6.3 (ONNX, MIT, №1141). Работает на уже стоящем
+# onnxruntime без torch; при наличии models/vad/silero_vad.onnx `audio.vad_backend: auto`
+# переключает и живой хаб, и пересборку с RMS на Silero автоматически.
+VAD_UPSTREAM = "https://github.com/snakers4/silero-vad"
+VAD_MODELS = {
+    "silero-v6.3": Model(
+        url="https://raw.githubusercontent.com/snakers4/silero-vad/v6.3/"
+            "src/silero_vad/data/silero_vad.onnx",
+        sha256="f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31",
+        size_mb=2,
+        note="Silero VAD v6.3 (ONNX, 8/16 кГц): отсекает шум и уведомления в хабе и пересборке",
+        source=VAD_UPSTREAM,
+    ),
+}
+VAD_DEFAULT = "silero-v6.3"
+VAD_MIN_BYTES = 1024 * 1024
+
 # Веса движка Nemotron 3 Diarization (MLX-порт, №474). Ставит их установщик
 # движка (`scripts/install_engine.py nemotron`), а не флаг этого скрипта: веса
 # без окружения с mlx-audio бесполезны. Модель из двух файлов, как sensevoice:
@@ -233,12 +250,19 @@ def stt_target(root: pathlib.Path | None = None) -> pathlib.Path:
     return (root or resolve_root(__file__)) / "models" / "stt" / "sensevoice.onnx"
 
 
+def vad_target(root: pathlib.Path | None = None) -> pathlib.Path:
+    """Путь к весам детектора речи (src/speech_gate.py)."""
+    return (root or resolve_root(__file__)) / "models" / "vad" / "silero_vad.onnx"
+
+
 def diar_target(root: pathlib.Path | None = None) -> pathlib.Path:
     """Путь, по которому модель ищет демон (src/daemon.py)."""
     return (root or resolve_root(__file__)) / "models" / "diar" / "embedding.onnx"
 
 
-def check(path: pathlib.Path, min_bytes: int = MIN_BYTES) -> str | None:
+def check(path: pathlib.Path, min_bytes: int = MIN_BYTES, *,
+          what: str = "модели диаризации",
+          fix: str | None = None) -> str | None:
     """Что не так с этим файлом. None — модель на месте и похожа на себя.
 
     Проверка нарочно дешёвая и офлайновая: существование, размер, ONNX-магия.
@@ -249,11 +273,12 @@ def check(path: pathlib.Path, min_bytes: int = MIN_BYTES) -> str | None:
     файл там, где ждали модель, это «модели нет в рабочем виде», а не исключение
     наружу. `--plan` зовёт `check` для набора голосов и обязан выдать одну строку
     JSON, а не `{"error": …}` с кодом 1."""
-    fix = ("поставить: .venv/bin/python scripts/get_models.py --diar "
-           "(модели: --list)")
+    if fix is None:
+        fix = ("поставить: .venv/bin/python scripts/get_models.py --diar "
+               "(модели: --list)")
     try:
         if not path.exists():
-            return f"модели диаризации нет ({path}) — {fix}"
+            return f"{what} нет ({path}) — {fix}"
         # Сначала «это вообще ONNX?», потом «целиком ли скачалось»: HTML-страница
         # логина весит килобайты, и жаловаться на её размер — путать причину.
         with path.open("rb") as f:
@@ -410,7 +435,8 @@ def _part_source(part: pathlib.Path, url: str, sha256: str) -> None:
 
 
 def download(url: str, dest: pathlib.Path, expect_mb: int, onnx: bool = True,
-             sha256: str = "") -> None:
+             sha256: str = "", *, what: str = "модели диаризации",
+             fix: str | None = None) -> None:
     """Скачать модель. Печатает адрес ДО соединения — это единственный выход в сеть.
 
     `onnx=False` — для файлов-спутников вроде `tokens.txt`: они текстовые, и
@@ -432,11 +458,13 @@ def download(url: str, dest: pathlib.Path, expect_mb: int, onnx: bool = True,
             _part_source(part, url, sha256)
         except OSError as e:
             raise SystemExit(f"не подготовить загрузку {part}: {e}") from None
-        _download_locked(url, dest, part, expect_mb, onnx, sha256)
+        _download_locked(url, dest, part, expect_mb, onnx, sha256,
+                         what=what, fix=fix)
 
 
 def _download_locked(url: str, dest: pathlib.Path, part: pathlib.Path, expect_mb: int,
-                     onnx: bool, sha256: str) -> None:
+                     onnx: bool, sha256: str, *, what: str = "модели диаризации",
+                     fix: str | None = None) -> None:
     """Тело загрузки: зовётся только из `download`, под замком цели."""
     import tarfile
 
@@ -531,7 +559,7 @@ def _download_locked(url: str, dest: pathlib.Path, part: pathlib.Path, expect_mb
     # «вина среды или файла» по классу не различается — битый bz2 тоже `OSError`
     # (выход №643, out3). Цена — повтор после нехватки места качает заново.
     try:
-        _publish(url, dest, part, expect_mb, onnx, sha256)
+        _publish(url, dest, part, expect_mb, onnx, sha256, what=what, fix=fix)
     except (OSError, EOFError, tarfile.TarError, SystemExit) as e:
         _drop_part(part)
         if isinstance(e, SystemExit):
@@ -552,7 +580,8 @@ def _drop_part(part: pathlib.Path) -> None:
 
 
 def _publish(url: str, dest: pathlib.Path, part: pathlib.Path, expect_mb: int,
-             onnx: bool, sha256: str) -> None:
+             onnx: bool, sha256: str, *, what: str = "модели диаризации",
+             fix: str | None = None) -> None:
     """Сверить скачанный `.part` и положить его на место цели."""
     if sha256:
         got = _digest(part)
@@ -571,12 +600,13 @@ def _publish(url: str, dest: pathlib.Path, part: pathlib.Path, expect_mb: int,
     if url.endswith(_ARCHIVES):
         _extract_onnx(part, dest)
         part.unlink(missing_ok=True)
-        problem = check(dest, min_bytes=1024 * 1024)
+        problem = check(dest, min_bytes=1024 * 1024, what=what, fix=fix)
         if problem:
             dest.unlink(missing_ok=True)
             raise SystemExit(f"распакованная модель не годится: {problem}")
     elif onnx:
-        problem = check(part, min_bytes=max(1, expect_mb // 2) * 1024 * 1024)
+        problem = check(part, min_bytes=max(1, expect_mb // 2) * 1024 * 1024,
+                        what=what, fix=fix)
         if problem:
             part.unlink(missing_ok=True)
             raise SystemExit(f"скачанный файл не годится: {problem}")
@@ -601,12 +631,17 @@ def list_models() -> None:
     for key, m in STT_MODELS.items():
         mark = " (по умолчанию)" if key == STT_DEFAULT else ""
         print(f"  {key}{mark}\n    {m.size_mb} МБ · {m.note}\n    {m.url}")
-    print(f"\nUpstream: {UPSTREAM}, {SEG_UPSTREAM} и {STT_UPSTREAM}. "
+    print("\nМодели детекции речи (VAD):\n")
+    for key, m in VAD_MODELS.items():
+        mark = " (по умолчанию)" if key == VAD_DEFAULT else ""
+        print(f"  {key}{mark}\n    {m.size_mb} МБ · {m.note}\n    {m.url}")
+    print(f"\nUpstream: {UPSTREAM}, {SEG_UPSTREAM}, {STT_UPSTREAM} и {VAD_UPSTREAM}. "
           "Лицензии моделей принимаете вы.")
     print("Поставить: .venv/bin/python scripts/get_models.py --diar [--model КЛЮЧ]"
           "  (эмбеддинги и сегментация; с --url или --dest — только эмбеддинги)")
     print("           .venv/bin/python scripts/get_models.py --segmentation")
     print("           .venv/bin/python scripts/get_models.py --stt sensevoice")
+    print("           .venv/bin/python scripts/get_models.py --vad")
 
 
 # Распакованная сегментация весит около шести мегабайт. Порог ниже, чем у
@@ -642,7 +677,31 @@ def _chosen_targets(args: argparse.Namespace) -> list[str]:
         chosen.append("--segmentation")
     if args.diar:
         chosen.append("--diar")
+    if args.vad:
+        chosen.append("--vad")
     return chosen
+
+
+def _install_vad(args: argparse.Namespace) -> int:
+    """Модель детекции речи (Silero VAD v6.3). В `--check` — 1 при проблеме."""
+    vad_dest = args.dest or vad_target()
+    vad_fix = "поставить: .venv/bin/python scripts/get_models.py --vad"
+    vad_problem = check(vad_dest, min_bytes=VAD_MIN_BYTES,
+                        what="модели VAD", fix=vad_fix)
+    if args.check:
+        print(vad_problem or f"модель VAD на месте: {vad_dest}")
+        return 1 if vad_problem else 0
+    if vad_problem:
+        print(vad_problem.split(" — ")[0])
+        vad = VAD_MODELS[args.vad]
+        download(args.url or vad.url, vad_dest, vad.size_mb,
+                 sha256="" if args.url else vad.sha256,
+                 what="модели VAD", fix=vad_fix)
+        print("Silero VAD включится автоматически при следующем старте "
+              "(audio.vad_backend по умолчанию auto)")
+    else:
+        print(f"модель VAD уже стоит: {vad_dest}")
+    return 0
 
 
 def _install_stt(args: argparse.Namespace) -> int:
@@ -761,6 +820,8 @@ def main() -> int:
                     help="модель сегментации речи (нужна полной диаризации sherpa-onnx)")
     ap.add_argument("--stt", nargs="?", const=STT_DEFAULT, choices=sorted(STT_MODELS),
                     help="модель распознавания речи (sensevoice — китайский и ещё 4 языка)")
+    ap.add_argument("--vad", nargs="?", const=VAD_DEFAULT, choices=sorted(VAD_MODELS),
+                    help="модель детекции речи (Silero VAD v6.3 ONNX для хаба и пересборки)")
     ap.add_argument("--model", default=DEFAULT, choices=sorted(MODELS),
                     help=f"какую модель брать (по умолчанию {DEFAULT})")
     ap.add_argument("--url", default=None,
@@ -775,7 +836,7 @@ def main() -> int:
     if args.list:
         list_models()
         return 0
-    if not args.diar and not args.segmentation and not args.stt:
+    if not args.diar and not args.segmentation and not args.stt and not args.vad:
         ap.print_help()
         return 0
 
@@ -783,7 +844,7 @@ def main() -> int:
     chosen = _chosen_targets(args)
     if _custom_target(args) and len(chosen) > 1:
         ap.error("один --url или --dest нельзя делить между несколькими моделями "
-                 "(--stt, --segmentation, --diar): один файл лёг бы во все места")
+                 "(--stt, --segmentation, --diar, --vad): один файл лёг бы во все места")
 
     # `--diar` без своего адреса и пути — набор из двух файлов. С `--segmentation`
     # сегментация всё равно ставится и проверяется один раз.
@@ -796,8 +857,9 @@ def main() -> int:
     else:
         rc_diar = 0
     rc_seg = _install_segmentation(args) if args.segmentation and not bundle else 0
+    rc_vad = _install_vad(args) if args.vad else 0
     if args.check:
-        return 1 if rc_stt or rc_diar or rc_seg else 0
+        return 1 if rc_stt or rc_diar or rc_seg or rc_vad else 0
     return 1 if rc_diar else 0
 
 
