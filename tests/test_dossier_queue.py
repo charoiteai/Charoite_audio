@@ -58,9 +58,12 @@ class _Clock:
 
 
 @pytest.fixture
-def nd(monkeypatch):
+def nd(monkeypatch, tmp_path):
     mod = _script()
     clock = _Clock()
+    prev_root = mod.charoite_paths.resolve_root(mod.charoite_paths.__file__)
+    data_root = tmp_path / "nd_data_root"
+    mod.charoite_paths.use_data_root(data_root, replace=True)
     # потолок ночи разработчика или CI не протекает в тесты бюджета (выход out1 №749, Haiku M3)
     monkeypatch.delenv(mod.live_gate.NIGHTLY_UNTIL_ENV, raising=False)
     monkeypatch.setattr(mod, "clock", clock)
@@ -75,7 +78,10 @@ def nd(monkeypatch):
 
     monkeypatch.setattr(mod, "generate", generate)
     mod.fake_clock = clock
-    return mod
+    try:
+        yield mod
+    finally:
+        mod.charoite_paths.use_data_root(prev_root, replace=True)
 
 
 def _cand(nd, g, theme, cls, built="", size=1):

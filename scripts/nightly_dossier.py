@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import math
 import pathlib
@@ -186,6 +187,40 @@ def generator_label(c: dict) -> str:
         return ""
 
 
+def _quarantine_signature(action: str, c: dict, gen: str) -> str:
+    """Контракт входа ветки (`add` / `rebuild`) для карантина, без падения на минимальном конфиге."""
+    if action != "add" and gen:
+        return gen
+    model = (c.get("llm") or {}).get("model")
+    if not model:
+        return ""
+    try:
+        local = dossier_incremental.local_config(c)
+        window = _generator_window(local, dossier_incremental.MIN_AUTO_CONTEXT)
+        if action == "add":
+            return dossier_incremental.incremental_input(str(model), window)
+        return dossier.generator_input(str(model), window)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _topic_input_key(action: str, members: list[str], files: dict,
+                     loaded: dossier.DossierLoad, decision: dossier.Plan, sig: str) -> str:
+    """Хеш входов темы (содержимое источников, байты досье, план, контракт ветки)."""
+    if not sig:
+        return ""
+    member_hashes = [(m, files[m].get("sha256", "")) for m in sorted(members)]
+    loaded_hash = hashlib.sha256(loaded.raw).hexdigest() if loaded.raw is not None else ""
+    payload = json.dumps([action, sig, loaded_hash, member_hashes, sorted(decision.new)],
+                         ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def is_mass_refusal(attempts: int, refusals: int) -> bool:
+    """Единый порог массового отказа для кода возврата 2 и запрета записи новых отказов в карантин."""
+    return refusals >= max(3, attempts // 10)
+
+
 LOCK_WAIT = 5 * 60          # дольше держит только зависший сосед
 
 
@@ -243,9 +278,15 @@ class _GraphRun:
         self.changed = self.broken_manual = 0
         self.labeled = 0          # метка в теле при тех же источниках — эту ночь не трогаем
         self.revised = 0          # тело правила облачная ревизия (`ревизия:` в шапке) — не пересобираем
+        self.quarantined = 0      # в карантине после повторных отказов на тех же входах (№1137)
         # без изменений, но тело собрано другим генератором / до метки `вход:` —
         # подмножество `unchanged`, их пересоберёт только `--full` (№842)
         self.other_input = self.no_input = 0
+        self.graph_key = ""
+        self.quarantine_entries: dict[str, dict] = {}
+        self.quarantine_sigs: dict[str, str] = {}
+        self.quarantine_clears: set[str] = set()
+        self.quarantine_failures: dict[str, tuple[str, str, str]] = {}
 
     def keep(self, theme: str, members: list[str], loaded: dossier.DossierLoad, fp: str) -> None:
         """Неприменённая пересборка оставляет прежнее досье в индексе."""
@@ -291,6 +332,7 @@ class _GraphRun:
                 "правки_повреждены": self.broken_manual, "досье_изменилось": self.changed,
                 "метка_в_теле": self.labeled,
                 "ревизия": self.revised,
+                "карантин": self.quarantined,
                 "индекс_не_обновлён": self.index_failed,
                 "другой_вход": self.other_input, "без_входа": self.no_input}
 
@@ -300,7 +342,7 @@ class _GraphRun:
                   f"сверх лимита {self.over_limit}, граф занят {self.locked}, "
                   f"не успели за ночь {self.late}, правки автора повреждены {self.broken_manual}, "
                   f"досье изменилось {self.changed}, метка в теле {self.labeled}, "
-                  f"ревизия {self.revised}")
+                  f"ревизия {self.revised}, карантин {self.quarantined}")
         if self.gen and (self.other_input or self.no_input):
             print(f"  {self.graph.name}: без изменений, но собраны другим генератором {self.other_input}, "
                   f"без метки `вход:` {self.no_input} — ночь их не пересобирает (метка, не триггер)")
@@ -321,7 +363,9 @@ def _graph_snapshot(graph: pathlib.Path, wait: float = LOCK_WAIT):
 
 
 def _scan(graph: pathlib.Path, full: bool, today: str, stamp: str,
-          gen: str = "") -> tuple[_GraphRun, list[Candidate]]:
+          gen: str = "", *, quarantine_entries: dict[str, dict] | None = None,
+          quarantine_sigs: dict[str, str] | None = None,
+          now: float | None = None) -> tuple[_GraphRun, list[Candidate]]:
     addresses = graphs.mutation_addresses(graph, root=_root())
     snapshot = dossier.scan_snapshot(graph, schema=CHAROITE, strict=True)
     addresses.revalidate()
@@ -329,7 +373,12 @@ def _scan(graph: pathlib.Path, full: bool, today: str, stamp: str,
     cl = dossier.clusters(files, backlinks, schema=CHAROITE) if files else {}
     g = _GraphRun(graph, files, cl, today, stamp, gen)
     g.snapshot, g.addresses, g.full = snapshot, addresses, full
+    g.graph_key = graphs.quarantine_graph_key(addresses.graph)
+    g.quarantine_entries = {} if quarantine_entries is None else quarantine_entries
+    g.quarantine_sigs = {} if quarantine_sigs is None else quarantine_sigs
+    now_ts = wall_clock() if now is None else now
     found = []
+    active_inputs: dict[str, str] = {}
     for theme, members in cl.items():
         path = g.folder / f"{theme}.md"
         fp = dossier.fingerprint(members, files)
@@ -340,8 +389,21 @@ def _scan(graph: pathlib.Path, full: bool, today: str, stamp: str,
         if decision.action in ("skip", "hold"):
             _record_plan(g, theme, loaded, decision)
             continue
+        if not full and g.quarantine_entries:
+            sig = g.quarantine_sigs.get(decision.action, "")
+            ik = _topic_input_key(decision.action, members, files, loaded, decision, sig)
+            tk = graphs.quarantine_topic_key(g.graph_key, theme)
+            active_inputs[tk] = ik
+            if graphs.is_dossier_quarantined(g.quarantine_entries, tk, ik, now=now_ts):
+                g.skipped += 1
+                g.quarantined += 1
+                print(f"  ⏭ {g.graph.name} · {theme}: карантин — повторные отказы на тех же источниках (снять: --full)")
+                continue
         cls = NEW if decision.reason == "new" else SAME if decision.reason == "forced" else CHANGED
         found.append(Candidate(g, theme, members, fp, cls, _собрано(loaded), loaded, safe_write.stat_snapshot(path)))
+    if not full and g.quarantine_entries:
+        g.quarantine_clears |= graphs.reconcile_graph_quarantine(
+            g.quarantine_entries, g.graph_key, active_inputs)
     g.pending = len(found)
     return g, found
 
@@ -448,7 +510,7 @@ def _append_result(loaded: dossier.DossierLoad, body: str | None, accepted: list
     """Change only the body, append source citations, then stamp committed inputs."""
     if accepted and (not isinstance(body, str) or not body.strip()):
         telemetry.detail(telemetry.Detail.RENDER_INVALID)
-        raise dossier_incremental.Refused("invalid rendered append")
+        raise dossier_incremental.Refused("invalid rendered append", detail=telemetry.Detail.RENDER_INVALID)
     text = loaded.replace_body(body) if body is not None else loaded.raw.decode("utf-8")
     if accepted:
         parsed = dossier.DossierLoad("ok", text).parsed
@@ -484,12 +546,15 @@ def _append_result(loaded: dossier.DossierLoad, body: str | None, accepted: list
     candidate = dossier.DossierLoad("ok", text)
     if not candidate.parsed.complete or candidate.refusal("review"):
         telemetry.detail(telemetry.Detail.RENDER_INVALID)
-        raise dossier_incremental.Refused(candidate.parsed.reason or "invalid rendered append")
+        raise dossier_incremental.Refused(
+            candidate.parsed.reason or "invalid rendered append",
+            detail=telemetry.Detail.RENDER_INVALID,
+        )
     before_manual = next(s for s in loaded.parsed.sections if s.title == "Правки автора")
     after_manual = next(s for s in candidate.parsed.sections if s.title == "Правки автора")
     if (loaded.text or "")[before_manual.content:] != candidate.text[after_manual.content:]:
         telemetry.detail(telemetry.Detail.RENDER_INVALID)
-        raise dossier_incremental.Refused("author payload changed")
+        raise dossier_incremental.Refused("author payload changed", detail=telemetry.Detail.RENDER_INVALID)
     return text
 
 
@@ -528,6 +593,50 @@ def _append_sequential(theme: str, loaded: dossier.DossierLoad, accepted: list[s
     return body
 
 
+_QUARANTINABLE_DETAILS: frozenset[telemetry.Detail] = frozenset({
+    telemetry.Detail.RELEVANCE_INCOMPLETE,
+    telemetry.Detail.RELEVANCE_UNCERTAIN,
+    telemetry.Detail.RELEVANCE_QUOTE_EMPTY,
+    telemetry.Detail.RELEVANCE_QUOTE_MISSING,
+    telemetry.Detail.LEDGER_MALFORMED,
+    telemetry.Detail.LEDGER_SOURCE,
+    telemetry.Detail.LEDGER_PLACEMENT,
+    telemetry.Detail.SECTIONS_INVALID,
+    telemetry.Detail.SPEAKER_LABELS,
+    telemetry.Detail.LINKS_LOST,
+    telemetry.Detail.SOURCE_UNATTRIBUTED,
+    telemetry.Detail.CONSERVATION_LOST,
+    telemetry.Detail.MARKUP_CHANGED,
+    telemetry.Detail.SEMANTIC_REJECTED,
+    telemetry.Detail.SEMANTIC_QUOTE_RETRY_REJECTED,
+    telemetry.Detail.SEMANTIC_CONSERVED_FALSE,
+    telemetry.Detail.SEMANTIC_CORRECTIONS_INVALID,
+    telemetry.Detail.SEMANTIC_SUPPORTED_FALSE,
+    telemetry.Detail.SEMANTIC_UNCERTAIN,
+    telemetry.Detail.CLAIM_NOT_RELEVANT,
+    telemetry.Detail.CLAIM_NOT_SUPPORTED,
+    telemetry.Detail.CLAIM_MALFORMED,
+    telemetry.Detail.CLAIM_QUOTE_MISSING,
+    telemetry.Detail.CLAIM_QUOTE_AMBIGUOUS,
+    telemetry.Detail.CLAIM_SPAN_MISSING,
+    telemetry.Detail.CLAIM_UNCOVERED,
+    telemetry.Detail.CLAIM_SOURCE_MISSING,
+    telemetry.Detail.AUDIT_SUPPORT_REJECTED,
+    telemetry.Detail.AUDIT_TOPIC_REJECTED,
+    telemetry.Detail.RENDER_INVALID,
+    telemetry.Detail.FORMAT_REFUSED,
+})
+
+
+def _refusal_detail(exc: dossier_incremental.Refused) -> telemetry.Detail | None:
+    """Закрытый код отказа напрямую из Refused, без обратного чтения dossier_telemetry."""
+    if exc.detail is not None:
+        return exc.detail
+    if exc.reason == telemetry.Reason.CONTEXT:
+        return telemetry.Detail.CONTEXT_BUDGET
+    return telemetry.detail_for_message(str(exc))
+
+
 def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT) -> float | None:
     """Собрать одну тему. Возвращает секунды генерации — цену темы для
     `need`, без ожидания замка; None — модель не звали. Собрана ли тема —
@@ -536,12 +645,14 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT) -> float | Non
     g, theme, members, fp = cand.g, cand.theme, cand.members, cand.fp
     path = g.folder / f"{theme}.md"
     loaded = cand.loaded
+    reloaded = False
     if safe_write.stat_snapshot(path) != cand.mtime:
         # Досье правили после скана (автор в Obsidian): снимок устарел, иначе
         # сверка после генерации выбросит её как «изменилось за время
         # генерации» (вход in3 №621, DS M2).
         loaded = g.reads.reload(path)
         g.keep(theme, members, loaded, fp)
+        reloaded = True
     decision = dossier.plan(loaded, members, g.snapshot, schema=CHAROITE,
                             on_disk=False, force=g.full)
     if decision.action in ("skip", "hold"):
@@ -550,6 +661,15 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT) -> float | Non
             telemetry.refusal(telemetry.Reason.INPUT)
         _record_plan(g, theme, loaded, decision)
         return None
+    topic_key = graphs.quarantine_topic_key(g.graph_key, theme) if g.graph_key else ""
+    sig = g.quarantine_sigs.get(decision.action, "")
+    input_key = _topic_input_key(decision.action, members, g.files, loaded, decision, sig)
+    if reloaded and not g.full and topic_key and g.quarantine_entries:
+        if graphs.is_dossier_quarantined(g.quarantine_entries, topic_key, input_key, now=wall_clock()):
+            g.skipped += 1
+            g.quarantined += 1
+            print(f"  ⏭ {g.graph.name} · {theme}: карантин — повторные отказы на тех же источниках (снять: --full)")
+            return None
     if decision.action == "add":
         why = loaded.refusal("edit")
         allowed, author_payload, failures = not why, None, int(bool(why))
@@ -577,13 +697,16 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT) -> float | Non
                 with telemetry.stage(telemetry.Stage.SOURCE_RELEVANCE):
                     relevant = dossier_incremental.source_relevance(theme, loaded, name, g.files[name], c)
                     if type(relevant) is not bool:
-                        raise dossier_incremental.Refused("source relevance did not return a literal boolean")
+                        raise dossier_incremental.Refused(
+                            "source relevance did not return a literal boolean",
+                            detail=telemetry.Detail.RELEVANCE_INCOMPLETE,
+                        )
                 (accepted if relevant else rejected).append(name)
             if accepted:
                 try:
                     body = dossier_incremental.append(theme, loaded, accepted, g.files, c)
                 except dossier_incremental.Refused as exc:
-                    exc_detail = exc.detail or telemetry.detail_for_message(str(exc))
+                    exc_detail = _refusal_detail(exc)
                     can_split = (
                         exc.reason == telemetry.Reason.CONTEXT
                         or exc_detail in _SPLITTABLE_DETAILS
@@ -601,6 +724,9 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT) -> float | Non
                 if e.detail is not None:
                     telemetry.detail(e.detail)
                 telemetry.record_refusal_message(str(e))
+                q_detail = _refusal_detail(e)
+                if q_detail in _QUARANTINABLE_DETAILS and topic_key and input_key:
+                    g.quarantine_failures[topic_key] = (g.graph_key, input_key, q_detail.value)
             telemetry.request_refusal(telemetry.Reason.VALIDATION if isinstance(e, dossier_incremental.Refused)
                                       else telemetry.exception_reason(e))
             print(f"  ✗ {theme}: добавка не принята ({type(e).__name__}: {e}) — источники остаются для повтора")
@@ -608,15 +734,23 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT) -> float | Non
             return clock() - g0
     else:
         supplied = dossier.prompt_members(members, g.files)
+        last_rebuild_detail: telemetry.Detail | None = None
         for temperature in dossier.GEN_TEMPERATURES:
             telemetry.begin_attempt()
+            last_rebuild_detail = None
             try:
                 with telemetry.stage(telemetry.Stage.REBUILD):
                     raw_body = generate(theme, supplied, g.files, c, temperature=temperature, fell_back=fell_back)
                     body = "" if dossier.DossierLoad("ok", raw_body).parsed.protected else graph_names.unlabel_speakers(
                         dossier.trim_to_format(raw_body))
             except Exception as e:  # noqa: BLE001
-                telemetry.request_refusal(telemetry.exception_reason(e))
+                if isinstance(e, dossier_incremental.Refused):
+                    q_detail = _refusal_detail(e)
+                    if q_detail in _QUARANTINABLE_DETAILS:
+                        last_rebuild_detail = q_detail
+                    telemetry.request_refusal(e.reason or telemetry.Reason.VALIDATION)
+                else:
+                    telemetry.request_refusal(telemetry.exception_reason(e))
                 print(f"  ⚠️ {theme}: сборка не завершена ({type(e).__name__}: {e})")
                 body = ""
                 break
@@ -632,6 +766,8 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT) -> float | Non
             candidate = dossier.DossierLoad("ok", text)
             if dossier.looks_valid(body) and candidate.parsed.complete and not candidate.refusal("rebuild"):
                 break
+            if raw_body:
+                last_rebuild_detail = telemetry.Detail.FORMAT_REFUSED
             with telemetry.stage(telemetry.Stage.REBUILD):
                 telemetry.refusal(telemetry.Reason.FORMAT if raw_body else telemetry.Reason.EMPTY)
                 telemetry.detail(telemetry.Detail.FORMAT_REFUSED if raw_body else telemetry.Detail.EMPTY_REPLY)
@@ -642,6 +778,8 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT) -> float | Non
         # осталась без разбора. Раньше он не считался, ночь при
         # «Принято, что дальше?» на всех темах выходила с кодом 0 и
         # статусом «ok» (аудит 17.08). Прежнее досье в индексе остаётся.
+        if last_rebuild_detail in _QUARANTINABLE_DETAILS and topic_key and input_key:
+            g.quarantine_failures[topic_key] = (g.graph_key, input_key, last_rebuild_detail.value)
         g.отказы += 1
         return clock() - g0
     gen_s = clock() - g0
@@ -728,6 +866,9 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT) -> float | Non
             g.keep(theme, members, dossier.load_dossier(path), fp)
             return gen_s
     g.built += 1
+    if topic_key:
+        g.quarantine_clears.add(topic_key)
+        g.quarantine_failures.pop(topic_key, None)
     if copy is not None:
         print(f"  копия прежнего досье: {CHAROITE.dossier_dir}/.backup/{g.stamp}/")
     print(f"  ✓ {g.graph.name} · {theme}: {len(members)} источников, {len(body)} зн., {gen_s:.0f}с")
@@ -869,6 +1010,12 @@ def run_all(paths: list[pathlib.Path], c: dict, *, full: bool, dry: bool,
     out = RunResult()
     with out.telemetry.activate(on_emit=on_telemetry):
         gen = generator_label(c)
+        run_now = wall_clock()
+        quarantine_sigs = {
+            "add": _quarantine_signature("add", c, gen),
+            "rebuild": _quarantine_signature("rebuild", c, gen),
+        }
+        quarantine_entries = {} if full else graphs.read_dossier_quarantine(_root(), now=run_now)
         candidates: list[Candidate] = []
         original_error = False
         try:
@@ -877,12 +1024,14 @@ def run_all(paths: list[pathlib.Path], c: dict, *, full: bool, dry: bool,
                 # графы до сломанного, а общий скан без этой границы отменял бы
                 # работу всех (выход out1 №621, Sonnet I1, DS I1).
                 try:
-                    g, found = _scan(path, full, today, stamp, gen)
+                    g, found = _scan(path, full, today, stamp, gen,
+                                     quarantine_entries=quarantine_entries,
+                                     quarantine_sigs=quarantine_sigs, now=run_now)
                 except Exception as e:  # noqa: BLE001
                     print(f"⚠️ скан {path.name} не удался ({type(e).__name__}: {e}) — граф пропущен")
                     out.scan_failed.append(path.name)
                     continue
-                out.telemetry.scanned(topics=len(g.cl), refused=g.отказы)
+                out.telemetry.scanned(topics=len(g.cl), refused=g.отказы, quarantined=g.quarantined)
                 out.graphs.append(g)
                 candidates += found
                 print(f"скан {path.name}: тем {len(g.cl)}, к сборке {len(found)}")
@@ -902,9 +1051,20 @@ def run_all(paths: list[pathlib.Path], c: dict, *, full: bool, dry: bool,
                         g.index_failed = True
                         if not original_error:
                             raise
+                if not dry:
+                    clears: set[str] = set()
+                    for g in out.graphs:
+                        clears |= g.quarantine_clears
+                    total_refusals = sum(g.отказы for g in out.graphs)
+                    failures: dict[str, tuple[str, str, str]] = {}
+                    if not full and not original_error and not is_mass_refusal(out.attempts, total_refusals):
+                        for g in out.graphs:
+                            failures.update(g.quarantine_failures)
+                    graphs.commit_dossier_quarantine(_root(), clears, failures, now=wall_clock())
             finally:
                 out.telemetry.scan_failed = len(out.scan_failed)
                 out.telemetry.index_failed = sum(g.index_failed for g in out.graphs)
+                out.telemetry.quarantined_topics = sum(g.quarantined for g in out.graphs)
     return out
 
 
@@ -1019,7 +1179,7 @@ def main() -> int:
     # (вход in3 №621, Sonnet I1).
     if result.scan_failed:   # до порога: код 2 не прячет пропавший граф (выход out2 №621)
         print(f"⚠️ скан не удался: {', '.join(result.scan_failed)}")
-    if отказов >= max(3, попыток // 10):
+    if is_mass_refusal(попыток, отказов):
         return 4 if result.scan_failed else 2   # 4 — и то и другое (выход out3 №621)
     return 1 if result.scan_failed or any(g.index_failed for g in result.graphs) else 0
 

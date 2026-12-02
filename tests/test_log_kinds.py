@@ -110,7 +110,8 @@ def _kind(entry: cp.LogKind) -> str:
 
 # Имена, которые живут в logs/ рядом с журналами и под ретеншн попадать не должны.
 NOT_SWEPT = ["graph_doctor.json", "graph_feed.json", "graph_feed_base.json", "daemon.lock", "rebuild.lock", "mutation.lock",
-             "nightly.json", "dossier_telemetry.json", f"rebuild-{STEM}.pid", "lexicon_candidates.md",
+             "nightly.json", "dossier_telemetry.json", "dossier_quarantine.json", "dossier_quarantine.lock",
+             f"rebuild-{STEM}.pid", "lexicon_candidates.md",
              "tasks_control.log", "task_reviser.log", "task_reviser_state.json", "task_reviser.lock",
              "model_calls-2026-09-29.jsonl"]   # журнал вызовов модели только дописывается, ретеншн его не трогает (№807)
 
@@ -169,8 +170,12 @@ def test_retention_sweeps_every_kind_of_the_registry(tmp_path):
     fresh = cp.meeting_log(tmp_path, "retry", stem="2026-09-29_120000")
     fresh.write_text("сегодня", encoding="utf-8")
 
+    prev_root = cp.resolve_root(cp.__file__)
     cp.use_data_root(tmp_path, replace=True)
-    d._prune_graph_logs({"audio": {"record_keep_days": 2}})
+    try:
+        d._prune_graph_logs({"audio": {"record_keep_days": 2}})
+    finally:
+        cp.use_data_root(prev_root, replace=True)
 
     assert [f.name for f in old if f.exists()] == []
     assert [f.name for f in kept if not f.exists()] == []

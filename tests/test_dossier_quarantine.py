@@ -1,0 +1,395 @@
+"""Tests for nightly dossier refusal quarantine (#1137)."""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import pathlib
+import stat
+import sys
+
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+
+import charoite_paths  # noqa: E402
+import dossier_incremental  # noqa: E402
+import dossier_telemetry as telemetry  # noqa: E402
+import graphs  # noqa: E402
+from charoite_graph import dossier  # noqa: E402
+from charoite_schema import CHAROITE  # noqa: E402
+
+
+def _load_script(name: str):
+    path = ROOT / "scripts" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+GOOD_BODY = (
+    "## Сейчас\n"
+    "[[Встречи/2026-08-01_1000]] — Обслуживание контура идёт по графику.\n\n"
+    "## Как пришли\n—\n\n## Решено\n—\n\n## Открыто\n—\n\n## Кто в теме\n—"
+)
+
+CFG = {"llm": {"engine": "ollama", "model": "synthetic-local:35b", "num_ctx": 8192}, "sufler": {}}
+
+
+def _make_graph(tmp_path: pathlib.Path, theme: str = "Шлюз данных", *, with_dossier: bool = True,
+                new_meeting: str = "2026-08-02_1000") -> pathlib.Path:
+    g = tmp_path / "VaultGraph"
+    for d in ("Ядра", "Встречи", "Встречи-архив", CHAROITE.dossier_dir):
+        (g / d).mkdir(parents=True, exist_ok=True)
+    (g / "Ядра" / f"{theme}.md").write_text(f"# {theme}\nОписание темы.\n", encoding="utf-8")
+    (g / "Встречи" / "2026-08-01_1000.md").write_text(
+        f"# Встреча 1\nУпоминание [[Ядра/{theme}]].\n", encoding="utf-8")
+    (g / "Встречи" / f"{new_meeting}.md").write_text(
+        f"# Встреча 2\nОбновление по [[Ядра/{theme}]]: проверка канала.\n", encoding="utf-8")
+    arch = g / "Встречи-архив" / "2026-08-02 10-00 — Обзор"
+    arch.mkdir(parents=True, exist_ok=True)
+    (arch / "Саммари.md").write_text("# Саммари\n- Проверили канал.\n", encoding="utf-8")
+    if with_dossier:
+        fp = "old-fp"
+        text = dossier.render(theme, GOOD_BODY, ["2026-08-01_1000", theme],
+                              {theme: {"kind": "Ядра"}, "2026-08-01_1000": {"kind": "Встречи"}},
+                              fp, "2026-08-01", "")
+        text = dossier.with_composition(text, ["2026-08-01_1000"])
+        (g / CHAROITE.dossier_dir / f"{theme}.md").write_text(text, encoding="utf-8")
+    return g
+
+
+@pytest.fixture
+def isolated_env(tmp_path, monkeypatch):
+    prev_root = charoite_paths.resolve_root(charoite_paths.__file__)
+    data_root = tmp_path / "data_root"
+    charoite_paths.use_data_root(data_root, replace=True)
+    nd = _load_script("nightly_dossier")
+    mb = _load_script("morning_brief")
+    monkeypatch.delenv(nd.live_gate.NIGHTLY_UNTIL_ENV, raising=False)
+    monkeypatch.setattr(nd.live_gate, "night_window_open", lambda *a, **k: True)
+    now_box = {"t": 1_800_000_000.0}
+    monkeypatch.setattr(nd, "wall_clock", lambda: now_box["t"])
+    try:
+        yield data_root, nd, mb, now_box
+    finally:
+        charoite_paths.use_data_root(prev_root, replace=True)
+
+
+def test_two_audit_refusals_quarantine_topic_and_surface_in_morning_brief(tmp_path, monkeypatch, isolated_env):
+    data_root, nd, mb, now_box = isolated_env
+    theme = "СекретнаяТема77"
+    g = _make_graph(tmp_path, theme=theme, with_dossier=True)
+    calls = {"n": 0}
+
+    monkeypatch.setattr(dossier_incremental, "source_relevance", lambda *a, **k: True)
+
+    def fail_audit(*a, **k):
+        calls["n"] += 1
+        raise dossier_incremental.Refused(
+            "independent claim audit was not accepted (supported)",
+            detail=telemetry.Detail.AUDIT_SUPPORT_REJECTED,
+        )
+
+    monkeypatch.setattr(dossier_incremental, "append", fail_audit)
+
+    # 1-й отказ: count=1, ещё не в карантине, бриф молчит
+    r1 = nd.run(g, CFG, full=False, dry=False, limit=None)
+    assert r1["отказы"] == 1 and r1["карантин"] == 0 and calls["n"] == 1
+    assert graphs.active_dossier_quarantine_count(data_root, g, now=now_box["t"]) == 0
+    brief1 = mb.build_brief(g)
+    assert "досье в карантине" not in brief1
+
+    # 2-й отказ на том же входе: count=2 -> активный карантин
+    r2 = nd.run(g, CFG, full=False, dry=False, limit=None)
+    assert r2["отказы"] == 1 and r2["карантин"] == 0 and calls["n"] == 2
+    assert graphs.active_dossier_quarantine_count(data_root, g, now=now_box["t"]) == 1
+
+    # Проверяем content-free формат и права 0600 на диске
+    qpath = charoite_paths.log_path(data_root, "dossier_quarantine")
+    raw_json = qpath.read_text(encoding="utf-8")
+    assert theme not in raw_json
+    assert "VaultGraph" not in raw_json
+    assert "2026-08-02_1000" not in raw_json
+    assert "independent claim audit" not in raw_json
+    assert stat.S_IMODE(qpath.stat().st_mode) == 0o600
+    assert "audit_support_rejected" in raw_json
+
+    # 3-й прогон: тема пропущена без вызова модели; morning_brief показывает предупреждение
+    out3 = nd.run_all([g], CFG, full=False, dry=False)
+    r3 = out3.graphs[0].result()
+    assert calls["n"] == 2
+    assert r3["карантин"] == 1 and r3["пропущено"] == 1 and r3["отказы"] == 0
+    assert out3.telemetry.snapshot()["quarantined_topics"] == 1
+
+    # Проверка единого graph_key (включая симлинк) в morning_brief
+    sym = tmp_path / "SymVault"
+    sym.symlink_to(g)
+    assert graphs.quarantine_graph_key(sym) == graphs.quarantine_graph_key(g)
+    monkeypatch.setattr(graphs.time, "time", lambda: now_box["t"])
+    brief2 = mb.build_brief(sym)
+    assert "досье в карантине: 1" in brief2
+
+    # После истечения TTL (ровно граница expires_at == now) карантин снимается
+    now_box["t"] += graphs.QUARANTINE_TTL_S
+    r4 = nd.run(g, CFG, full=False, dry=False, limit=None)
+    assert calls["n"] == 3 and r4["карантин"] == 0
+
+
+def test_quarantine_invalidates_on_same_mtime_content_edit_and_full_rebuild(tmp_path, monkeypatch, isolated_env):
+    data_root, nd, _, now_box = isolated_env
+    theme = "КонтурA"
+    g = _make_graph(tmp_path, theme=theme, with_dossier=True)
+    calls = {"n": 0}
+    monkeypatch.setattr(dossier_incremental, "source_relevance", lambda *a, **k: True)
+
+    def fail_append(*a, **k):
+        calls["n"] += 1
+        raise dossier_incremental.Refused(
+            "independent claim audit was not accepted (supported)",
+            detail=telemetry.Detail.AUDIT_SUPPORT_REJECTED,
+        )
+
+    monkeypatch.setattr(dossier_incremental, "append", fail_append)
+    nd.run(g, CFG, full=False, dry=False, limit=None)
+    nd.run(g, CFG, full=False, dry=False, limit=None)
+    assert graphs.active_dossier_quarantine_count(data_root, g, now=now_box["t"]) == 1
+
+    # Правка содержимого источника с сохранением прежнего mtime сбрасывает совпадение input_key
+    src = g / "Встречи" / "2026-08-02_1000.md"
+    st = src.stat()
+    src.write_text(src.read_text(encoding="utf-8") + "\nНовая деталь проверки.\n", encoding="utf-8")
+    os.utime(src, (st.st_atime, st.st_mtime))
+
+    nd.run(g, CFG, full=False, dry=False, limit=None)
+    assert calls["n"] == 3  # модель вызвалась снова (count сбросился на 1 под новым input_key)
+
+    # Второй отказ на новом input_key снова ставит в карантин
+    nd.run(g, CFG, full=False, dry=False, limit=None)
+    assert calls["n"] == 4
+    nd.run(g, CFG, full=False, dry=False, limit=None)
+    assert calls["n"] == 4  # пропущено
+
+    # --full игнорирует карантин и при отказе НЕ пишет новый карантин, а при успехе снимает запись
+    monkeypatch.setattr(nd, "generate", lambda *a, **k: "плохой ответ без секций")
+    r_full_fail = nd.run(g, CFG, full=True, dry=False, limit=None)
+    assert r_full_fail["карантин"] == 0 and r_full_fail["отказы"] == 1
+    assert graphs.active_dossier_quarantine_count(data_root, g, now=now_box["t"]) == 1
+
+    monkeypatch.setattr(nd, "generate", lambda *a, **k: GOOD_BODY)
+    r_full_ok = nd.run(g, CFG, full=True, dry=False, limit=None)
+    assert r_full_ok["собрано"] == 1
+    assert graphs.active_dossier_quarantine_count(data_root, g, now=now_box["t"]) == 0
+
+
+def test_transient_input_and_mass_refusal_never_quarantine_while_clears_survive(tmp_path, monkeypatch, isolated_env):
+    data_root, nd, _, now_box = isolated_env
+    g = _make_graph(tmp_path, theme="ТемаВременная", with_dossier=True)
+    monkeypatch.setattr(dossier_incremental, "source_relevance", lambda *a, **k: True)
+
+    # Некарантинные отказы: TimeoutError, INPUT_REFUSED, JSON_MALFORMED, CONTEXT_BUDGET
+    non_q_errors = [
+        TimeoutError("local model timed out"),
+        dossier_incremental.Refused("new source is unreadable or damaged"),
+        dossier_incremental.Refused("malformed model JSON", detail=telemetry.Detail.JSON_MALFORMED),
+        dossier_incremental.Refused("complete dossier input exceeds the configured context budget",
+                                    reason=telemetry.Reason.CONTEXT, detail=telemetry.Detail.CONTEXT_BUDGET),
+    ]
+    for exc in non_q_errors:
+        def _raise(*a, _e=exc, **k):
+            raise _e
+        monkeypatch.setattr(dossier_incremental, "append", _raise)
+        nd.run(g, CFG, full=False, dry=False, limit=None)
+        nd.run(g, CFG, full=False, dry=False, limit=None)
+        assert graphs.active_dossier_quarantine_count(data_root, g, now=now_box["t"]) == 0
+
+    # --dry не создаёт файл карантина и замок
+    qpath = charoite_paths.log_path(data_root, "dossier_quarantine")
+    lpath = charoite_paths.log_path(data_root, "dossier_quarantine_lock")
+    assert not qpath.exists() and not lpath.exists()
+    nd.run(g, CFG, full=False, dry=True, limit=None)
+    assert not qpath.exists() and not lpath.exists()
+
+
+def test_rebuild_temperature_reset_and_mass_refusal_preserves_clears(tmp_path, monkeypatch, isolated_env):
+    data_root, nd, _, now_box = isolated_env
+    g = _make_graph(tmp_path, theme="ТемаУспех", with_dossier=False)
+    for idx in range(1, 4):
+        name = f"ТемаСбой{idx}"
+        (g / "Ядра" / f"{name}.md").write_text(f"# {name}\n", encoding="utf-8")
+        (g / "Встречи" / "2026-08-01_1000.md").write_text(
+            (g / "Встречи" / "2026-08-01_1000.md").read_text(encoding="utf-8") + f"\n[[Ядра/{name}]]\n",
+            encoding="utf-8",
+        )
+        (g / "Встречи" / "2026-08-02_1000.md").write_text(
+            (g / "Встречи" / "2026-08-02_1000.md").read_text(encoding="utf-8") + f"\n[[Ядра/{name}]]\n",
+            encoding="utf-8",
+        )
+
+    # Помещаем ТемаУспех в карантин вручную через commit_dossier_quarantine (count=2)
+    gk = graphs.quarantine_graph_key(g)
+    tk_ok = graphs.quarantine_topic_key(gk, "ТемаУспех")
+    graphs.commit_dossier_quarantine(data_root, set(), {tk_ok: (gk, "any-key", "format_refused")}, now=now_box["t"])
+    graphs.commit_dossier_quarantine(data_root, set(), {tk_ok: (gk, "any-key", "format_refused")}, now=now_box["t"])
+    assert graphs.active_dossier_quarantine_count(data_root, g, now=now_box["t"]) == 1
+
+    # В одном прогоне --full: ТемаУспех собирается, а 3 другие падают (mass refusal >= 3):
+    # clear для ТемаУспех обязан сохраниться, failures не пишутся!
+    def fake_gen(theme, *a, **k):
+        if theme == "ТемаУспех":
+            return GOOD_BODY
+        return "ответ без нужных разделов"
+
+    monkeypatch.setattr(nd, "generate", fake_gen)
+    r = nd.run(g, CFG, full=True, dry=False, limit=None)
+    assert r["собрано"] == 1 and r["отказы"] == 3
+    assert graphs.active_dossier_quarantine_count(data_root, g, now=now_box["t"]) == 0
+    assert graphs.read_dossier_quarantine(data_root, now=now_box["t"]) == {}
+
+    # В обычном rebuild: 1-я температура даёт брак формата, 2-я — TimeoutError: исход не должен стать format_refused
+    g2 = _make_graph(tmp_path / "sub", theme="ТемаТемп", with_dossier=False)
+    seq = iter(["не по формату", TimeoutError("timeout on second temp")])
+
+    def flaky_gen(*a, **k):
+        item = next(seq)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    monkeypatch.setattr(nd, "generate", flaky_gen)
+    nd.run(g2, CFG, full=False, dry=False, limit=None)
+    assert graphs.read_dossier_quarantine(data_root, now=now_box["t"]) == {}
+
+
+def test_quarantine_store_clamps_clock_prunes_expired_and_guards_lock_or_io(tmp_path, monkeypatch, isolated_env):
+    data_root, _, mb, now_box = isolated_env
+    g = _make_graph(tmp_path, theme="ЧасыИЛок", with_dossier=False)
+    gk = graphs.quarantine_graph_key(g)
+    tk_ok = graphs.quarantine_topic_key(gk, "Живая")
+    tk_future = graphs.quarantine_topic_key(gk, "ИзБудущего")
+    tk_expired = graphs.quarantine_topic_key(gk, "Протухшая")
+
+    qpath = charoite_paths.log_path(data_root, "dossier_quarantine")
+    qpath.parent.mkdir(parents=True, exist_ok=True)
+    now = now_box["t"]
+    qpath.write_text(json.dumps({
+        tk_ok: {"graph_key": gk, "input_key": "k1", "count": 2,
+                "updated_at": now - 10, "expires_at": now + graphs.QUARANTINE_TTL_S * 10,
+                "reason": "audit_support_rejected"},
+        tk_future: {"graph_key": gk, "input_key": "k2", "count": 2,
+                    "updated_at": now + 3600, "expires_at": now + 7200,
+                    "reason": "audit_support_rejected"},
+        tk_expired: {"graph_key": gk, "input_key": "k3", "count": 1,
+                     "updated_at": now - 1000, "expires_at": now,
+                     "reason": "audit_support_rejected"},
+    }), encoding="utf-8")
+
+    loaded = graphs.read_dossier_quarantine(data_root, now=now)
+    assert set(loaded) == {tk_ok}
+    assert loaded[tk_ok]["expires_at"] == now + graphs.QUARANTINE_TTL_S
+
+    # При отказе лока commit_dossier_quarantine возвращает False и не трогает файл
+    before = qpath.read_text(encoding="utf-8")
+    monkeypatch.setattr(graphs.file_locks, "acquire_exclusive", lambda *a, **k: False)
+    assert graphs.commit_dossier_quarantine(data_root, {tk_ok}, {}, now=now) is False
+    assert qpath.read_text(encoding="utf-8") == before
+
+    # Битый JSON и не-UTF-8 байты не роняют morning_brief и nightly_dossier
+    qpath.write_text("{broken json", encoding="utf-8")
+    assert graphs.active_dossier_quarantine_count(data_root, g, now=now) == 0
+    assert mb.build_brief(g) is not None
+
+    qpath.write_bytes(b"\xff\xfe\x00")
+    assert graphs.read_dossier_quarantine(data_root, now=now, strict_io=True) == {}
+    assert graphs.active_dossier_quarantine_count(data_root, g, now=now) == 0
+    assert mb.build_brief(g) is not None
+    monkeypatch.setattr(isolated_env[1], "generate", lambda *a, **k: GOOD_BODY)
+    assert isolated_env[1].run_all([g], CFG, full=False, dry=False).graphs[0].result()["собрано"] == 1
+
+
+def test_reconcile_clears_stale_quarantine_on_skip_and_unbuilt_input_change(tmp_path, monkeypatch, isolated_env):
+    data_root, nd, mb, now_box = isolated_env
+    theme = "СинхронизацияКарантина"
+    g = _make_graph(tmp_path, theme=theme, with_dossier=True)
+    monkeypatch.setattr(dossier_incremental, "source_relevance", lambda *a, **k: True)
+    monkeypatch.setattr(
+        dossier_incremental,
+        "append",
+        lambda *a, **k: (_ for _ in ()).throw(
+            dossier_incremental.Refused(
+                "independent claim audit was not accepted (supported)",
+                detail=telemetry.Detail.AUDIT_SUPPORT_REJECTED,
+            )
+        ),
+    )
+    nd.run(g, CFG, full=False, dry=False, limit=None)
+    nd.run(g, CFG, full=False, dry=False, limit=None)
+    assert graphs.active_dossier_quarantine_count(data_root, g, now=now_box["t"]) == 1
+
+    # Сценарий 1: источник изменился, но лимит 0 не дал собрать тему — устаревший карантин снят
+    src = g / "Встречи" / "2026-08-02_1000.md"
+    src.write_text(src.read_text(encoding="utf-8") + "\nПравка.\n", encoding="utf-8")
+    nd.run(g, CFG, full=False, dry=False, limit=0)
+    assert graphs.active_dossier_quarantine_count(data_root, g, now=now_box["t"]) == 0
+    monkeypatch.setattr(graphs.time, "time", lambda: now_box["t"])
+    assert "досье в карантине" not in mb.build_brief(g)
+
+    # Сценарий 2: снова доводим до карантина, затем удаляем новую встречу (план -> skip) — карантин снят
+    nd.run(g, CFG, full=False, dry=False, limit=None)
+    nd.run(g, CFG, full=False, dry=False, limit=None)
+    assert graphs.active_dossier_quarantine_count(data_root, g, now=now_box["t"]) == 1
+    src.unlink()
+    nd.run(g, CFG, full=False, dry=False, limit=None)
+    assert graphs.active_dossier_quarantine_count(data_root, g, now=now_box["t"]) == 0
+    assert "досье в карантине" not in mb.build_brief(g)
+
+
+def test_incremental_input_changes_with_prompt_and_model(monkeypatch):
+    base = dossier_incremental.incremental_input("m1", 8192)
+    assert base != dossier_incremental.incremental_input("m2", 8192)
+    assert base != dossier_incremental.incremental_input("m1", 16384)
+    monkeypatch.setattr(dossier_incremental, "APPEND_INSTRUCTION", dossier_incremental.APPEND_INSTRUCTION + " ")
+    assert base != dossier_incremental.incremental_input("m1", 8192)
+
+
+def test_clean_run_creates_no_quarantine_files_and_reload_rechecks_quarantine(tmp_path, monkeypatch, isolated_env):
+    data_root, nd, _, now_box = isolated_env
+    g = _make_graph(tmp_path, theme="ЧистаяТема", with_dossier=False)
+    monkeypatch.setattr(nd, "generate", lambda *a, **k: GOOD_BODY)
+    r = nd.run(g, CFG, full=False, dry=False, limit=None)
+    assert r["собрано"] == 1
+    assert not charoite_paths.log_path(data_root, "dossier_quarantine").exists()
+    assert not charoite_paths.log_path(data_root, "dossier_quarantine_lock").exists()
+
+    # После правки досье в очереди reload в _build пересчитывает input_key и ловит карантин
+    g2 = _make_graph(tmp_path / "r2", theme="Перезагрузка", with_dossier=True)
+    path = g2 / CHAROITE.dossier_dir / "Перезагрузка.md"
+    edited_text = path.read_text(encoding="utf-8") + "\n<!-- автор -->\n"
+    snap = dossier.scan_snapshot(g2, schema=CHAROITE, strict=True, warn_damaged=False)
+    cl = dossier.clusters(snap.files, snap.backlinks, schema=CHAROITE)
+    members = cl["Перезагрузка"]
+    edited_loaded = dossier.DossierLoad("ok", edited_text, raw=edited_text.encode("utf-8"))
+    dec = dossier.plan(edited_loaded, members, snap, schema=CHAROITE, on_disk=False, force=False)
+    sig = nd._quarantine_signature("add", CFG, "")
+    ik_edited = nd._topic_input_key("add", members, snap.files, edited_loaded, dec, sig)
+    gk2 = graphs.quarantine_graph_key(g2)
+    tk2 = graphs.quarantine_topic_key(gk2, "Перезагрузка")
+    graphs.commit_dossier_quarantine(data_root, set(), {tk2: (gk2, ik_edited, "audit_support_rejected")}, now=now_box["t"])
+    graphs.commit_dossier_quarantine(data_root, set(), {tk2: (gk2, ik_edited, "audit_support_rejected")}, now=now_box["t"])
+
+    calls = {"n": 0}
+    monkeypatch.setattr(dossier_incremental, "source_relevance", lambda *a, **k: (calls.__setitem__("n", calls["n"] + 1) or True))
+    orig_drive = nd._drive
+
+    def edit_before_build(queue, *a, **k):
+        path.write_text(edited_text, encoding="utf-8")
+        st = path.stat()
+        os.utime(path, (st.st_atime, st.st_mtime + 10))
+        return orig_drive(queue, *a, **k)
+
+    monkeypatch.setattr(nd, "_drive", edit_before_build)
+    r2 = nd.run(g2, CFG, full=False, dry=False, limit=None)
+    assert calls["n"] == 0 and r2["карантин"] == 1 and r2["пропущено"] == 1
+
