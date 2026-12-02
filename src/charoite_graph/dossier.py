@@ -168,9 +168,11 @@ class GraphSnapshot:
 
 
 def scan(graph: pathlib.Path, *, schema: GraphSchema,
-         strict: bool = False) -> tuple[dict[str, dict], dict[str, set[str]]]:
+         strict: bool = False, warn_damaged: bool = True,
+         warn_duplicates: bool | None = None) -> tuple[dict[str, dict], dict[str, set[str]]]:
     """Все .md графа → карта файлов и обратные ссылки (`scan_snapshot` без стрелок)."""
-    snap = scan_snapshot(graph, schema=schema, strict=strict)
+    snap = scan_snapshot(graph, schema=schema, strict=strict, warn_damaged=warn_damaged,
+                         warn_duplicates=warn_duplicates)
     return snap.files, snap.backlinks
 
 
@@ -189,7 +191,7 @@ def _strict_source_paths(graph: pathlib.Path, schema: GraphSchema) -> Iterable[p
 
 
 def scan_snapshot(graph: pathlib.Path, *, schema: GraphSchema, strict: bool = False,
-                  warn_damaged: bool = True) -> GraphSnapshot:
+                  warn_damaged: bool = True, warn_duplicates: bool | None = None) -> GraphSnapshot:
     """Все .md графа → карта файлов и обратные ссылки.
 
     Возвращает (files, backlinks): files[title] = {path, text, mtime, kind},
@@ -197,12 +199,17 @@ def scan_snapshot(graph: pathlib.Path, *, schema: GraphSchema, strict: bool = Fa
     схемы хранилища: какие файлы служебные, где сами досье, какая папка — ядра.
     Архив встреч читается: исключения схемы — правило обхода поиска, не досье.
     `strict` передаёт ошибки чтения вызывающему вместо неполного снимка.
+    `warn_damaged=False` подавляет предупреждения повторного проверочного скана;
+    `warn_duplicates` отдельно управляет выводом коллизий имён (по умолчанию как
+    `warn_damaged`), множественные дубли одного имени сводятся к одной строке.
     """
     files: dict[str, dict] = {}
     backlinks: dict[str, set[str]] = defaultdict(set)
     # alias → канон: заглушки сами не темы, но входящие ссылки на них живые
     redirects: dict[str, str] = {}
     stubs: set[str] = set()
+    emit_duplicates = warn_damaged if warn_duplicates is None else warn_duplicates
+    collisions: dict[str, list[str]] = defaultdict(list)
 
     paths = _strict_source_paths(graph, schema) if strict else graph.rglob("*.md")
     for p in paths:
@@ -267,13 +274,23 @@ def scan_snapshot(graph: pathlib.Path, *, schema: GraphSchema, strict: bool = Fa
                         "identity": identity(after), "physical": physical}
             keep, drop = ((new_meta, old_meta) if rank(new_meta) > rank(old_meta)
                           else (old_meta, new_meta))
-            print(f"досье: имя «{t}» занято дважды — беру {keep['rel']}, "
-                  f"пропускаю {drop['rel']}")
+            if emit_duplicates:
+                collisions[t].append(drop["rel"])
             files[t] = keep
             continue
         files[t] = {"path": p, "rel": str(rel), "text": text, "sha256": hashlib.sha256(raw).hexdigest(),
                     "mtime": after.st_mtime, "kind": kind,
                     "identity": identity(after), "physical": physical}
+    if emit_duplicates and collisions:
+        for t in sorted(collisions):
+            dropped = sorted(collisions[t])
+            keep_rel = files[t]["rel"]
+            if len(dropped) == 1:
+                print(f"досье: имя «{t}» занято дважды — беру {keep_rel}, "
+                      f"пропускаю {dropped[0]}")
+            else:
+                print(f"досье: имя «{t}» занято {len(dropped) + 1}× — беру {keep_rel}, "
+                      f"пропущено ещё {len(dropped)} (напр. {dropped[0]})")
     # Ссылки разбираем ВТОРЫМ проходом, когда состав files уже устоялся: при
     # дублирующемся имени первый проход успевал записать ссылки проигравшего
     # файла под общим титулом, и кластер тянул за собой связи, которых у
@@ -1235,7 +1252,7 @@ def rebuild_index(graph: pathlib.Path, *, schema: GraphSchema,
     folder = graph / schema.dossier_dir
     if not folder.resolve().is_relative_to(graph.resolve()):
         raise OSError(f"папка досье вне графа: {folder}")
-    files, backlinks = scan(graph, schema=schema, strict=True)
+    files, backlinks = scan(graph, schema=schema, strict=True, warn_duplicates=False)
     current = clusters(files, backlinks, schema=schema)
     fallback = {theme: {"источников": len(members),
                         "отпечаток": fingerprint(members, files),
