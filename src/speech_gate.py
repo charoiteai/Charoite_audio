@@ -164,21 +164,21 @@ class SpeechGate:
                 return _rms_above(mono, self.vad_db)
 
 
-def _check_vad_file(path: pathlib.Path) -> str | None:
-    """Офлайновая проверка файла Silero VAD до создания сессии ORT."""
+def _check_vad_file(path: pathlib.Path) -> tuple[str | None, bool]:
+    """Офлайновая проверка файла Silero VAD: (причина_отказа_или_None, файл_есть_или_битый)."""
     try:
         if not path.exists():
-            return f"модели VAD нет ({path}) — поставить: {_VAD_INSTALL_CMD}"
+            return f"модели VAD нет ({path}) — поставить: {_VAD_INSTALL_CMD}", False
         with path.open("rb") as f:
             head = f.read(1)
         size = path.stat().st_size
     except OSError as exc:
-        return f"{path} не читается ({exc}) — поставить: {_VAD_INSTALL_CMD}"
+        return f"{path} не читается ({exc}) — поставить: {_VAD_INSTALL_CMD}", True
     if head != _ONNX_MAGIC:
-        return f"{path.name} не похож на .onnx — поставить: {_VAD_INSTALL_CMD}"
+        return f"{path.name} не похож на .onnx — поставить: {_VAD_INSTALL_CMD}", True
     if size < VAD_MIN_BYTES:
-        return f"{path.name} слишком мал ({size} байт) — поставить: {_VAD_INSTALL_CMD}"
-    return None
+        return f"{path.name} слишком мал ({size} байт) — поставить: {_VAD_INSTALL_CMD}", True
+    return None, True
 
 
 def _warn_fallback(explicit: bool, reason: str, vad_db: float) -> None:
@@ -224,11 +224,11 @@ def build_gate(audio_cfg: dict, *, sr: int,
                           threshold=threshold, refusal=reason)
 
     path = model_path if model_path is not None else vad_model_path()
-    problem = _check_vad_file(path)
+    problem, present_or_broken = _check_vad_file(path)
     if problem is not None:
         # В режиме auto молчим только при штатном отсутствии файла; битый или
         # нечитаемый файл на диске всегда сообщает о себе в stderr.
-        _warn_fallback(explicit or path.exists(), problem, vad_db)
+        _warn_fallback(explicit or present_or_broken, problem, vad_db)
         return SpeechGate(vad_db=vad_db, sr=sr, backend="rms",
                           threshold=threshold, refusal=problem)
 

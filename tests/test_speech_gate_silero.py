@@ -194,7 +194,7 @@ def test_check_vad_file_rejects_html_truncated_and_unreadable_and_auto_warns(tmp
 
     # Ровно VAD_MIN_BYTES валиден (убивает Lt→LtE)
     exact_min = _make_fake_onnx(tmp_path / "exact_min.onnx", size=speech_gate.VAD_MIN_BYTES)
-    assert speech_gate._check_vad_file(exact_min) is None
+    assert speech_gate._check_vad_file(exact_min) == (None, True)
 
     # Обрезанный файл (< 1 МБ) → предупреждение даже в auto
     short_file = tmp_path / "short.onnx"
@@ -209,6 +209,17 @@ def test_check_vad_file_rejects_html_truncated_and_unreadable_and_auto_warns(tmp
     g_dir = speech_gate.build_gate(_audio_cfg(vad_backend="auto"), sr=16000, model_path=as_dir)
     assert g_dir.backend == "rms" and g_dir.refusal and "не читается" in g_dir.refusal
     assert "не читается" in capsys.readouterr().err
+
+    # PermissionError при path.exists() в auto-режиме не роняет build_gate и предупреждает в stderr
+    class _DeniedPath:
+        name = "denied.onnx"
+
+        def exists(self):
+            raise PermissionError("access denied")
+
+    g_perm = speech_gate.build_gate(_audio_cfg(vad_backend="auto"), sr=16000, model_path=_DeniedPath())
+    assert g_perm.backend == "rms" and g_perm.refusal and "access denied" in g_perm.refusal
+    assert "access denied" in capsys.readouterr().err
 
 
 def test_build_gate_missing_onnxruntime_falls_back_to_rms(tmp_path, monkeypatch, capsys):
