@@ -925,3 +925,58 @@ def test_fingerprint_on_disk_follows_the_disk_not_the_scan(tmp_path):
     b.unlink()
     assert dossier.fingerprint_on_disk(members, files) not in (snap, touched)
     assert dossier.fingerprint(members, files) == snap, "снимок не меняется"
+
+
+def test_scan_snapshot_collapses_duplicate_name_warnings_and_respects_flags(tmp_path, capsys):
+    """Одиночный дубль печатается прежней строкой, множественные дубли одного имени —
+    одной сводной строкой, а warn_damaged=False / warn_duplicates=False / rebuild_index
+    повторный шум не печатают."""
+    g = tmp_path / "graph"
+    (g / "Ядра").mkdir(parents=True)
+    (g / "Системы").mkdir()
+    (g / "Ядра" / "Шлюз.md").write_text("# Шлюз\nЯдро.\n", encoding="utf-8")
+    (g / "Системы" / "Шлюз.md").write_text("# Шлюз\nСистема.\n", encoding="utf-8")
+    for idx in range(1, 6):
+        sub = g / "Встречи-архив" / f"2026-07-0{idx} 10-00 — Встреча {idx}"
+        sub.mkdir(parents=True)
+        body = "подробный текст " * idx if idx == 4 else "короткий"
+        (sub / "Саммари.md").write_text(f"# Саммари\n{body}\n", encoding="utf-8")
+    bad = g / "Люди" / "Битый.md"
+    bad.parent.mkdir()
+    bad.write_bytes(b"# \xff\xfe\n")
+
+    snap = dossier.scan_snapshot(g, schema=CHAROITE, strict=True)
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.strip()]
+    dup_lines = [line for line in lines if line.startswith("досье: имя «")]
+    assert len(dup_lines) == 2
+    assert dup_lines[0] == (
+        "досье: имя «Саммари» занято 5× — беру Встречи-архив/2026-07-04 10-00 — Встреча 4/Саммари.md, "
+        "пропущено ещё 4 (напр. Встречи-архив/2026-07-01 10-00 — Встреча 1/Саммари.md)"
+    )
+    assert dup_lines[1] == "досье: имя «Шлюз» занято дважды — беру Ядра/Шлюз.md, пропускаю Системы/Шлюз.md"
+    assert snap.files["Шлюз"]["rel"] == "Ядра/Шлюз.md"
+    assert snap.files["Саммари"]["rel"] == "Встречи-архив/2026-07-04 10-00 — Встреча 4/Саммари.md"
+    assert any("не в UTF-8" in line for line in lines)
+
+    # Повторный скан проверки под замком (warn_damaged=False) молчит про дубли и битый UTF-8.
+    dossier.scan_snapshot(g, schema=CHAROITE, strict=True, warn_damaged=False)
+    assert capsys.readouterr().out == ""
+
+    # Явный warn_duplicates=False подавляет только дубли, оставляя предупреждение о битом UTF-8.
+    dossier.scan_snapshot(g, schema=CHAROITE, strict=True, warn_damaged=True, warn_duplicates=False)
+    out = capsys.readouterr().out
+    assert "не в UTF-8" in out and "досье: имя «" not in out
+
+    # Явный warn_duplicates=True работает даже при warn_damaged=False.
+    dossier.scan_snapshot(g, schema=CHAROITE, strict=True, warn_damaged=False, warn_duplicates=True)
+    out = capsys.readouterr().out
+    assert "не в UTF-8" not in out and out.count("досье: имя «") == 2
+
+    # Прямой форвардер scan пробрасывает флаги подавления предупреждений.
+    dossier.scan(g, schema=CHAROITE, strict=True, warn_damaged=False, warn_duplicates=False)
+    assert capsys.readouterr().out == ""
+
+    # rebuild_index не повторяет спам дублей имён.
+    (g / CHAROITE.dossier_dir).mkdir()
+    dossier.rebuild_index(g, schema=CHAROITE)
+    assert "досье: имя «" not in capsys.readouterr().out
