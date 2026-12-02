@@ -6,7 +6,9 @@ audio:
   samplerate: 16000
   chunk_seconds: 3.0
   overlap_seconds: 0.5
-  vad_energy_db: -55      # порог тишины; тише — чувствительнее
+  vad_energy_db: -55      # порог тишины для RMS-гейта; тише — чувствительнее
+  # vad_backend: auto     # auto (Silero VAD v6.3 при наличии models/vad/silero_vad.onnx, иначе RMS) | silero | rms
+  # vad_threshold: 0.30   # порог вероятности речи Silero VAD (0..1)
   record: true            # писать полную запись для оффлайн-пересборки стенограммы
   record_keep_days: 2     # записи удаляются через N дней (приватность)
   import_keep_days: 2     # копии импортированных записей (done/ и аудио-Исходник в архиве) — через N дней после импорта (независимо от record_keep_days)

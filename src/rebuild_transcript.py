@@ -1661,8 +1661,9 @@ def rebuild(live: pathlib.Path, cfg: dict) -> pathlib.Path | RebuildSkipped | No
         bh_sr = sr                    # частота канала собеседников — mic ниже перезапишет sr
         call_s = len(bh) / sr
         chunk_s, overlap_s, vad_db = speech_gate.settings(cfg["audio"])
+        gate = speech_gate.build_gate(cfg["audio"], sr=sr)
         gate_call = owner_voice_rules.call_from_gate(
-            speech_gate.speech_starts(bh, sr, chunk_s, overlap_s, vad_db),
+            speech_gate.speech_starts(bh, sr, chunk_s, overlap_s, vad_db, gate=gate),
             speech_gate.step_seconds(chunk_s, overlap_s))
         bh_long = len(bh) > sr * MIN_DIARIZE_S
         if bh_long:

@@ -251,7 +251,7 @@ _SEG_SKIPPED = "сегментация не ставилась — --segmentatio
 _SEG_UNCHECKED = "сегментация не проверялась — --check --segmentation"
 _RETRY = ".venv/bin/python scripts/get_models.py --diar"
 _REFUSAL = ("get_models.py: error: один --url или --dest нельзя делить между "
-            "несколькими моделями (--stt, --segmentation, --diar): "
+            "несколькими моделями (--stt, --segmentation, --diar, --vad): "
             "один файл лёг бы во все места")
 _EMB_BYTES = 5 * 1024 * 1024
 _SEG_BYTES = 1024 * 1024
@@ -282,7 +282,7 @@ def _record(monkeypatch, fail=None):
     """
     calls = []
 
-    def fake(url, dest, expect_mb, onnx=True, sha256=""):  # noqa: ANN001, ARG001
+    def fake(url, dest, expect_mb, onnx=True, sha256="", **_kw):  # noqa: ANN001, ARG001
         calls.append((url, pathlib.Path(dest), expect_mb, sha256))
         if fail is not None and url == fail:
             raise SystemExit("не скачалось: обрыв\nили укажите своё зеркало через --url")
@@ -1061,3 +1061,53 @@ def test_short_answers_exhaust_the_attempts_and_keep_the_part_only_with_a_sum(
     assert ("докачается" in str(exc.value)) is with_sum
     assert part.exists() is with_sum
     assert part.with_name(part.name + ".src").exists() is with_sum
+
+
+# --- детектор речи Silero VAD (--vad, №1141) ---------------------------------
+
+def test_cli_vad_downloads_with_sha256_and_custom_url_drops_sha256(data_root, monkeypatch, capsys):
+    calls = _record(monkeypatch)
+    vad = get_models.VAD_MODELS[get_models.VAD_DEFAULT]
+    dest = get_models.vad_target(data_root)
+
+    code, out, err = _run(monkeypatch, capsys, ["--vad"])
+    assert code == 0 and err == ""
+    assert calls == [(vad.url, dest, vad.size_mb, vad.sha256)]
+    assert "Silero VAD включится" in out
+
+    # Повтор при уже стоящем файле 2.1 МБ ничего не качает
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(b"\x08" + b"\x00" * (2_100_000 - 1))
+    calls.clear()
+    code, out, err = _run(monkeypatch, capsys, ["--vad"])
+    assert code == 0 and err == "" and calls == []
+    assert "уже стоит" in out
+
+    # Своя ссылка `--url` сбрасывает sha256 и идёт на указанный адрес
+    custom_dest = data_root / "custom_vad.onnx"
+    code, out, err = _run(monkeypatch, capsys, [
+        "--vad", "--url", "https://example.invalid/vad.onnx", "--dest", str(custom_dest)])
+    assert code == 0 and err == ""
+    assert calls == [("https://example.invalid/vad.onnx", custom_dest, vad.size_mb, "")]
+
+
+def test_cli_vad_check_list_and_publish_recipe(data_root, monkeypatch, capsys, tmp_path):
+    code, out, err = _run(monkeypatch, capsys, ["--vad", "--check"])
+    assert code == 1 and err == ""
+    assert "--vad" in out and "--diar" not in out
+
+    code, out, err = _run(monkeypatch, capsys, ["--list"])
+    assert code == 0 and err == ""
+    assert f"{get_models.VAD_DEFAULT} (по умолчанию)" in out
+    assert "--vad" in out
+
+    # Отказ публикации битого .part для VAD печатает рецепт --vad, а не --diar
+    part = tmp_path / "vad.onnx.part"
+    part.write_text("<html>error</html>", encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        get_models._publish("https://example.invalid/vad.onnx", tmp_path / "vad.onnx",
+                            part, expect_mb=2, onnx=True, sha256="",
+                            what="модели VAD",
+                            fix="поставить: .venv/bin/python scripts/get_models.py --vad")
+    assert "--vad" in str(exc.value) and "--diar" not in str(exc.value)
+

@@ -46,8 +46,11 @@ def test_the_hub_and_the_rebuild_share_one_formula():
     """AudioHub.is_speech зовёт тот же гейт: правка формулы в одном месте не
     разведёт живой признак с пересборочным."""
     import audio
-    hub = audio.AudioHub.__new__(audio.AudioHub)
-    hub.vad_db = -55.0
+    hub = audio.AudioHub({
+        "audio": {"samplerate": SR, "chunk_seconds": 3.0, "overlap_seconds": 0.5,
+                  "vad_energy_db": -55.0, "record": False, "device": "auto"},
+        "sufler": {"user_name": "Тест"},
+    })
     for level_db in (-70.0, -55.5, -54.5, -30.0):
         chunk = np.full(SR, 10 ** (level_db / 20), dtype=np.float32)
         assert hub.is_speech(chunk) == speech_gate.chunk_is_speech(chunk, -55.0)

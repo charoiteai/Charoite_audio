@@ -721,6 +721,7 @@ class AudioHub:
                         "mic": channel_labels.mic_label_for(cfg, self.SPEAKER["blackhole"])}
         self.sr = int(a["samplerate"])
         self.chunk_s, self.overlap_s, self.vad_db = speech_gate.settings(a)
+        self._gate = speech_gate.build_gate(a, sr=self.sr)
         self.record_on = bool(a.get("record", True))
         self.record_keep_days = a.get("record_keep_days", 2)
         # Порог места читается здесь, а не в момент проверки: битый ключ
@@ -2383,7 +2384,7 @@ class AudioHub:
         return None
 
     def is_speech(self, chunk: np.ndarray) -> bool:
-        """Энергетический гейт: RMS в дБFS выше порога = речь (v1).
+        """Гейт речи: Silero VAD (если модель на месте) или RMS-порог.
 
-        Формула — в speech_gate: пересборка гейтит запись ею же (№586)."""
-        return speech_gate.chunk_is_speech(chunk, self.vad_db)
+        Один гейт на хаб и пересборку (`speech_gate`, №586, №1141)."""
+        return self._gate(chunk)
