@@ -106,7 +106,7 @@ only). Details of the channel decision are in section 4.
   development venv (a test keeps the pin here equal to the constant):
 
   ```bash
-  .venv/bin/pip install "mlx-audio==0.5.9"
+  .venv/bin/pip install "mlx-audio==0.6.9"
   .venv/bin/hf download mlx-community/Nemotron-3-Diarization --local-dir models/diar/nemotron
   ```
 

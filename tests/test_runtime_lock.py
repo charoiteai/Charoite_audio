@@ -282,3 +282,26 @@ def test_a_lock_target_cannot_be_changed_in_place():
     import lock_runtime_deps as lrd
     with pytest.raises(dataclasses.FrozenInstanceError):
         lrd.TARGETS["nemotron"].min_macos = "13.0"
+
+
+def test_runtime_lock_targets_macos_14_and_upgrade_flag_reaches_uv(monkeypatch, tmp_path):
+    """Бандл требует macOS 14.0+ (как app/Package.swift и колёса onnxruntime >= 1.24),
+    а флаг --upgrade доходит до uv pip compile только по явному запросу."""
+    import lock_runtime_deps as lrd
+    assert lrd.TARGETS["runtime"].min_macos == "14.0"
+    assert "# min-macos: 14.0" in LOCK.read_text(encoding="utf-8").splitlines()[:8]
+
+    seen = []
+
+    def run(cmd, cwd, env):
+        seen.append(cmd)
+        (tmp_path / cmd[cmd.index("-o") + 1]).write_text("# uv\na==1 \\\n    --hash=sha256:00\n", encoding="utf-8")
+        return lrd.subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(lrd.subprocess, "run", run)
+    target = lrd.Target(tmp_path / "r.in", tmp_path / "r.lock", lambda: ["a>=1"],
+                        source="# src\n", why="# why\n", min_macos="14.0")
+    assert lrd.compile_lock(target, "/bin/uv") == 0
+    assert lrd.compile_lock(target, "/bin/uv", upgrade=True) == 0
+    assert "--upgrade" not in seen[0]
+    assert "--upgrade" in seen[1]

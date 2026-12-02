@@ -311,7 +311,7 @@ def test_check_reports_without_the_network(tmp_path, monkeypatch, capsys):
     _, spec = _spec(tmp_path, events)
     probe = []
     spec = ie.EngineSpec(**{**spec.__dict__, "probe": lambda setting, *, root: probe.append((setting, root)) or
-                            fp.Outcome(fp.OK, payload={"mlx_audio": "0.5.6"})})
+                            fp.Outcome(fp.OK, payload={"mlx_audio": nem.MLX_AUDIO_VERSION})})
     monkeypatch.setitem(ie.ENGINES, "nemotron", spec)
     assert ie.check("nemotron", tmp_path) == 1
     assert "окружения движка нет" in capsys.readouterr().out and probe == []
@@ -319,7 +319,7 @@ def test_check_reports_without_the_network(tmp_path, monkeypatch, capsys):
     nem.engine_python(tmp_path).write_text("#", encoding="utf-8")
     nem.engine_python(tmp_path).chmod(0o755)   # окружение установщика исполняемое, как в бою
     assert ie.check("nemotron", tmp_path) == 0
-    assert "mlx-audio 0.5.6" in capsys.readouterr().out and probe == [("", tmp_path)]
+    assert f"mlx-audio {nem.MLX_AUDIO_VERSION}" in capsys.readouterr().out and probe == [("", tmp_path)]
 
 
 def _check_with(tmp_path, monkeypatch, version, *, key=None, probed=None):
