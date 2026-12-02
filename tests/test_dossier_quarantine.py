@@ -291,8 +291,9 @@ def test_quarantine_store_clamps_clock_prunes_expired_and_guards_lock_or_io(tmp_
     assert loaded[tk_ok]["expires_at"] == now + graphs.QUARANTINE_TTL_S
 
     # При отказе лока commit_dossier_quarantine возвращает False и не трогает файл
+    import file_locks
     before = qpath.read_text(encoding="utf-8")
-    monkeypatch.setattr(graphs.file_locks, "acquire_exclusive", lambda *a, **k: False)
+    monkeypatch.setattr(file_locks, "acquire_exclusive", lambda *a, **k: False)
     assert graphs.commit_dossier_quarantine(data_root, {tk_ok}, {}, now=now) is False
     assert qpath.read_text(encoding="utf-8") == before
 

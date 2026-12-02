@@ -23,8 +23,6 @@ import time
 
 import once
 import charoite_paths
-import file_locks
-from charoite_graph import safe_write
 from charoite_paths import resolve_root
 
 ICLOUD = pathlib.Path.home() / "Library/Mobile Documents/iCloud~md~obsidian/Documents"
@@ -444,6 +442,8 @@ def commit_dossier_quarantine(root: pathlib.Path, clears: set[str],
         return True
     now_ts = time.time() if now is None else float(now)
     lock_path = charoite_paths.log_path(root, "dossier_quarantine_lock")
+    import file_locks
+    from charoite_graph import safe_write
     try:
         charoite_paths.secure_dir(lock_path.parent)
         with lock_path.open("a", encoding="utf-8") as lf:
