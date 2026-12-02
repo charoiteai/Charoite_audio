@@ -179,9 +179,7 @@ def main(argv: list[str] | None = None) -> int:
     uv = shutil.which("uv")
     if not uv:
         raise SystemExit("нужен uv: brew install uv (или pipx install uv)")
-    if args.upgrade:
-        return compile_lock(TARGETS[args.target], uv, upgrade=True)
-    return compile_lock(TARGETS[args.target], uv)
+    return compile_lock(TARGETS[args.target], uv, upgrade=args.upgrade)
 
 
 if __name__ == "__main__":

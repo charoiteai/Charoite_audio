@@ -202,17 +202,22 @@ def test_without_arguments_the_bundle_lock_is_rebuilt_and_nothing_else(monkeypat
     import lock_runtime_deps as lrd
     calls = []
     monkeypatch.setattr(lrd.shutil, "which", lambda name: "/bin/uv")
-    monkeypatch.setattr(lrd, "compile_lock", lambda target, uv: calls.append((target, uv)) or 0)
+    monkeypatch.setattr(lrd, "compile_lock",
+                        lambda target, uv, *, upgrade=False: calls.append((target, uv, upgrade)) or 0)
     assert lrd.main([]) == 0
-    assert calls == [(lrd.TARGETS["runtime"], "/bin/uv")]
+    assert calls == [(lrd.TARGETS["runtime"], "/bin/uv", False)]
     assert (lrd.TARGETS["runtime"].input, lrd.TARGETS["runtime"].lock) == (INPUT, LOCK)
     assert lrd.main(["nemotron"]) == 0
-    assert calls[-1] == (lrd.TARGETS["nemotron"], "/bin/uv")
+    assert calls[-1] == (lrd.TARGETS["nemotron"], "/bin/uv", False)
+    assert lrd.main(["--upgrade"]) == 0
+    assert calls[-1] == (lrd.TARGETS["runtime"], "/bin/uv", True)
+    assert lrd.main(["nemotron", "--upgrade"]) == 0
+    assert calls[-1] == (lrd.TARGETS["nemotron"], "/bin/uv", True)
 
 
 def test_one_compile_command_for_every_target_with_the_platform_floor_only_where_named(monkeypatch, tmp_path):
     """Команда uv одна на все цели; минимальная macOS уходит в окружение uv и в шапку лока
-    только у цели, которая её назвала (бандл — умолчание uv, как было)."""
+    только у цели, у которой задан `min_macos` (при пустом поле — умолчание uv)."""
     import lock_runtime_deps as lrd
     seen = []
 

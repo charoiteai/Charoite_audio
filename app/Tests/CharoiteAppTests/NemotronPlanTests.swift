@@ -55,8 +55,8 @@ final class NemotronPlanTests: XCTestCase {
         XCTAssertFalse(p.offer.install.allowed)
         XCTAssertFalse(p.offer.enable.allowed)
         XCTAssertFalse(p.offer.disable.allowed)
-        XCTAssertEqual(p.sizesMb, .init(environment: 601, weights: 191, voiceSet: 47))
-        XCTAssertEqual(p.disk?.needMb, 1440)
+        XCTAssertEqual(p.sizesMb, .init(environment: 687, weights: 191, voiceSet: 47))
+        XCTAssertEqual(p.disk?.needMb, 1612)
         XCTAssertEqual(p.license?.name, "NVIDIA OpenMDW 1.1")
         XCTAssertEqual(p.network?.count, 4)
         XCTAssertEqual(p.offer.warnings, [])
@@ -139,8 +139,8 @@ final class NemotronPlanTests: XCTestCase {
         let v = visible(.ready(Self.plan(install: true)))
         XCTAssertEqual(v.install, .init(title: NemotronVisibleActions.installTitle, enabled: true, note: nil))
         let c = try! XCTUnwrap(v.consent)
-        XCTAssertEqual(c.sizes, "займёт на диске: окружение 601 МБ, веса 191 МБ, набор голосов 47 МБ")
-        XCTAssertEqual(c.need, "на время установки нужно свободно ≈ 1,4 ГБ")
+        XCTAssertEqual(c.sizes, "займёт на диске: окружение 687 МБ, веса 191 МБ, набор голосов 47 МБ")
+        XCTAssertEqual(c.need, "на время установки нужно свободно ≈ 1,6 ГБ")
         XCTAssertEqual(c.licenseName, "NVIDIA OpenMDW 1.1")
         XCTAssertEqual(c.licenseURL?.absoluteString, "https://huggingface.co/nvidia/Nemotron-3-Diarization/blob/main/LICENSE")
         XCTAssertEqual(c.licenseNote, "нажимая, вы принимаете условия лицензии весов")
@@ -169,9 +169,9 @@ final class NemotronPlanTests: XCTestCase {
     }
 
     func testНулевоеСлагаемоеНеПоказано() {
-        let p = Self.plan(install: true) { d in d["sizes_mb"] = ["environment": 601, "weights": 191, "voice_set": 0] }
+        let p = Self.plan(install: true) { d in d["sizes_mb"] = ["environment": 687, "weights": 191, "voice_set": 0] }
         let c = visible(.ready(p)).consent
-        XCTAssertEqual(c?.sizes, "займёт на диске: окружение 601 МБ, веса 191 МБ")
+        XCTAssertEqual(c?.sizes, "займёт на диске: окружение 687 МБ, веса 191 МБ")
         XCTAssertNil(c?.voiceSetNote)
     }
 
