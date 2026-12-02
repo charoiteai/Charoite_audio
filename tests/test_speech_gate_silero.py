@@ -260,7 +260,14 @@ def test_speech_gate_zero_prefilter_skips_session():
     gate = speech_gate.SpeechGate(vad_db=-55.0, sr=16000, backend="silero", session=sess)
     assert gate(np.zeros(48000, dtype=np.float32)) is False
     assert gate(np.empty(0, dtype=np.float32)) is False
+    # uint8 тишина (128 → 0.0) тоже отсекается префильтром без вызовов ONNX
+    assert gate(np.full(512, 128, dtype=np.uint8)) is False
     assert sess.calls == []
+    # uint8 нули — это -1.0 (полная амплитуда), префильтр их НЕ отбрасывает
+    assert gate(np.zeros(512, dtype=np.uint8)) is True
+    assert len(sess.calls) == 1 and sess.calls[0][2] == pytest.approx(1.0, abs=1e-6)
+    rms_gate = speech_gate.SpeechGate(vad_db=-55.0, sr=16000, backend="rms")
+    assert rms_gate(np.zeros(512, dtype=np.uint8)) is True
 
 
 def test_speech_gate_pads_non_multiple_3s_chunk_and_threshold_boundary():

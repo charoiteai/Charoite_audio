@@ -122,10 +122,9 @@ class SpeechGate:
         self._lock = threading.Lock()
 
     def __call__(self, chunk: np.ndarray) -> bool:
-        arr = np.asarray(chunk)
-        if arr.size == 0 or not has_sound(arr):
+        mono = _to_mono_float32(chunk)
+        if mono.size == 0 or not has_sound(mono):
             return False
-        mono = _to_mono_float32(arr)
         if self._sess is None:
             return _rms_above(mono, self.vad_db)
         return self._silero_speech(mono)
