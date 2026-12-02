@@ -21,7 +21,7 @@ from charoite_graph import dossier  # noqa: E402
 from charoite_schema import CHAROITE  # noqa: E402
 
 
-def _load_script(name: str):
+def _load(name: str):
     path = ROOT / "scripts" / f"{name}.py"
     spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
@@ -66,8 +66,8 @@ def isolated_env(tmp_path, monkeypatch):
     prev_root = charoite_paths.resolve_root(charoite_paths.__file__)
     data_root = tmp_path / "data_root"
     charoite_paths.use_data_root(data_root, replace=True)
-    nd = _load_script("nightly_dossier")
-    mb = _load_script("morning_brief")
+    nd = _load("nightly_dossier")
+    mb = _load("morning_brief")
     monkeypatch.delenv(nd.live_gate.NIGHTLY_UNTIL_ENV, raising=False)
     monkeypatch.setattr(nd.live_gate, "night_window_open", lambda *a, **k: True)
     now_box = {"t": 1_800_000_000.0}
@@ -393,4 +393,125 @@ def test_clean_run_creates_no_quarantine_files_and_reload_rechecks_quarantine(tm
     monkeypatch.setattr(nd, "_drive", edit_before_build)
     r2 = nd.run(g2, CFG, full=False, dry=False, limit=None)
     assert calls["n"] == 0 and r2["карантин"] == 1 and r2["пропущено"] == 1
+
+
+def test_quarantine_store_and_nightly_boundary_contracts(tmp_path, monkeypatch, capsys, isolated_env):
+    data_root, nd, _mb, now_box = isolated_env
+    now = now_box["t"]
+    qpath = charoite_paths.log_path(data_root, "dossier_quarantine")
+    g = _make_graph(tmp_path / "b1", theme="Границы", with_dossier=False)
+    other_g = _make_graph(tmp_path / "b2", theme="Другой", with_dossier=False)
+    gk = graphs.quarantine_graph_key(g)
+    gk_other = graphs.quarantine_graph_key(other_g)
+    missing_gk = graphs.quarantine_graph_key(tmp_path / "missing-graph-dir")
+    assert len(missing_gk) == 64 and missing_gk != gk
+
+    # commit без failures при отсутствующем файле не создаёт файл; пустые дельты не переписывают файл
+    assert graphs.commit_dossier_quarantine(data_root, {graphs.quarantine_topic_key(gk, "X")}, {}, now=now) is True
+    assert not qpath.exists()
+    tk1 = graphs.quarantine_topic_key(gk, "Тема1")
+    tk2 = graphs.quarantine_topic_key(gk, "Тема2")
+    tk_other = graphs.quarantine_topic_key(gk_other, "Чужая")
+    assert graphs.commit_dossier_quarantine(data_root, set(), {
+        tk1: (gk, "ik1", "audit_support_rejected"),
+        "bad-key": (gk, "ik1", "audit_support_rejected"),
+        tk2: (gk, "ik2", "BAD REASON!"),
+    }, now=now) is True
+    raw_once = qpath.read_text(encoding="utf-8")
+    assert set(json.loads(raw_once)) == {tk1}
+    assert graphs.commit_dossier_quarantine(data_root, set(), {}, now=now) is True
+    assert qpath.read_text(encoding="utf-8") == raw_once
+
+    # Повторный отказ на том же input_key → count=2; смена input_key → сброс в count=1
+    assert graphs.commit_dossier_quarantine(data_root, set(), {tk1: (gk, "ik1", "format_refused")}, now=now) is True
+    st = graphs.read_dossier_quarantine(data_root, now=now)
+    assert st[tk1]["count"] == 2 and st[tk1]["reason"] == "format_refused"
+    assert graphs.is_dossier_quarantined(st, tk1, "ik1", now=now) is True
+    assert graphs.is_dossier_quarantined(st, tk1, "", now=now) is False
+    assert graphs.is_dossier_quarantined(st, tk1, "other-ik", now=now) is False
+    assert graphs.is_dossier_quarantined({"k": "not-dict"}, "k", "ik1", now=now) is False
+    assert graphs.active_dossier_quarantine_count(data_root, g, now=now) == 1
+    assert graphs.active_dossier_quarantine_count(data_root, other_g, now=now) == 0
+
+    assert graphs.commit_dossier_quarantine(data_root, set(), {tk1: (gk, "ik-new", "audit_support_rejected")}, now=now) is True
+    st2 = graphs.read_dossier_quarantine(data_root, now=now)
+    assert st2[tk1]["count"] == 1
+    assert graphs.is_dossier_quarantined(st2, tk1, "ik-new", now=now) is False
+    assert graphs.active_dossier_quarantine_count(data_root, g, now=now) == 0
+
+    # Валидация границ записей: non-dict JSON, bool/0/nan/inf/skew/expired/bad-reason
+    qpath.write_text("[]", encoding="utf-8")
+    assert graphs.read_dossier_quarantine(data_root, now=now) == {}
+    tk_skew_ok = graphs.quarantine_topic_key(gk, "SkewOk")
+    tk_skew_bad = graphs.quarantine_topic_key(gk, "SkewBad")
+    qpath.write_text(json.dumps({
+        "not-hex": {"graph_key": gk, "input_key": "k", "count": 2, "updated_at": now, "expires_at": now + 60, "reason": "ok"},
+        tk1: "not-a-dict",
+        tk2: {"graph_key": "bad", "input_key": "k", "count": 2, "updated_at": now, "expires_at": now + 60, "reason": "ok"},
+        graphs.quarantine_topic_key(gk, "EmptyIk"): {"graph_key": gk, "input_key": "", "count": 2, "updated_at": now, "expires_at": now + 60, "reason": "ok"},
+        graphs.quarantine_topic_key(gk, "BoolCnt"): {"graph_key": gk, "input_key": "k", "count": True, "updated_at": now, "expires_at": now + 60, "reason": "ok"},
+        graphs.quarantine_topic_key(gk, "ZeroCnt"): {"graph_key": gk, "input_key": "k", "count": 0, "updated_at": now, "expires_at": now + 60, "reason": "ok"},
+        graphs.quarantine_topic_key(gk, "BoolUpd"): {"graph_key": gk, "input_key": "k", "count": 2, "updated_at": True, "expires_at": now + 60, "reason": "ok"},
+        graphs.quarantine_topic_key(gk, "ZeroUpd"): {"graph_key": gk, "input_key": "k", "count": 2, "updated_at": 0, "expires_at": now + 60, "reason": "ok"},
+        graphs.quarantine_topic_key(gk, "BoolExp"): {"graph_key": gk, "input_key": "k", "count": 2, "updated_at": now, "expires_at": True, "reason": "ok"},
+        graphs.quarantine_topic_key(gk, "BadReason"): {"graph_key": gk, "input_key": "k", "count": 2, "updated_at": now, "expires_at": now + 60, "reason": "BAD!"},
+        tk_skew_bad: {"graph_key": gk, "input_key": "k", "count": 2, "updated_at": now + graphs.QUARANTINE_CLOCK_SKEW_S + 1, "expires_at": now + 120, "reason": "ok"},
+        tk_skew_ok: {"graph_key": gk, "input_key": "k", "count": 2, "updated_at": now + graphs.QUARANTINE_CLOCK_SKEW_S, "expires_at": now + 120, "reason": "ok"},
+    }), encoding="utf-8")
+    loaded = graphs.read_dossier_quarantine(data_root, now=now)
+    assert set(loaded) == {tk_skew_ok} and loaded[tk_skew_ok]["updated_at"] == now
+    assert graphs._valid_quarantine_entry(
+        {"graph_key": gk, "input_key": "k", "count": 2, "updated_at": float("nan"), "expires_at": now + 60, "reason": "ok"}, now
+    ) is None
+    assert graphs._valid_quarantine_entry(
+        {"graph_key": gk, "input_key": "k", "count": 2, "updated_at": now, "expires_at": float("inf"), "reason": "ok"}, now
+    ) is None
+
+    # strict_io=True пробрасывает OSError, strict_io=False / active_count / commit гасят OSError
+    qpath.unlink()
+    qpath.mkdir()
+    with pytest.raises(OSError):
+        graphs.read_dossier_quarantine(data_root, now=now, strict_io=True)
+    assert graphs.read_dossier_quarantine(data_root, now=now, strict_io=False) == {}
+    assert graphs.active_dossier_quarantine_count(data_root, g, now=now) == 0
+    assert graphs.commit_dossier_quarantine(data_root, set(), {tk1: (gk, "ik1", "format_refused")}, now=now) is False
+    qpath.rmdir()
+
+    # reconcile_graph_quarantine: не трогает другой граф и пустой input_key, чистит отсутствующий/сменённый
+    stale = graphs.reconcile_graph_quarantine({
+        tk1: {"graph_key": gk, "input_key": "ik1"},
+        tk2: {"graph_key": gk, "input_key": "ik2"},
+        tk_skew_ok: {"graph_key": gk, "input_key": "ik3"},
+        tk_other: {"graph_key": gk_other, "input_key": "ik-o"},
+    }, gk, {tk1: "ik1", tk2: "ik2-new", tk_skew_ok: ""})
+    assert stale == {tk2}
+
+    # nightly_dossier helpers: _quarantine_signature, _topic_input_key, is_mass_refusal, dry & format_refused vs empty
+    assert nd._quarantine_signature("rebuild", {}, "custom-gen") == "custom-gen"
+    assert nd._quarantine_signature("add", {}, "custom-gen") == ""
+    sig_add = nd._quarantine_signature("add", CFG, "custom-gen")
+    sig_reb = nd._quarantine_signature("rebuild", CFG, "")
+    assert sig_add and sig_reb and sig_add != sig_reb and sig_add != "custom-gen"
+    assert nd._topic_input_key("add", [], {}, dossier.DossierLoad("missing", None), dossier.Plan("build", []), "") == ""
+    assert nd.is_mass_refusal(10, 2) is False and nd.is_mass_refusal(10, 3) is True
+    assert nd.is_mass_refusal(40, 3) is False and nd.is_mass_refusal(40, 4) is True
+
+    # format_refused (непустой плохой ответ rebuild) ставит в карантин, а пустой ответ (EMPTY) — нет
+    monkeypatch.setattr(nd, "generate", lambda *a, **k: "")
+    nd.run_all([g], CFG, full=False, dry=False)
+    assert graphs.read_dossier_quarantine(data_root, now=now) == {}
+
+    monkeypatch.setattr(nd, "generate", lambda *a, **k: "короткий ответ без секций")
+    out_dry = nd.run_all([g], CFG, full=False, dry=True)
+    assert out_dry.graphs[0].result()["карантин"] == 0 and not qpath.exists()
+    nd.run_all([g], CFG, full=False, dry=False)
+    nd.run_all([g], CFG, full=False, dry=False)
+    capsys.readouterr()
+    out_q = nd.run_all([g], CFG, full=False, dry=False)
+    assert out_q.graphs[0].result()["карантин"] == 1
+    assert out_q.telemetry.quarantined_topics == 1
+    capsys.readouterr()
+    out_q.graphs[0].report()
+    assert "карантин 1" in capsys.readouterr().out
+
 
