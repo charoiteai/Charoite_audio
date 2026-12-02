@@ -111,9 +111,9 @@ class Target:
     source: str
     why: str
     #: Минимальная macOS колёс цели. Алиас `macos` у uv 0.9.20 — это 13.0, а
-    #: колёса mlx собраны начиная с 14.0: без поднятой цели резолв падает.
-    #: Пусто — умолчание uv (бандл). Строка `min-macos:` уходит в шапку лока,
-    #: установщик сверяет её с машиной.
+    #: колёса mlx и onnxruntime >= 1.24 собраны начиная с 14.0 (как и само
+    #: приложение в app/Package.swift). Строка `min-macos:` уходит в шапку лока,
+    #: установщик движка сверяет её с машиной.
     min_macos: str = ""
 
 
@@ -124,7 +124,8 @@ TARGETS = {
                "# Правьте pyproject, не этот файл.\n",
         why="# Зачем: сборка встроенного python ставит зависимости с\n"
             "# --require-hashes, иначе в подписанный бандл уезжает то, что\n"
-            "# лежало на PyPI в минуту сборки (аудит 16.08).\n"),
+            "# лежало на PyPI в минуту сборки (аудит 16.08).\n",
+        min_macos="14.0"),
     "nemotron": Target(
         CODE / "requirements-nemotron.in", CODE / "requirements-nemotron.lock", nemotron_deps,
         source="# Сгенерировано scripts/lock_runtime_deps.py nemotron из MLX_AUDIO_VERSION\n"
@@ -136,7 +137,7 @@ TARGETS = {
 }
 
 
-def compile_lock(target: Target, uv: str) -> int:
+def compile_lock(target: Target, uv: str, *, upgrade: bool = False) -> int:
     """Вход цели → `uv pip compile` с хешами → шапка «кто ставит». Одна команда
     на все цели: платформа и Python общие."""
     target.input.write_text(target.source + "\n".join(target.deps()) + "\n", encoding="utf-8")
@@ -149,6 +150,8 @@ def compile_lock(target: Target, uv: str) -> int:
     cmd = [uv, "pip", "compile", target.input.name,
            "--generate-hashes", "--python-version", PYTHON_VERSION,
            "--python-platform", "macos", "-o", target.lock.name]
+    if upgrade:
+        cmd.append("--upgrade")
     env = dict(os.environ)
     if target.min_macos:
         env["MACOSX_DEPLOYMENT_TARGET"] = target.min_macos
@@ -170,11 +173,13 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("target", nargs="?", default="runtime", choices=sorted(TARGETS),
                     help="какой лок пересобрать (по умолчанию runtime — бандл приложения)")
+    ap.add_argument("--upgrade", action="store_true",
+                    help="разрешить uv поднять зафиксированные в локе версии внутри диапазонов")
     args = ap.parse_args(argv)
     uv = shutil.which("uv")
     if not uv:
         raise SystemExit("нужен uv: brew install uv (или pipx install uv)")
-    return compile_lock(TARGETS[args.target], uv)
+    return compile_lock(TARGETS[args.target], uv, upgrade=args.upgrade)
 
 
 if __name__ == "__main__":

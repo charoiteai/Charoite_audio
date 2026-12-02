@@ -106,13 +106,13 @@ only). Details of the channel decision are in section 4.
   development venv (a test keeps the pin here equal to the constant):
 
   ```bash
-  .venv/bin/pip install "mlx-audio==0.5.9"
+  .venv/bin/pip install "mlx-audio==0.6.9"
   .venv/bin/hf download mlx-community/Nemotron-3-Diarization --local-dir models/diar/nemotron
   ```
 
   Raising it: change `MLX_AUDIO_VERSION`, run
   `.venv/bin/python scripts/lock_runtime_deps.py nemotron` (needs `uv`), update
-  the recipes in both `DIARIZATION.md` (English and Russian). The `.in` file and
+  the recipes in `DIARIZATION.md` (English, Russian, and Chinese). The `.in` file and
   the lock are generated: a PR that edits only `.in` stays red.
 - **Network.** `load_model` accepts only a local folder with `config.json` and
   weights; a repository id is refused with the download recipe.

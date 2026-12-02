@@ -56,7 +56,7 @@ nemotron_python: ""
 任何拒绝或失败都会按声道回退到 sherpa，并在逐字稿头部记录原因（`ENGINE_REFUSED_REASON`）。开发环境的依赖锁定版本为 `MLX_AUDIO_VERSION`（`src/diarize_nemotron.py`）：
 
 ```bash
-.venv/bin/pip install "mlx-audio==0.5.9"
+.venv/bin/pip install "mlx-audio==0.6.9"
 .venv/bin/hf download mlx-community/Nemotron-3-Diarization --local-dir models/diar/nemotron
 ```
 

@@ -89,11 +89,11 @@ nemotron_python: ""         # пусто: окружение из scripts/instal
 - **Версия.** Проверенная версия `mlx-audio` задана константой `MLX_AUDIO_VERSION` в `src/diarize_nemotron.py`; `version_verdict` отказывает при другом `major.minor` и предупреждает при другом patch. Рецепт для dev-окружения (тест проверяет совпадение пина с константой):
 
   ```bash
-  .venv/bin/pip install "mlx-audio==0.5.9"
+  .venv/bin/pip install "mlx-audio==0.6.9"
   .venv/bin/hf download mlx-community/Nemotron-3-Diarization --local-dir models/diar/nemotron
   ```
 
-  При обновлении: поменяйте `MLX_AUDIO_VERSION`, запустите `.venv/bin/python scripts/lock_runtime_deps.py nemotron` (нужен `uv`) и обновите рецепты в обоих `DIARIZATION.md` (EN и RU). Файлы `.in` и `.lock` генерируются автоматически.
+  При обновлении: поменяйте `MLX_AUDIO_VERSION`, запустите `.venv/bin/python scripts/lock_runtime_deps.py nemotron` (нужен `uv`) и обновите рецепты в `DIARIZATION.md` (EN, RU и ZH). Файлы `.in` и `.lock` генерируются автоматически.
 - **Сеть.** `load_model` принимает только локальную папку с `config.json` и весами; идентификатор репозитория отклоняется с подсказкой команды скачивания.
 - **Голоса.** Кэш голосов живёт только в оперативной памяти и умирает с процессом; на диск ничего производного от голоса не пишется (`tests/test_no_voice_biometrics.py`).
 - **Лицензия.** Веса распространяются под NVIDIA OpenMDW 1.1 и никогда не коммитятся в репозиторий.

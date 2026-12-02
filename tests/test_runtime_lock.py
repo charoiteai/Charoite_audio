@@ -202,17 +202,22 @@ def test_without_arguments_the_bundle_lock_is_rebuilt_and_nothing_else(monkeypat
     import lock_runtime_deps as lrd
     calls = []
     monkeypatch.setattr(lrd.shutil, "which", lambda name: "/bin/uv")
-    monkeypatch.setattr(lrd, "compile_lock", lambda target, uv: calls.append((target, uv)) or 0)
+    monkeypatch.setattr(lrd, "compile_lock",
+                        lambda target, uv, *, upgrade=False: calls.append((target, uv, upgrade)) or 0)
     assert lrd.main([]) == 0
-    assert calls == [(lrd.TARGETS["runtime"], "/bin/uv")]
+    assert calls == [(lrd.TARGETS["runtime"], "/bin/uv", False)]
     assert (lrd.TARGETS["runtime"].input, lrd.TARGETS["runtime"].lock) == (INPUT, LOCK)
     assert lrd.main(["nemotron"]) == 0
-    assert calls[-1] == (lrd.TARGETS["nemotron"], "/bin/uv")
+    assert calls[-1] == (lrd.TARGETS["nemotron"], "/bin/uv", False)
+    assert lrd.main(["--upgrade"]) == 0
+    assert calls[-1] == (lrd.TARGETS["runtime"], "/bin/uv", True)
+    assert lrd.main(["nemotron", "--upgrade"]) == 0
+    assert calls[-1] == (lrd.TARGETS["nemotron"], "/bin/uv", True)
 
 
 def test_one_compile_command_for_every_target_with_the_platform_floor_only_where_named(monkeypatch, tmp_path):
     """Команда uv одна на все цели; минимальная macOS уходит в окружение uv и в шапку лока
-    только у цели, которая её назвала (бандл — умолчание uv, как было)."""
+    только у цели, у которой задан `min_macos` (при пустом поле — умолчание uv)."""
     import lock_runtime_deps as lrd
     seen = []
 
@@ -282,3 +287,26 @@ def test_a_lock_target_cannot_be_changed_in_place():
     import lock_runtime_deps as lrd
     with pytest.raises(dataclasses.FrozenInstanceError):
         lrd.TARGETS["nemotron"].min_macos = "13.0"
+
+
+def test_runtime_lock_targets_macos_14_and_upgrade_flag_reaches_uv(monkeypatch, tmp_path):
+    """Бандл требует macOS 14.0+ (как app/Package.swift и колёса onnxruntime >= 1.24),
+    а флаг --upgrade доходит до uv pip compile только по явному запросу."""
+    import lock_runtime_deps as lrd
+    assert lrd.TARGETS["runtime"].min_macos == "14.0"
+    assert "# min-macos: 14.0" in LOCK.read_text(encoding="utf-8").splitlines()[:8]
+
+    seen = []
+
+    def run(cmd, cwd, env):
+        seen.append(cmd)
+        (tmp_path / cmd[cmd.index("-o") + 1]).write_text("# uv\na==1 \\\n    --hash=sha256:00\n", encoding="utf-8")
+        return lrd.subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(lrd.subprocess, "run", run)
+    target = lrd.Target(tmp_path / "r.in", tmp_path / "r.lock", lambda: ["a>=1"],
+                        source="# src\n", why="# why\n", min_macos="14.0")
+    assert lrd.compile_lock(target, "/bin/uv") == 0
+    assert lrd.compile_lock(target, "/bin/uv", upgrade=True) == 0
+    assert "--upgrade" not in seen[0]
+    assert "--upgrade" in seen[1]
