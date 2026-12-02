@@ -350,14 +350,15 @@ def _valid_quarantine_entry(item: object, now: float) -> dict | None:
         return None
     if not (isinstance(reason, str) and _REASON_CODE_RE.match(reason)):
         return None
-    clamped_expires = min(float(expires), now + QUARANTINE_TTL_S)
+    clamped_updated = min(float(updated), now)
+    clamped_expires = min(float(expires), clamped_updated + QUARANTINE_TTL_S)
     if clamped_expires <= now:
         return None
     return {
         "graph_key": gk,
         "input_key": ik,
         "count": count,
-        "updated_at": min(float(updated), now),
+        "updated_at": clamped_updated,
         "expires_at": clamped_expires,
         "reason": reason,
     }

@@ -288,7 +288,9 @@ def test_quarantine_store_clamps_clock_prunes_expired_and_guards_lock_or_io(tmp_
 
     loaded = graphs.read_dossier_quarantine(data_root, now=now)
     assert set(loaded) == {tk_ok}
-    assert loaded[tk_ok]["expires_at"] == now + graphs.QUARANTINE_TTL_S
+    assert loaded[tk_ok]["expires_at"] == (now - 10) + graphs.QUARANTINE_TTL_S
+    # Чрезмерный persisted expires_at не продлевается скользяще от каждого чтения
+    assert graphs.read_dossier_quarantine(data_root, now=now + graphs.QUARANTINE_TTL_S) == {}
 
     # При отказе лока commit_dossier_quarantine возвращает False и не трогает файл
     import file_locks
@@ -393,6 +395,18 @@ def test_clean_run_creates_no_quarantine_files_and_reload_rechecks_quarantine(tm
     monkeypatch.setattr(nd, "_drive", edit_before_build)
     r2 = nd.run(g2, CFG, full=False, dry=False, limit=None)
     assert calls["n"] == 0 and r2["карантин"] == 1 and r2["пропущено"] == 1
+    # Восстановленная перезагрузкой запись карантина не стирается скан-очисткой
+    surviving = graphs.read_dossier_quarantine(data_root, now=now_box["t"])
+    assert tk2 in surviving and surviving[tk2]["input_key"] == ik_edited
+    # При несовпадающем input_key (stale) и не-карантинном отказе _build не отменяет скан-очистку
+    g3 = _make_graph(tmp_path / "r3", theme="УстаревшийКлюч", with_dossier=False)
+    gk3 = graphs.quarantine_graph_key(g3)
+    tk3 = graphs.quarantine_topic_key(gk3, "УстаревшийКлюч")
+    graphs.commit_dossier_quarantine(data_root, set(), {tk3: (gk3, "stale-ik", "format_refused")}, now=now_box["t"])
+    monkeypatch.setattr(nd, "_drive", orig_drive)
+    monkeypatch.setattr(nd, "generate", lambda *a, **k: "")
+    nd.run(g3, CFG, full=False, dry=False, limit=None)
+    assert tk3 not in graphs.read_dossier_quarantine(data_root, now=now_box["t"])
 
 
 def test_quarantine_store_and_nightly_boundary_contracts(tmp_path, monkeypatch, capsys, isolated_env):
@@ -583,6 +597,18 @@ def test_quarantine_store_and_nightly_boundary_contracts(tmp_path, monkeypatch, 
     )
     out_js = nd.run_all([g_ref2], CFG, full=False, dry=False)
     assert out_js.telemetry.snapshot()["final_reasons"].get(telemetry.Reason.EMPTY.value, 0) == 1
+    assert graphs.read_dossier_quarantine(data_root, now=now) == {}
+
+    # Ошибка публикации индекса сохраняет накопленные clears, но не пишет новые failures
+    g_idx_clear = _make_graph(tmp_path / "r_idx_clear", theme="ИндексОчистка", with_dossier=False)
+    g_idx_fail = _make_graph(tmp_path / "r_idx_fail", theme="ИндексОтказ", with_dossier=False)
+    gk_ic = graphs.quarantine_graph_key(g_idx_clear)
+    tk_ic = graphs.quarantine_topic_key(gk_ic, "ИндексОчистка")
+    graphs.commit_dossier_quarantine(data_root, set(), {tk_ic: (gk_ic, "old-stale-ik", "format_refused")}, now=now)
+    monkeypatch.setattr(nd, "generate", lambda theme, *a, **k: GOOD_BODY if theme == "ИндексОчистка" else "плохой ответ")
+    monkeypatch.setattr(dossier, "rebuild_index", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("index boom")))
+    with pytest.raises(RuntimeError, match="index boom"):
+        nd.run_all([g_idx_clear, g_idx_fail], CFG, full=False, dry=False)
     assert graphs.read_dossier_quarantine(data_root, now=now) == {}
 
 

@@ -662,6 +662,9 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT) -> float | Non
     sig = g.quarantine_sigs.get(decision.action, "")
     input_key = _topic_input_key(decision.action, members, g.files, loaded, decision, sig)
     if not g.full and topic_key and g.quarantine_entries:
+        stored = g.quarantine_entries.get(topic_key)
+        if stored and stored.get("input_key") == input_key:
+            g.quarantine_clears.discard(topic_key)
         if graphs.is_dossier_quarantined(g.quarantine_entries, topic_key, input_key, now=wall_clock()):
             g.skipped += 1
             g.quarantined += 1
@@ -1048,20 +1051,24 @@ def run_all(paths: list[pathlib.Path], c: dict, *, full: bool, dry: bool,
                         g.index_failed = True
                         if not original_error:
                             raise
-                if not dry:
-                    clears: set[str] = set()
-                    for g in out.graphs:
-                        clears |= g.quarantine_clears
-                    total_refusals = sum(g.отказы for g in out.graphs)
-                    failures: dict[str, tuple[str, str, str]] = {}
-                    if not full and not original_error and not is_mass_refusal(out.attempts, total_refusals):
-                        for g in out.graphs:
-                            failures.update(g.quarantine_failures)
-                    graphs.commit_dossier_quarantine(_root(), clears, failures, now=wall_clock())
             finally:
-                out.telemetry.scan_failed = len(out.scan_failed)
-                out.telemetry.index_failed = sum(g.index_failed for g in out.graphs)
-                out.telemetry.quarantined_topics = sum(g.quarantined for g in out.graphs)
+                try:
+                    if not dry:
+                        clears: set[str] = set()
+                        for g in out.graphs:
+                            clears |= g.quarantine_clears
+                        total_refusals = sum(g.отказы for g in out.graphs)
+                        failures: dict[str, tuple[str, str, str]] = {}
+                        if (not full and not original_error
+                                and not any(g.index_failed for g in out.graphs)
+                                and not is_mass_refusal(out.attempts, total_refusals)):
+                            for g in out.graphs:
+                                failures.update(g.quarantine_failures)
+                        graphs.commit_dossier_quarantine(_root(), clears, failures, now=wall_clock())
+                finally:
+                    out.telemetry.scan_failed = len(out.scan_failed)
+                    out.telemetry.index_failed = sum(g.index_failed for g in out.graphs)
+                    out.telemetry.quarantined_topics = sum(g.quarantined for g in out.graphs)
     return out
 
 
