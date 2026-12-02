@@ -467,15 +467,36 @@ def test_quarantine_store_and_nightly_boundary_contracts(tmp_path, monkeypatch, 
         {"graph_key": gk, "input_key": "k", "count": 2, "updated_at": now, "expires_at": float("inf"), "reason": "ok"}, now
     ) is None
 
-    # strict_io=True пробрасывает OSError, strict_io=False / active_count / commit гасят OSError
+    # strict_io=True пробрасывает OSError, дефолт strict_io=False / active_count / commit гасят OSError
+    assert graphs.is_dossier_quarantined(
+        {tk1: {"graph_key": gk, "input_key": "ik1", "count": 2,
+               "updated_at": now - 10, "expires_at": now, "reason": "ok"}},
+        tk1, "ik1", now=now,
+    ) is False
     qpath.unlink()
     qpath.mkdir()
     with pytest.raises(OSError):
         graphs.read_dossier_quarantine(data_root, now=now, strict_io=True)
-    assert graphs.read_dossier_quarantine(data_root, now=now, strict_io=False) == {}
+    assert graphs.read_dossier_quarantine(data_root, now=now) == {}
     assert graphs.active_dossier_quarantine_count(data_root, g, now=now) == 0
     assert graphs.commit_dossier_quarantine(data_root, set(), {tk1: (gk, "ik1", "format_refused")}, now=now) is False
     qpath.rmdir()
+
+    # При OSError чтения файла commit_dossier_quarantine (strict_io=True) не перезатирает файл
+    assert graphs.commit_dossier_quarantine(data_root, set(), {tk1: (gk, "ik1", "format_refused")}, now=now) is True
+    saved_before_io_err = qpath.read_text(encoding="utf-8")
+    orig_read_text = pathlib.Path.read_text
+
+    def fail_read_qpath(self, *a, **k):
+        if self == qpath:
+            raise PermissionError("transient read error")
+        return orig_read_text(self, *a, **k)
+
+    monkeypatch.setattr(pathlib.Path, "read_text", fail_read_qpath)
+    assert graphs.commit_dossier_quarantine(data_root, set(), {tk2: (gk, "ik2", "format_refused")}, now=now) is False
+    monkeypatch.setattr(pathlib.Path, "read_text", orig_read_text)
+    assert qpath.read_text(encoding="utf-8") == saved_before_io_err
+    qpath.unlink()
 
     # reconcile_graph_quarantine: не трогает другой граф и пустой input_key, чистит отсутствующий/сменённый
     stale = graphs.reconcile_graph_quarantine({
@@ -486,13 +507,20 @@ def test_quarantine_store_and_nightly_boundary_contracts(tmp_path, monkeypatch, 
     }, gk, {tk1: "ik1", tk2: "ik2-new", tk_skew_ok: ""})
     assert stale == {tk2}
 
-    # nightly_dossier helpers: _quarantine_signature, _topic_input_key, is_mass_refusal, dry & format_refused vs empty
+    # nightly_dossier helpers: _quarantine_signature, _topic_input_key, _refusal_detail, is_mass_refusal
     assert nd._quarantine_signature("rebuild", {}, "custom-gen") == "custom-gen"
     assert nd._quarantine_signature("add", {}, "custom-gen") == ""
     sig_add = nd._quarantine_signature("add", CFG, "custom-gen")
     sig_reb = nd._quarantine_signature("rebuild", CFG, "")
-    assert sig_add and sig_reb and sig_add != sig_reb and sig_add != "custom-gen"
+    expected_window = nd._generator_window(dossier_incremental.local_config(CFG), dossier_incremental.MIN_AUTO_CONTEXT)
+    assert sig_add == dossier_incremental.incremental_input("synthetic-local:35b", expected_window)
+    assert sig_reb == dossier.generator_input("synthetic-local:35b", expected_window)
+    assert sig_add != sig_reb and sig_add != "custom-gen"
+    with monkeypatch.context() as mp:
+        mp.setattr(dossier_incremental, "local_config", lambda _c: (_ for _ in ()).throw(RuntimeError("boom")))
+        assert nd._quarantine_signature("add", CFG, "") == ""
     assert nd._topic_input_key("add", [], {}, dossier.DossierLoad("missing", None), dossier.Plan("build", []), "") == ""
+    assert nd._refusal_detail(dossier_incremental.Refused("ctx", reason=telemetry.Reason.CONTEXT)) == telemetry.Detail.CONTEXT_BUDGET
     assert nd.is_mass_refusal(10, 2) is False and nd.is_mass_refusal(10, 3) is True
     assert nd.is_mass_refusal(40, 3) is False and nd.is_mass_refusal(40, 4) is True
 
@@ -506,12 +534,56 @@ def test_quarantine_store_and_nightly_boundary_contracts(tmp_path, monkeypatch, 
     assert out_dry.graphs[0].result()["карантин"] == 0 and not qpath.exists()
     nd.run_all([g], CFG, full=False, dry=False)
     nd.run_all([g], CFG, full=False, dry=False)
-    capsys.readouterr()
     out_q = nd.run_all([g], CFG, full=False, dry=False)
     assert out_q.graphs[0].result()["карантин"] == 1
     assert out_q.telemetry.quarantined_topics == 1
     capsys.readouterr()
     out_q.graphs[0].report()
     assert "карантин 1" in capsys.readouterr().out
+
+    # Прямой _scan: now= в будущем истекает запись; full=True не карантинит и не запускает reconcile
+    entries_active = graphs.read_dossier_quarantine(data_root, now=now)
+    sigs = {"add": sig_add, "rebuild": sig_reb}
+    g_future, _ = nd._scan(g, False, "2026-08-02", "20260802", "",
+                           quarantine_entries=entries_active, quarantine_sigs=sigs,
+                           now=now + graphs.QUARANTINE_TTL_S + 10)
+    assert g_future.quarantined == 0
+    g_full, cands_full = nd._scan(g, True, "2026-08-02", "20260802", "",
+                                  quarantine_entries=entries_active, quarantine_sigs=sigs, now=now)
+    assert g_full.quarantined == 0 and g_full.quarantine_clears == set() and len(cands_full) == 1
+    # Прямой _build с full=True игнорирует карантин, даже если entries заполнены
+    built_calls = {"n": 0}
+    monkeypatch.setattr(nd, "generate", lambda *a, **k: (built_calls.__setitem__("n", built_calls["n"] + 1) or GOOD_BODY))
+    cands_full[0].g.quarantine_entries = entries_active
+    cands_full[0].g.quarantine_sigs = sigs
+    assert nd._build(cands_full[0], CFG) is not None and built_calls["n"] == 1
+    qpath.unlink()
+
+    # Refused внутри rebuild generate(): карантинится только whitelist, reason=None → telemetry VALIDATION
+    g_ref1 = _make_graph(tmp_path / "r_ref1", theme="ОтказРебилда", with_dossier=False)
+    g_ref2 = _make_graph(tmp_path / "r_ref2", theme="ОтказЖсон", with_dossier=False)
+    monkeypatch.setattr(
+        nd, "generate",
+        lambda *a, **k: (_ for _ in ()).throw(
+            dossier_incremental.Refused("sup", detail=telemetry.Detail.AUDIT_SUPPORT_REJECTED)
+        ),
+    )
+    out_r1 = nd.run_all([g_ref1], CFG, full=False, dry=False)
+    assert out_r1.telemetry.snapshot()["final_reasons"].get(telemetry.Reason.VALIDATION.value, 0) == 1
+    nd.run_all([g_ref1], CFG, full=False, dry=False)
+    out_r3 = nd.run_all([g_ref1], CFG, full=False, dry=False)
+    assert out_r3.graphs[0].result()["карантин"] == 1
+    qpath.unlink()
+
+    monkeypatch.setattr(
+        nd, "generate",
+        lambda *a, **k: (_ for _ in ()).throw(
+            dossier_incremental.Refused("ctx", reason=telemetry.Reason.EMPTY, detail=telemetry.Detail.CONTEXT_BUDGET)
+        ),
+    )
+    out_js = nd.run_all([g_ref2], CFG, full=False, dry=False)
+    assert out_js.telemetry.snapshot()["final_reasons"].get(telemetry.Reason.EMPTY.value, 0) == 1
+    assert graphs.read_dossier_quarantine(data_root, now=now) == {}
+
 
 

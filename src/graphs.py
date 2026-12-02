@@ -300,6 +300,8 @@ def where() -> str:
 QUARANTINE_THRESHOLD = 2
 QUARANTINE_TTL_S = 7 * 86400
 QUARANTINE_CLOCK_SKEW_S = 60
+QUARANTINE_LOCK_ATTEMPTS = 50
+QUARANTINE_LOCK_PAUSE_S = 0.1
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _REASON_CODE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
 
@@ -320,7 +322,7 @@ def quarantine_graph_key(graph: pathlib.Path) -> str:
 
 def quarantine_topic_key(graph_key: str, theme: str) -> str:
     """Content-free SHA-256 ключ пары (граф, тема) без открытых имён в logs/."""
-    raw = json.dumps([graph_key, theme], ensure_ascii=False).encode("utf-8")
+    raw = json.dumps([graph_key, theme]).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -447,7 +449,9 @@ def commit_dossier_quarantine(root: pathlib.Path, clears: set[str],
     try:
         charoite_paths.secure_dir(lock_path.parent)
         with lock_path.open("a", encoding="utf-8") as lf:
-            if not file_locks.acquire_exclusive(lf, attempts=50, pause=0.1):
+            if not file_locks.acquire_exclusive(
+                lf, attempts=QUARANTINE_LOCK_ATTEMPTS, pause=QUARANTINE_LOCK_PAUSE_S
+            ):
                 return False
             state = read_dossier_quarantine(root, now=now_ts, strict_io=True)
             for tk in clears:
@@ -465,7 +469,7 @@ def commit_dossier_quarantine(root: pathlib.Path, clears: set[str],
                     "expires_at": now_ts + QUARANTINE_TTL_S,
                     "reason": reason,
                 }
-            payload = json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+            payload = json.dumps(state) + "\n"
             safe_write.write_text(data_path, payload, mode=0o600)
             return True
     except OSError:

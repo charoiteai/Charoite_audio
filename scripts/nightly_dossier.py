@@ -211,8 +211,7 @@ def _topic_input_key(action: str, members: list[str], files: dict,
         return ""
     member_hashes = [(m, files[m].get("sha256", "")) for m in sorted(members)]
     loaded_hash = hashlib.sha256(loaded.raw).hexdigest() if loaded.raw is not None else ""
-    payload = json.dumps([action, sig, loaded_hash, member_hashes, sorted(decision.new)],
-                         ensure_ascii=False)
+    payload = json.dumps([action, sig, loaded_hash, member_hashes, sorted(decision.new)])
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -645,14 +644,12 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT) -> float | Non
     g, theme, members, fp = cand.g, cand.theme, cand.members, cand.fp
     path = g.folder / f"{theme}.md"
     loaded = cand.loaded
-    reloaded = False
     if safe_write.stat_snapshot(path) != cand.mtime:
         # Досье правили после скана (автор в Obsidian): снимок устарел, иначе
         # сверка после генерации выбросит её как «изменилось за время
         # генерации» (вход in3 №621, DS M2).
         loaded = g.reads.reload(path)
         g.keep(theme, members, loaded, fp)
-        reloaded = True
     decision = dossier.plan(loaded, members, g.snapshot, schema=CHAROITE,
                             on_disk=False, force=g.full)
     if decision.action in ("skip", "hold"):
@@ -664,7 +661,7 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT) -> float | Non
     topic_key = graphs.quarantine_topic_key(g.graph_key, theme) if g.graph_key else ""
     sig = g.quarantine_sigs.get(decision.action, "")
     input_key = _topic_input_key(decision.action, members, g.files, loaded, decision, sig)
-    if reloaded and not g.full and topic_key and g.quarantine_entries:
+    if not g.full and topic_key and g.quarantine_entries:
         if graphs.is_dossier_quarantined(g.quarantine_entries, topic_key, input_key, now=wall_clock()):
             g.skipped += 1
             g.quarantined += 1

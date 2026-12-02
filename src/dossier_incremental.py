@@ -1314,7 +1314,7 @@ def incremental_input(model: str, num_ctx: int | list | None = None) -> str:
         APPEND_FEEDBACK_RESPONSE_CHARS, QUOTE_FEEDBACK_LIMIT,
         QUOTE_FEEDBACK_CHARS, VALIDATOR_NOTE_CHARS,
         model, num_ctx,
-    ], ensure_ascii=False)
+    ])
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
 
 
