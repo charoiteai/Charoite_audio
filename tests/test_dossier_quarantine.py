@@ -478,6 +478,9 @@ def test_quarantine_store_and_nightly_boundary_contracts(tmp_path, monkeypatch, 
         {"graph_key": gk, "input_key": "k", "count": 2, "updated_at": float("nan"), "expires_at": now + 60, "reason": "ok"}, now
     ) is None
     assert graphs._valid_quarantine_entry(
+        {"graph_key": gk, "input_key": "k", "count": 2, "updated_at": 0, "expires_at": 200, "reason": "ok"}, 100
+    ) is None
+    assert graphs._valid_quarantine_entry(
         {"graph_key": gk, "input_key": "k", "count": 2, "updated_at": now, "expires_at": float("inf"), "reason": "ok"}, now
     ) is None
 
