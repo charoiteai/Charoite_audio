@@ -636,6 +636,8 @@ def test_stage_refusals_covers_append_deterministic_semantic_and_audit_support(w
          {"audit_support": {"audit_support_rejected": 1}}),
     ]
     for replies, expected_stage in cases:
+        # Each case exercises an independent stage refusal on the same fixture topic.
+        nd.charoite_paths.log_path(nd._root(), "dossier_quarantine").unlink(missing_ok=True)
         monkeypatch.setattr(inc, "local_complete", _seq_replies(replies))
         result = nd.run_all([graph], LOCAL, full=False, dry=False)
         snap = result.telemetry.snapshot()

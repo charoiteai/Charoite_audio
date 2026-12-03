@@ -11,9 +11,13 @@ iCloud-Obsidian: одного захардкоженного пути мало �
 """
 from __future__ import annotations
 
+import hashlib
+import json
+import math
 import os
 import contextlib
 import pathlib
+import re
 import sys
 import time
 
@@ -289,3 +293,185 @@ def all_graphs(marker: str) -> list[pathlib.Path]:
 def where() -> str:
     """Человеческий ответ на «а где ты вообще искал»."""
     return " и ".join(str(r) for r in roots())
+
+
+# ─────────────────────────── карантин отказов досье (№1137) ───────────────────────────
+
+QUARANTINE_THRESHOLD = 2
+QUARANTINE_TTL_S = 7 * 86400
+QUARANTINE_CLOCK_SKEW_S = 60
+QUARANTINE_LOCK_ATTEMPTS = 50
+QUARANTINE_LOCK_PAUSE_S = 0.1
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_REASON_CODE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+
+
+def quarantine_graph_key(graph: pathlib.Path) -> str:
+    """Канонический SHA-256 ключ графа: един для nightly_dossier и morning_brief.
+
+    Использует physical_graph (канонический регистр на APFS и развёрнутые симлинки),
+    с фолбэком на expanduser().resolve() только если каталога на диске ещё/уже нет.
+    """
+    expanded = graph.expanduser()
+    try:
+        phys, _ = charoite_paths.physical_graph(expanded)
+    except FileNotFoundError:
+        phys = expanded.resolve()
+    return hashlib.sha256(str(phys).encode("utf-8")).hexdigest()
+
+
+def quarantine_topic_key(graph_key: str, theme: str) -> str:
+    """Content-free SHA-256 ключ пары (граф, тема) без открытых имён в logs/."""
+    raw = json.dumps([graph_key, theme]).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _valid_quarantine_entry(item: object, now: float) -> dict | None:
+    if not isinstance(item, dict):
+        return None
+    gk = item.get("graph_key")
+    ik = item.get("input_key")
+    count = item.get("count")
+    updated = item.get("updated_at")
+    expires = item.get("expires_at")
+    reason = item.get("reason")
+    if not (isinstance(gk, str) and _HEX64_RE.match(gk)):
+        return None
+    if not (isinstance(ik, str) and ik):
+        return None
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+        return None
+    if (isinstance(updated, bool) or not isinstance(updated, (int, float))
+            or not math.isfinite(updated) or updated <= 0
+            or updated > now + QUARANTINE_CLOCK_SKEW_S):
+        return None
+    if (isinstance(expires, bool) or not isinstance(expires, (int, float))
+            or not math.isfinite(expires)):
+        return None
+    if not (isinstance(reason, str) and _REASON_CODE_RE.match(reason)):
+        return None
+    clamped_updated = min(float(updated), now)
+    clamped_expires = min(float(expires), clamped_updated + QUARANTINE_TTL_S)
+    if clamped_expires <= now:
+        return None
+    return {
+        "graph_key": gk,
+        "input_key": ik,
+        "count": count,
+        "updated_at": clamped_updated,
+        "expires_at": clamped_expires,
+        "reason": reason,
+    }
+
+
+def read_dossier_quarantine(root: pathlib.Path, *, now: float | None = None,
+                            strict_io: bool = False) -> dict[str, dict]:
+    """Читает валидные непросроченные записи карантина; битый JSON → {}."""
+    now_ts = time.time() if now is None else float(now)
+    path = charoite_paths.log_path(root, "dossier_quarantine")
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except (FileNotFoundError, UnicodeDecodeError):
+        return {}
+    except OSError:
+        if strict_io:
+            raise
+        return {}
+    try:
+        data = json.loads(raw_text)
+    except ValueError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out: dict[str, dict] = {}
+    for tk, entry in data.items():
+        if not (isinstance(tk, str) and _HEX64_RE.match(tk)):
+            continue
+        clean = _valid_quarantine_entry(entry, now_ts)
+        if clean is not None:
+            out[tk] = clean
+    return out
+
+
+def is_dossier_quarantined(entries: dict[str, dict], topic_key: str, input_key: str,
+                           *, now: float | None = None) -> bool:
+    """True, только если тема набрала порог отказов на том же input_key и срок не истёк."""
+    if not input_key:
+        return False
+    entry = entries.get(topic_key)
+    if not isinstance(entry, dict):
+        return False
+    now_ts = time.time() if now is None else float(now)
+    clean = _valid_quarantine_entry(entry, now_ts)
+    if clean is None:
+        return False
+    return clean["input_key"] == input_key and clean["count"] >= QUARANTINE_THRESHOLD
+
+
+def active_dossier_quarantine_count(root: pathlib.Path, graph: pathlib.Path,
+                                    *, now: float | None = None) -> int:
+    """Число активных (count >= порога и не просроченных) карантинных тем для графа."""
+    try:
+        gk = quarantine_graph_key(graph)
+        entries = read_dossier_quarantine(root, now=now, strict_io=False)
+    except OSError:
+        return 0
+    return sum(1 for e in entries.values()
+               if e["graph_key"] == gk and e["count"] >= QUARANTINE_THRESHOLD)
+
+
+def reconcile_graph_quarantine(entries: dict[str, dict], graph_key: str,
+                               active_inputs: dict[str, str]) -> set[str]:
+    """Ключи карантина графа, ставшие неактуальными: тема исчезла/skip/hold или сменился input_key."""
+    stale: set[str] = set()
+    for tk, entry in entries.items():
+        if entry.get("graph_key") != graph_key:
+            continue
+        if tk not in active_inputs:
+            stale.add(tk)
+        elif active_inputs[tk] and entry.get("input_key") != active_inputs[tk]:
+            stale.add(tk)
+    return stale
+
+
+def commit_dossier_quarantine(root: pathlib.Path, clears: set[str],
+                              failures: dict[str, tuple[str, str, str]],
+                              *, now: float | None = None) -> bool:
+    """Атомарное слияние дельт карантина под выделенным замком и прунинг истёкших записей."""
+    data_path = charoite_paths.log_path(root, "dossier_quarantine")
+    if not failures and not data_path.exists():
+        return True
+    if not clears and not failures:
+        return True
+    now_ts = time.time() if now is None else float(now)
+    lock_path = charoite_paths.log_path(root, "dossier_quarantine_lock")
+    import file_locks
+    from charoite_graph import safe_write
+    try:
+        charoite_paths.secure_dir(lock_path.parent)
+        with lock_path.open("a", encoding="utf-8") as lf:
+            if not file_locks.acquire_exclusive(
+                lf, attempts=QUARANTINE_LOCK_ATTEMPTS, pause=QUARANTINE_LOCK_PAUSE_S
+            ):
+                return False
+            state = read_dossier_quarantine(root, now=now_ts, strict_io=True)
+            for tk in clears:
+                state.pop(tk, None)
+            for tk, (gk, ik, reason) in failures.items():
+                if not (_HEX64_RE.match(tk) and _HEX64_RE.match(gk) and ik and _REASON_CODE_RE.match(reason)):
+                    continue
+                prev = state.get(tk)
+                count = (prev["count"] + 1) if (prev and prev["input_key"] == ik) else 1
+                state[tk] = {
+                    "graph_key": gk,
+                    "input_key": ik,
+                    "count": count,
+                    "updated_at": now_ts,
+                    "expires_at": now_ts + QUARANTINE_TTL_S,
+                    "reason": reason,
+                }
+            payload = json.dumps(state) + "\n"
+            safe_write.write_text(data_path, payload, mode=0o600)
+            return True
+    except OSError:
+        return False

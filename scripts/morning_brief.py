@@ -202,6 +202,15 @@ def _bench_alert(graph: pathlib.Path, max_age_h: int = 36) -> list[str]:
     return out
 
 
+def _dossier_quarantine_alert(graph: pathlib.Path) -> list[str]:
+    """Число тем в активном карантине отказов ночного досье (без имён тем, №1137)."""
+    n = graphs.active_dossier_quarantine_count(resolve_root(__file__), graph)
+    if n <= 0:
+        return []
+    return [f"- ⚠️ досье в карантине: {n} — повторные отказы на текущих источниках "
+            "(пересобрать: nightly_dossier.py --full)"]
+
+
 def build_brief(graph: pathlib.Path) -> str | None:
     archive = graph / "Встречи-архив"
     cores_dir = graph / "Ядра"
@@ -283,7 +292,7 @@ def build_brief(graph: pathlib.Path) -> str | None:
 
     # здоровье графа — из ночного graph_doctor (детерминированный линт):
     # только свежий отчёт (до 36 часов) и только по этому графу.
-    health = _graph_health(graph) + _bench_alert(graph)
+    health = _graph_health(graph) + _bench_alert(graph) + _dossier_quarantine_alert(graph)
     if health:
         lines += ["## Здоровье графа (ночной doctor)"] + health + [""]
     attest = _night_cloud(graph)
@@ -324,7 +333,7 @@ def main() -> None:
                     help="один граф (default: все графы vault с Встречи-архив)")
     args = ap.parse_args()
 
-    found = [args.graph] if args.graph else graphs.all_graphs("Встречи-архив")
+    found = [args.graph.expanduser()] if args.graph else graphs.all_graphs("Встречи-архив")
     if not found:
         # второй шаг ночной джобы: «графов нет» — не авария, а сообщение.
         # Раньше здесь был iterdir() по несуществующей iCloud-папке, то есть

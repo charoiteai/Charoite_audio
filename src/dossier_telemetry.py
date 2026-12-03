@@ -206,6 +206,7 @@ class Collector:
         self.stage_refusals = Counter()
         self.interrupted = False
         self.scan_failed = self.index_failed = self.scanned_topics = self.scan_refusals = 0
+        self.quarantined_topics = 0
 
     def snapshot(self) -> dict:
         return {
@@ -225,11 +226,13 @@ class Collector:
             "interrupted": self.interrupted, "scan_failed": self.scan_failed,
             "index_failed": self.index_failed, "topics_scanned": self.scanned_topics,
             "scan_refusals": self.scan_refusals,
+            "quarantined_topics": self.quarantined_topics,
         }
 
-    def scanned(self, *, topics: int, refused: int):
+    def scanned(self, *, topics: int, refused: int, quarantined: int = 0):
         self.scanned_topics += topics
         self.scan_refusals += refused
+        self.quarantined_topics += quarantined
         self.final_refusals += refused
         if refused:
             self.final_reasons[Reason.INPUT] += refused
