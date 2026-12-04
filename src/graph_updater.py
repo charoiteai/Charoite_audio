@@ -3748,14 +3748,12 @@ def _finish_refinement(tpath: pathlib.Path, cfg: dict, options: list[str], *, be
     """Publish against the final graph name and source, immediately before archival."""
     import debrief_pipeline
     if "--refine-before-archive" not in options:
-        if "--debrief-empty" in options:
-            debrief_pipeline.verify_empty(tpath)
-            if before_commit is not None:
-                before_commit()
-            return
         if before_commit is not None:
             before_commit()
-        debrief_pipeline.verify_publication(tpath)
+        if "--debrief-empty" in options:
+            debrief_pipeline.verify_empty(tpath)
+        else:
+            debrief_pipeline.verify_publication(tpath)
         return
 
     def heartbeat(event=None):

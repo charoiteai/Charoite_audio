@@ -192,7 +192,9 @@ def test_empty_valid_export_receipt_and_load_thread_contract(tmp_path, blocks):
     data = export_payload(blocks=blocks)
     path = tmp_path / f"{STAMP}.md.grounded.json"
     write_snapshot(path, data)
-    # Default allow_empty=False preserves export_empty refusal.
+    # Default allow_empty=False preserves export_empty refusal on both _validate_export and receipt.
+    with pytest.raises(ref.RefinementRefused, match="export_empty"):
+        ref._validate_export(data, STAMP)
     with pytest.raises(ref.RefinementRefused, match="export_empty"):
         ref.receipt(path, STAMP)
     binding = ref.receipt(path, STAMP, allow_empty=True)

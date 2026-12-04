@@ -1549,3 +1549,11 @@ def test_graph_dir_none_with_debrief_empty_runs_post_hook_without_llm(tmp_path, 
     monkeypatch.setenv("CHAROITE_ROOT", str(tmp_path))
     graph.main()
     assert hooks == [True]
+
+    # A post-meeting hook that mutates the transcript must fail verify_empty after running.
+    def mutating_hook(_cfg, path, _stamp):
+        path.write_text(path.read_text() + "\nПравка хука.\n")
+
+    monkeypatch.setattr(graph, "run_post_hook", mutating_hook)
+    with pytest.raises(refinement.RefinementRefused, match="publication_source_changed"):
+        graph.main()
