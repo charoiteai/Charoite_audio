@@ -161,3 +161,71 @@ def test_known_people_of_the_graph_fold_the_case(monkeypatch, tmp_path):
     assert rt.name_speakers(CFG, lines, known=rt.known_first_names(CFG)) == rt.NamesOutcome({"Собеседник 2": "Полина"}, rt.NamesOutcome.ANSWERED, 1)
     monkeypatch.setattr(rt.graphs, "graph_dir", lambda cfg=None, **k: None)
     assert rt.known_first_names(CFG) == ()
+
+
+def test_structured_quote_answer_and_prompt_without_example_names(monkeypatch):
+    """№1153: промпт не содержит буквальных имён-примеров, перечисляет метки,
+    парсер читает {quote, name}, а отсутствующие в sample метки игнорируются."""
+    captured: dict = {}
+
+    class _Fake:
+        def __init__(self, cfg):
+            pass
+
+        def complete(self, sample, *, system="", **k) -> str:
+            captured["sample"] = sample
+            captured["system"] = system
+            return json.dumps({
+                "Собеседник 1": {"quote": "Маш, ты смету видела?", "name": "?"},
+                "Собеседник 2": {"quote": "Маш, ты смету видела?", "name": "Маша"},
+                "Собеседник 9": {"quote": "Маш, ты смету видела?", "name": "Маша"},
+            }, ensure_ascii=False)
+
+    monkeypatch.setattr(llm_mod, "LLM", _Fake)
+    monkeypatch.setattr(rt, "_yield_to_live", lambda *a, **k: None)
+    lines = [
+        ("Собеседник 1", "Маш, ты смету видела? В прошлый раз Собеседник 3 её правил."),
+        ("Собеседник 2", "Видела, завтра пришлю"),
+    ]
+    out = rt.name_speakers(CFG, lines)
+    assert out == rt.NamesOutcome({"Собеседник 2": "Маша"}, rt.NamesOutcome.ANSWERED, 1)
+    assert "Сергей" not in captured["system"] and "Юля" not in captured["system"]
+    assert "Собеседник 1, Собеседник 2" in captured["system"]
+    assert "Собеседник 3" not in captured["system"]
+    assert "Игорь Ветров" in captured["system"]
+
+    # Метки с суффиксом «, муж» и голый «Собеседник» сохраняются целиком и не роняют сортировку
+    class _FakeTagged:
+        def __init__(self, cfg):
+            pass
+
+        def complete(self, sample, *, system="", **k) -> str:
+            captured["tagged_system"] = system
+            return json.dumps({
+                "Собеседник 1, муж": {"quote": "Привет, я Олег", "name": "Олег"},
+                "Собеседник": {"quote": "", "name": "?"},
+            }, ensure_ascii=False)
+
+    monkeypatch.setattr(llm_mod, "LLM", _FakeTagged)
+    tagged_lines = [("Собеседник 1, муж", "Привет, я Олег"), ("Собеседник", "Привет, Олег")]
+    assert rt.name_speakers(CFG, tagged_lines) == rt.NamesOutcome(
+        {"Собеседник 1, муж": "Олег"}, rt.NamesOutcome.ANSWERED, 1
+    )
+    assert "Собеседник 1, муж, Собеседник" in captured["tagged_system"]
+
+    # Нет нейтральных меток говорящего (даже при упоминании «Собеседник 3» в тексте) — модель не вызывается
+    called = {"n": 0}
+
+    class _FailIfCalled:
+        def __init__(self, cfg):
+            called["n"] += 1
+
+        def complete(self, *a, **k) -> str:
+            raise AssertionError("should not call model without Собеседник N labels")
+
+    monkeypatch.setattr(llm_mod, "LLM", _FailIfCalled)
+    assert rt.name_speakers(
+        CFG, [("Игорь Ветров", "В прошлой записи был Собеседник 3")]
+    ) == rt.NamesOutcome({}, rt.NamesOutcome.ANSWERED, 0)
+    assert called["n"] == 0
+

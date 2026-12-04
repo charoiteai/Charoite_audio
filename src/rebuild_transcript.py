@@ -1141,6 +1141,28 @@ class RebuildSkipped(typing.NamedTuple):
         return False
 
 
+def _speaker_label_sort_key(label: str) -> tuple[int, int, str]:
+    match = re.search(r"\d+", label)
+    return (0, int(match.group()), label) if match else (1, 0, label)
+
+
+def _name_speakers_system(labels: list[str], user_name: str) -> str:
+    """Системный промпт для name_speakers без буквальных имён-примеров (№1153)."""
+    owner = user_name.strip()
+    owner_clause = f" Имя владельца «{owner}» никому из «Собеседник N» не присваивай." if owner else ""
+    return (
+        f"По стенограмме определи личные имена ТОЛЬКО для меток: {', '.join(labels)}. "
+        "Правила: 1) Имя внутри реплики — почти всегда ОБРАЩЕНИЕ к другому "
+        "(обращающийся НЕ носит это имя; носитель — тот, кто отвечает следующей репликой). "
+        "2) Ставь имя, если человек представился сам ИЛИ в предыдущей реплике к нему обратились по имени и он ответил следующим. "
+        f"3) Имя — в именительном падеже.{owner_clause} "
+        "4) Обращения («коллеги», «ребята»), должности, названия компаний и междометия именем НЕ являются. "
+        "5) Если для метки нет прямого доказательства — верни quote=\"\" и name=\"?\". Не выдумывай имена. "
+        "Верни СТРОГО JSON-объект, где ключи — только перечисленные метки, "
+        "а значение — {\"quote\": \"фраза самопредставления или обращения к этому говорящему из текста, либо пусто\", \"name\": \"Имя или ?\"}."
+    )
+
+
 def name_speakers(cfg: dict, lines: list[tuple[str, str]],
                   known: tuple[str, ...] = ()) -> NamesOutcome:
     """qwen: «Собеседник N» ↔ имена из разговора; владельца не трогаем.
@@ -1170,6 +1192,13 @@ def name_speakers(cfg: dict, lines: list[tuple[str, str]],
     # гварды доверия («] метка:» — реплика самой метки). Времени у строк
     # пересборки тут нет, в скобках — номер реплики.
     sample = _cut_lines("\n".join(_sample_line(spk, text) for spk, text in lines if text), 7000)
+    labels = sorted(
+        {s for s in re.findall(r"^\[·\] ([^:\n]+):", sample, re.M) if s.startswith("Собеседник")},
+        key=_speaker_label_sort_key,
+    )
+    if not labels:
+        return NamesOutcome({}, NamesOutcome.ANSWERED, 0)
+    labels_set = set(labels)
     # Уступка живой встрече — с потолком: очередь пересборок (rebuild.lock)
     # уже взята, бесконечное ожидание парковало бы её на всю чужую встречу
     # (тот же потолок, что у минуток).
@@ -1177,16 +1206,7 @@ def name_speakers(cfg: dict, lines: list[tuple[str, str]],
     try:
         raw = llm.LLM(cfg).complete(
             sample,
-            system=(
-                "По репликам определи ЛИЧНЫЕ имена говорящих (Сергей, Юля). "
-                "КРИТИЧНО: имя внутри реплики — почти всегда ОБРАЩЕНИЕ к ДРУГОМУ "
-                "(«Саш, а ты…» говорит НЕ Саша; Саша — тот, кто отвечает следом). "
-                "Имя присваивается говорящему только если он представился сам или "
-                "ответил сразу после обращения к нему. Имена — в именительном "
-                "падеже (Таня, не Тань). Обращения («коллеги», «ребята»), "
-                "должности, названия компаний и междометия именем НЕ являются — "
-                "для них «?». Верни СТРОГО JSON {\"Собеседник 1\":\"Имя\","
-                "\"Собеседник 2\":\"?\"} — «?» если имя не звучало. Не выдумывай."),
+            system=_name_speakers_system(labels, user_name),
             model=cfg["llm"]["model"], json_format=True, think=False,
             num_ctx=8192, timeout=240)
         # Ответ разбираем терпимо к прозе и ```-заборам: сборка сервера без
@@ -1203,11 +1223,12 @@ def name_speakers(cfg: dict, lines: list[tuple[str, str]],
     names: dict[str, str] = {}
     proposed = 0
     for k, v in data.items():   # parse_json_block отдаёт только объект или None — None уже выше
-        if not (isinstance(k, str) and k.startswith("Собеседник") and isinstance(v, str)):
+        if not (isinstance(k, str) and k in labels_set):
             continue
-        if v.strip() in ("", "?"):
+        raw_name = v.get("name") if isinstance(v, dict) else v
+        if not isinstance(raw_name, str) or raw_name.strip() in ("", "?"):
             continue
-        verdict = speaker_names.judge_name(v, sample=sample, label=k, owner_name=user_name,
+        verdict = speaker_names.judge_name(raw_name, sample=sample, label=k, owner_name=user_name,
                                            known=known)
         if verdict.name:
             proposed += 1
