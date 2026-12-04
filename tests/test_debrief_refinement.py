@@ -172,6 +172,59 @@ def test_manual_and_system_blocks_are_excluded(tmp_path):
     assert "Пауза записи" not in dumped
 
 
+@pytest.mark.parametrize("bad_blocks", [None, {}, "bad", 42])
+@pytest.mark.parametrize("allow_empty", [False, True])
+def test_nonlist_blocks_rejected_as_export_block_even_with_allow_empty(bad_blocks, allow_empty):
+    data = export_payload()
+    data["snapshot"]["blocks"] = bad_blocks
+    with pytest.raises(ref.RefinementRefused, match="export_block"):
+        ref._validate_export(data, STAMP, allow_empty=allow_empty)
+
+
+@pytest.mark.parametrize("blocks", [
+    [],
+    [
+        {"serial": 1, "kind": "answer", "text": "Ручной ответ.", "manual_id": "m1"},
+        {"serial": 2, "kind": "system", "text": "Запись остановлена.", "manual_id": None},
+    ],
+], ids=["empty-list", "manual-and-system-only"])
+def test_empty_valid_export_receipt_and_load_thread_contract(tmp_path, blocks):
+    data = export_payload(blocks=blocks)
+    path = tmp_path / f"{STAMP}.md.grounded.json"
+    write_snapshot(path, data)
+    # Default allow_empty=False preserves export_empty refusal on both _validate_export and receipt.
+    with pytest.raises(ref.RefinementRefused, match="export_empty"):
+        ref._validate_export(data, STAMP)
+    with pytest.raises(ref.RefinementRefused, match="export_empty"):
+        ref.receipt(path, STAMP)
+    binding = ref.receipt(path, STAMP, allow_empty=True)
+    assert binding["status"] == "empty"
+    assert binding["file"] == path.name and binding["stamp"] == STAMP
+    # Default load_thread refuses empty status; allow_empty=True verifies digest and returns [].
+    with pytest.raises(ref.RefinementRefused, match="export_not_ready"):
+        ref.load_thread(tmp_path / f"{STAMP}.md", binding)
+    assert ref.load_thread(tmp_path / f"{STAMP}.md", binding, allow_empty=True) == []
+    # Mismatched status vs actual spoken blocks is refused in both directions.
+    with pytest.raises(ref.RefinementRefused, match="export_not_ready"):
+        ref.load_thread(tmp_path / f"{STAMP}.md", {**binding, "status": "ready"}, allow_empty=True)
+    # Tampered empty export is refused by digest check.
+    tampered = export_payload(blocks=[{"serial": 1, "kind": "paragraph", "text": "Вставка.", "manual_id": None}])
+    write_snapshot(path, tampered)
+    with pytest.raises(ref.RefinementRefused, match="export_changed"):
+        ref.load_thread(tmp_path / f"{STAMP}.md", binding, allow_empty=True)
+    # Even with updated digest, status="empty" with spoken blocks is refused.
+    ready_binding = ref.receipt(path, STAMP, allow_empty=True)
+    assert ready_binding["status"] == "ready"
+    with pytest.raises(ref.RefinementRefused, match="export_not_ready"):
+        ref.load_thread(tmp_path / f"{STAMP}.md", {**ready_binding, "status": "empty"}, allow_empty=True)
+
+
+def test_allow_empty_still_rejects_corrupted_nonspoken_block():
+    data = export_payload(blocks=[{"serial": "bad", "kind": "system", "text": "Сбой.", "manual_id": None}])
+    with pytest.raises(ref.RefinementRefused, match="export_block"):
+        ref._validate_export(data, STAMP, allow_empty=True)
+
+
 @pytest.mark.parametrize("binding", [None, [], {}, {"status": "pending"}, {"status": False}])
 def test_thread_binding_must_be_ready_before_reading_any_export(tmp_path, monkeypatch, binding):
     def forbidden_read(path):

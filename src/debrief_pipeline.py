@@ -365,7 +365,8 @@ def finish_stop(live: pathlib.Path, handoff: dict, *, complete: bool) -> None:
         raise refinement.RefinementRefused("stop_owner")
     value = {"handoff": handoff, "status": "failed"}
     if complete:
-        value.update(status="ready", export=refinement.receipt(live.parent / handoff["file"], handoff["stamp"]))
+        export = refinement.receipt(live.parent / handoff["file"], handoff["stamp"], allow_empty=True)
+        value.update(status=export["status"], export=export)
     _exclusive_json(receipt_path(live, handoff), value)
 
 
@@ -388,19 +389,21 @@ def _read_json(path: pathlib.Path) -> dict:
     return value
 
 
-def _terminal(live: pathlib.Path, handoff: dict, *, timeout: float = 0) -> dict:
+def _terminal(live: pathlib.Path, handoff: dict, *, timeout: float = 0, allow_empty: bool = False) -> dict:
     path = receipt_path(live, handoff)
     deadline = time.monotonic() + timeout
     while not path.exists() and time.monotonic() < deadline:
         time.sleep(min(0.1, max(0, deadline - time.monotonic())))
     value = _read_json(path)
-    if value.get("handoff") != handoff or value.get("status") != "ready":
+    allowed = ("ready", "empty") if allow_empty else ("ready",)
+    if value.get("handoff") != handoff or value.get("status") not in allowed:
         raise refinement.RefinementRefused("stop_incomplete")
     export = value.get("export")
-    if (not isinstance(export, dict) or export.get("stamp") != handoff["stamp"]
+    if (not isinstance(export, dict) or export.get("status") != value["status"]
+            or export.get("stamp") != handoff["stamp"]
             or export.get("file") != handoff["file"]):
         raise refinement.RefinementRefused("stop_export_identity")
-    refinement.load_thread(live, export)
+    refinement.load_thread(live, export, allow_empty=allow_empty)
     return value
 
 
@@ -427,7 +430,7 @@ def _source(live: pathlib.Path):
 
 
 def _establish(live: pathlib.Path, handoff: dict | None, final_sha: str | None,
-               timeout: float) -> tuple[dict, dict, safe_write.Snapshot | None]:
+               timeout: float, *, allow_empty: bool) -> tuple[dict, dict, safe_write.Snapshot | None]:
     refresh = None
     full_sha, source = _source(live)
     path = binding_path(live)
@@ -435,7 +438,7 @@ def _establish(live: pathlib.Path, handoff: dict | None, final_sha: str | None,
         _check_handoff(handoff)
         if live.name != handoff["owner"] or final_sha != full_sha:
             raise refinement.RefinementRefused("canonical_final_unproven")
-        terminal = _terminal(live, handoff, timeout=timeout)
+        terminal = _terminal(live, handoff, timeout=timeout, allow_empty=allow_empty)
         now_sha, now_source = _source(live)
         if now_sha != full_sha or now_source.sha() != source.sha():
             raise refinement.RefinementRefused("source_changed")
@@ -454,7 +457,7 @@ def _establish(live: pathlib.Path, handoff: dict | None, final_sha: str | None,
         _bound_file(live, value.get("owner"), "binding_owner")
         handoff = value.get("handoff")
         _check_handoff(handoff)
-        terminal = _terminal(live, handoff)
+        terminal = _terminal(live, handoff, allow_empty=allow_empty)
         # A new proven rebuild may change the speech. A no-op/human-edit path may not.
         if value.get("full_sha256") != full_sha or value.get("source_sha256") != source.sha():
             if final_sha != full_sha:
@@ -466,12 +469,12 @@ def _establish(live: pathlib.Path, handoff: dict | None, final_sha: str | None,
     return value, terminal, refresh
 
 
-def _inputs(live, cfg, handoff, final_sha, timeout):
+def _inputs(live, cfg, handoff, final_sha, timeout, *, allow_empty: bool = False):
     if not enabled(cfg):
         raise refinement.RefinementRefused("feature_disabled")
     recover_retitle(live)
     recover_publication(live)
-    binding, terminal, refresh = _establish(live, handoff, final_sha, timeout)
+    binding, terminal, refresh = _establish(live, handoff, final_sha, timeout, allow_empty=allow_empty)
     full_sha, source = _source(live)
     if full_sha != binding["full_sha256"] or source.sha() != binding["source_sha256"]:
         raise refinement.RefinementRefused("source_changed")
@@ -479,12 +482,15 @@ def _inputs(live, cfg, handoff, final_sha, timeout):
     if (meta.get("stamp") != binding["handoff"]["stamp"]
             or meta.get("transcript_sha256") != full_sha):
         raise refinement.RefinementRefused("canonical_passport")
-    destination = meeting_stamp.derivative_path(live, "debrief", graphs.graph_dir(cfg))
-    destination = _bound_file(destination, binding.get("debrief_file", destination.name), "debrief_binding_path")
-    before = safe_write.stat_snapshot(destination)
-    state = live_sidecar.derivative_state(destination, meta, "debrief", source.sha())
-    if state not in {live_sidecar.MISSING, live_sidecar.FRESH, live_sidecar.STALE}:
-        raise refinement.RefinementRefused("debrief_not_owned")
+    destination = None
+    before = None
+    if terminal["status"] == "ready":
+        destination = meeting_stamp.derivative_path(live, "debrief", graphs.graph_dir(cfg))
+        destination = _bound_file(destination, binding.get("debrief_file", destination.name), "debrief_binding_path")
+        before = safe_write.stat_snapshot(destination)
+        state = live_sidecar.derivative_state(destination, meta, "debrief", source.sha())
+        if state not in {live_sidecar.MISSING, live_sidecar.FRESH, live_sidecar.STALE}:
+            raise refinement.RefinementRefused("debrief_not_owned")
     if refresh is not None and not safe_write.write_text(binding_path(live), json.dumps(binding), expect=refresh):
         raise refinement.RefinementRefused("binding_changed")
     return binding, terminal, source, meta, destination, before
@@ -498,9 +504,10 @@ def _graph_input_sha(binding, terminal, previous_snapshot) -> str:
 
 
 def prepare_for_graph(live: pathlib.Path, cfg: dict, *, handoff: dict | None,
-                      final_sha: str | None, timeout: float = 45) -> str:
+                      final_sha: str | None, timeout: float = 45) -> str | None:
     """Bind the proven rebuild before graph work, without installing a candidate."""
-    binding, terminal, _, _, destination, before = _inputs(live, cfg, handoff, final_sha, timeout)
+    binding, terminal, _, _, destination, before = _inputs(
+        live, cfg, handoff, final_sha, timeout, allow_empty=True)
     if before is not None and not binding.get("debrief_file"):
         # The first refinement may follow a legacy machine debrief. Retitle
         # must carry that exact prior file even when its name uses minute precision.
@@ -512,7 +519,14 @@ def prepare_for_graph(live: pathlib.Path, cfg: dict, *, handoff: dict | None,
                 or not safe_write.write_text(path, json.dumps(with_previous), expect=snapshot)):
             raise refinement.RefinementRefused("binding_changed")
     _sync_files_and_parent(binding_path(live))
-    handoff_path(live).unlink(missing_ok=True)
+    try:
+        handoff_path(live).unlink()
+    except FileNotFoundError:
+        pass
+    else:
+        _sync_directory(live.parent)
+    if terminal["status"] == "empty":
+        return None
     return _graph_input_sha(binding, terminal, before)
 
 
@@ -642,6 +656,22 @@ def verify_publication(live: pathlib.Path) -> pathlib.Path:
             or live_sidecar.derivative_state(path, meta, "debrief", source.sha()) != live_sidecar.FRESH):
         raise refinement.RefinementRefused("publication_changed")
     return path
+
+
+def verify_empty(live: pathlib.Path) -> None:
+    """Confirm an established binding belongs to a verified empty Stop export."""
+    value = _read_json(binding_path(live))
+    full_sha, source = _source(live)
+    _bound_file(live, value.get("owner"), "publication_source_changed")
+    if (value.get("publication_id") or value.get("debrief_file") is not None
+            or value.get("full_sha256") != full_sha
+            or value.get("source_sha256") != source.sha()):
+        raise refinement.RefinementRefused("publication_source_changed")
+    if _terminal(live, value.get("handoff"), allow_empty=True)["status"] != "empty":
+        raise refinement.RefinementRefused("stop_incomplete")
+    meta = live_sidecar.read_direct(live) or {}
+    if meta.get("stamp") != value["handoff"]["stamp"] or meta.get("transcript_sha256") != full_sha:
+        raise refinement.RefinementRefused("canonical_passport")
 
 
 def _parent_ack_path(live: pathlib.Path, proof: str) -> pathlib.Path:

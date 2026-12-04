@@ -94,7 +94,7 @@ def _digest(payload: dict) -> str:
     return hashlib.sha256(_canonical(payload)).hexdigest()
 
 
-def _validate_export(payload: dict, stamp: str) -> list[dict]:
+def _validate_export(payload: dict, stamp: str, *, allow_empty: bool = False) -> list[dict]:
     if payload["session_epoch"] != stamp or payload["request_id"] != f"close-{stamp}":
         raise RefinementRefused("export_identity")
     snap = payload["snapshot"]
@@ -123,8 +123,8 @@ def _validate_export(payload: dict, stamp: str) -> list[dict]:
     raw_tail = source.get("source_tail")
     source_tail = raw_tail if type(raw_tail) is int and raw_tail > 0 else computed_tail
     blocks = snap.get("blocks")
-    if not isinstance(blocks, list) or not blocks:
-        raise RefinementRefused("export_empty")
+    if not isinstance(blocks, list):
+        raise RefinementRefused("export_block")
     serials = set()
     out = []
     for block in blocks:
@@ -146,19 +146,21 @@ def _validate_export(payload: dict, stamp: str) -> list[dict]:
                 if source_tail > 0:
                     entry["source_tail"] = source_tail
             out.append(entry)
-    if not out:
+    if not out and not allow_empty:
         raise RefinementRefused("export_empty")
     return out
 
 
-def receipt(path: pathlib.Path, stamp: str) -> dict:
+def receipt(path: pathlib.Path, stamp: str, *, allow_empty: bool = False) -> dict:
     payload = read_snapshot(path)
-    _validate_export(payload, stamp)
-    return {"status": "ready", "file": path.name, "stamp": stamp, "sha256": _digest(payload)}
+    thread = _validate_export(payload, stamp, allow_empty=allow_empty)
+    status = "ready" if thread else "empty"
+    return {"status": status, "file": path.name, "stamp": stamp, "sha256": _digest(payload)}
 
 
-def load_thread(transcript: pathlib.Path, binding: dict) -> list[dict]:
-    if not isinstance(binding, dict) or binding.get("status") != "ready":
+def load_thread(transcript: pathlib.Path, binding: dict, *, allow_empty: bool = False) -> list[dict]:
+    allowed = ("ready", "empty") if allow_empty else ("ready",)
+    if not isinstance(binding, dict) or binding.get("status") not in allowed:
         raise RefinementRefused("export_not_ready")
     name, stamp = binding.get("file"), binding.get("stamp")
     if (not isinstance(name, str) or pathlib.Path(name).name != name
@@ -168,7 +170,10 @@ def load_thread(transcript: pathlib.Path, binding: dict) -> list[dict]:
     payload = read_snapshot(transcript.parent / name)
     if _digest(payload) != binding.get("sha256"):
         raise RefinementRefused("export_changed")
-    return _validate_export(payload, stamp)
+    thread = _validate_export(payload, stamp, allow_empty=allow_empty)
+    if (binding["status"] == "ready") != bool(thread):
+        raise RefinementRefused("export_not_ready")
+    return thread
 
 
 def _json(raw: str) -> dict:
