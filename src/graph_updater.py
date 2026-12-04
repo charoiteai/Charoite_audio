@@ -3748,6 +3748,11 @@ def _finish_refinement(tpath: pathlib.Path, cfg: dict, options: list[str], *, be
     """Publish against the final graph name and source, immediately before archival."""
     import debrief_pipeline
     if "--refine-before-archive" not in options:
+        if "--debrief-empty" in options:
+            debrief_pipeline.verify_empty(tpath)
+            if before_commit is not None:
+                before_commit()
+            return
         if before_commit is not None:
             before_commit()
         debrief_pipeline.verify_publication(tpath)
@@ -3839,6 +3844,8 @@ def main():
                 if refine_before_archive:
                     _finish_refinement(tpath, cfg, options)
                     sys.exit(EXIT_SHORT_REFINED)
+                if "--debrief-empty" in options:
+                    _finish_refinement(tpath, cfg, options)
         print("стенограмма слишком короткая — граф не трогаем")
         sys.exit(EXIT_NO_SPEECH)
     # Пустой или пробельный graph_dir — это None из единой точки (раньше
@@ -4232,7 +4239,11 @@ def main():
     if refinement_errors or (refined and graph_failed):
         archive_and_publish(tpath, graph, stamp, exclude_debrief=True)
     else:
-        archive_options = {"exclude_debrief": True} if "--debrief-parent-ack" in options else {}
+        archive_options = (
+            {"exclude_debrief": True}
+            if ("--debrief-parent-ack" in options or "--debrief-empty" in options)
+            else {}
+        )
         # A failed child exits here; the parent owns rejection of its pending publication.
         archive_and_publish(tpath, graph, stamp, **archive_options)
     if refinement_errors:

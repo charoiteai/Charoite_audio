@@ -1233,3 +1233,319 @@ def test_short_bound_stop_publishes_speech_without_graph_extraction(tmp_path, mo
         pipeline.verify_publication(live)
     else:
         assert not meeting_stamp.derivative_path(live, "debrief").exists()
+
+
+def make_empty_meeting(tmp_path, stamp=STAMP, *, speech=SPEECH, blocks=None):
+    live = tmp_path / (stamp + ".md")
+    live.write_text("# Встреча " + stamp + "\n\n" + speech)
+    meta = {"stamp": stamp, "transcript_sha256": live_sidecar.sha(live.read_text())}
+    live.with_name(live.name + ".live.json").write_text(json.dumps(meta))
+    handoff = pipeline.new_handoff(live, stamp)
+    payload = {
+        "version": 1,
+        "session_epoch": stamp,
+        "request_id": "close-" + stamp,
+        "snapshot": {
+            "complete": True,
+            "source_drain_failure": None,
+            "producer_cutoff_failure": None,
+            "source": {
+                "stopped": True,
+                "portions": [{
+                    "id": "p1",
+                    "body_utf8": speech,
+                    "body_hash": hashlib.sha256(speech.encode()).hexdigest(),
+                }],
+            },
+            "blocks": [] if blocks is None else blocks,
+        },
+    }
+    write_snapshot(tmp_path / handoff["file"], payload)
+    pipeline.finish_stop(live, handoff, complete=True)
+    return live, handoff
+
+
+@pytest.mark.parametrize("blocks", [
+    [],
+    [
+        {"serial": 1, "kind": "answer", "text": "Ручной ответ.", "manual_id": "m1"},
+        {"serial": 2, "kind": "system", "text": "Запись остановлена.", "manual_id": None},
+    ],
+], ids=["empty-blocks", "manual-and-system-only"])
+def test_empty_stop_prepare_retitle_verify_and_retry_boundaries(tmp_path, monkeypatch, model, blocks):
+    live, handoff = make_empty_meeting(tmp_path, blocks=blocks)
+    stop_receipt = json.loads(pipeline.receipt_path(live, handoff).read_text())
+    assert stop_receipt["status"] == "empty"
+    assert stop_receipt["export"]["status"] == "empty"
+
+    # Unattested manual debrief (UNKNOWN) is untouched and does not block empty stop.
+    manual = meeting_stamp.derivative_path(live, "debrief")
+    manual.write_text("Ручной разбор.\n")
+    pipeline.remember_handoff(live, handoff)
+    assert pipeline.handoff_path(live).exists()
+
+    synced = []
+    real_sync_dir = pipeline._sync_directory
+    monkeypatch.setattr(
+        pipeline, "_sync_directory",
+        lambda p: (synced.append((p, pipeline.handoff_path(live).exists())), real_sync_dir(p))[1],
+    )
+
+    full_sha = live_sidecar.sha(live.read_text())
+    # Direct run() with handoff must refuse empty stop before creating a binding.
+    with pytest.raises(refinement.RefinementRefused, match="stop_incomplete"):
+        pipeline.run(live, CFG, handoff=handoff, final_sha=full_sha, before_request=lambda: None, timeout=0)
+    assert not pipeline.binding_path(live).exists() and not model
+
+    assert pipeline.prepare_for_graph(live, CFG, handoff=handoff, final_sha=full_sha, timeout=0) is None
+    assert not pipeline.handoff_path(live).exists()
+    assert (live.parent, False) in synced
+    assert manual.read_text() == "Ручной разбор.\n"
+
+    binding = json.loads(pipeline.binding_path(live).read_text())
+    assert "debrief_file" not in binding and "publication_id" not in binding
+    assert binding["handoff"] == handoff
+    pipeline.verify_empty(live)
+
+    # run() and verify_publication() still refuse empty stop without calling the model.
+    with pytest.raises(refinement.RefinementRefused, match="stop_incomplete"):
+        pipeline.run(live, CFG, handoff=None, final_sha=None, before_request=lambda: None, timeout=0)
+    with pytest.raises(refinement.RefinementRefused, match="publication_source_changed"):
+        pipeline.verify_publication(live)
+    assert not model
+
+    # Repeat prepare_for_graph (retry path without CLI handoff) remains empty and refreshes on proven rebuild.
+    assert pipeline.prepare_for_graph(live, CFG, handoff=None, final_sha=None, timeout=0) is None
+    live.write_text(live.read_text() + "**Участник B** [12:03]:\nДобавка.\n")
+    new_sha = live_sidecar.sha(live.read_text())
+    assert live_sidecar.remember(live, "transcript_sha256", new_sha)
+    with pytest.raises(refinement.RefinementRefused, match="canonical_final_unproven"):
+        pipeline.prepare_for_graph(live, CFG, handoff=None, final_sha=None, timeout=0)
+    assert pipeline.prepare_for_graph(live, CFG, handoff=None, final_sha=new_sha, timeout=0) is None
+    pipeline.verify_empty(live)
+
+    # Retitle preserves empty binding and verify_empty passes on the retitled path.
+    retitled = tmp_path / "2026-01-01_1200_Макет.md"
+    assert pipeline.can_retitle(live, retitled)
+    pipeline.prepare_retitle(live, retitled, header=(f"# Встреча {STAMP}", "# Встреча 2026-01-01_1200 — Макет"))
+    pipeline.move_retitle_file(live, retitled)
+    pipeline.retitle_binding(live, retitled)
+    pipeline.verify_empty(retitled)
+    assert manual.read_text() == "Ручной разбор.\n"
+
+
+def test_empty_stop_rejects_corrupted_blocks_and_binding_conflict(tmp_path, model):
+    live = tmp_path / (STAMP + ".md")
+    live.write_text("# Встреча " + STAMP + "\n\n" + SPEECH)
+    meta = {"stamp": STAMP, "transcript_sha256": live_sidecar.sha(live.read_text())}
+    live.with_name(live.name + ".live.json").write_text(json.dumps(meta))
+    handoff = pipeline.new_handoff(live, STAMP)
+    bad_payload = {
+        "version": 1,
+        "session_epoch": STAMP,
+        "request_id": "close-" + STAMP,
+        "snapshot": {
+            "complete": True,
+            "source_drain_failure": None,
+            "producer_cutoff_failure": None,
+            "source": {"stopped": True, "portions": []},
+            "blocks": None,
+        },
+    }
+    write_snapshot(tmp_path / handoff["file"], bad_payload)
+    with pytest.raises(refinement.RefinementRefused, match="export_block"):
+        pipeline.finish_stop(live, handoff, complete=True)
+    assert not pipeline.receipt_path(live, handoff).exists()
+
+    # Existing ready binding refuses conflicting empty handoff.
+    ready_dir = tmp_path / "conflict"
+    ready_dir.mkdir()
+    rlive, rhandoff = make_meeting(ready_dir)
+    rsha = live_sidecar.sha(rlive.read_text())
+    pipeline.prepare_for_graph(rlive, CFG, handoff=rhandoff, final_sha=rsha, timeout=0)
+    other = pipeline.new_handoff(rlive, STAMP)
+    empty_payload = {
+        "version": 1,
+        "session_epoch": STAMP,
+        "request_id": "close-" + STAMP,
+        "snapshot": {
+            "complete": True,
+            "source_drain_failure": None,
+            "producer_cutoff_failure": None,
+            "source": {"stopped": True, "portions": []},
+            "blocks": [],
+        },
+    }
+    write_snapshot(ready_dir / other["file"], empty_payload)
+    pipeline.finish_stop(rlive, other, complete=True)
+    with pytest.raises(refinement.RefinementRefused, match="binding_conflict"):
+        pipeline.prepare_for_graph(rlive, CFG, handoff=other, final_sha=rsha, timeout=0)
+    assert not model
+
+
+def test_terminal_and_verify_empty_reject_every_tamper_clause(tmp_path):
+    live, handoff = make_empty_meeting(tmp_path)
+    full_sha = live_sidecar.sha(live.read_text())
+    assert pipeline.prepare_for_graph(live, CFG, handoff=handoff, final_sha=full_sha, timeout=0) is None
+    bpath = pipeline.binding_path(live)
+    rpath = pipeline.receipt_path(live, handoff)
+    mpath = live.with_name(live.name + ".live.json")
+    orig_binding = json.loads(bpath.read_text())
+    orig_receipt = json.loads(rpath.read_text())
+    orig_meta = json.loads(mpath.read_text())
+
+    # 1. _terminal default rejects empty stop, and allow_empty rejects outer/inner status mismatch.
+    with pytest.raises(refinement.RefinementRefused, match="stop_incomplete"):
+        pipeline._terminal(live, handoff)
+    rpath.write_text(json.dumps({**orig_receipt, "export": {**orig_receipt["export"], "status": "ready"}}))
+    with pytest.raises(refinement.RefinementRefused, match="stop_export_identity"):
+        pipeline._terminal(live, handoff, allow_empty=True)
+    rpath.write_text(json.dumps(orig_receipt))
+
+    # 2. Each verify_empty binding guard fails closed independently.
+    for patch, match in [
+        ({"owner": "other.md"}, "publication_source_changed"),
+        ({"publication_id": "abc"}, "publication_source_changed"),
+        ({"debrief_file": ""}, "publication_source_changed"),
+        ({"full_sha256": "0" * 64}, "publication_source_changed"),
+        ({"source_sha256": "0" * 64}, "publication_source_changed"),
+    ]:
+        bpath.write_text(json.dumps({**orig_binding, **patch}))
+        with pytest.raises(refinement.RefinementRefused, match=match):
+            pipeline.verify_empty(live)
+    bpath.write_text(json.dumps(orig_binding))
+
+    # 3. Passport checks (missing file, wrong stamp, wrong transcript_sha256).
+    mpath.unlink()
+    with pytest.raises(refinement.RefinementRefused, match="canonical_passport"):
+        pipeline.verify_empty(live)
+    for patch in [{"stamp": "2026-01-01_120099"}, {"transcript_sha256": "0" * 64}]:
+        mpath.write_text(json.dumps({**orig_meta, **patch}))
+        with pytest.raises(refinement.RefinementRefused, match="canonical_passport"):
+            pipeline.verify_empty(live)
+    mpath.write_text(json.dumps(orig_meta))
+
+    # 4. verify_empty rejects a ready (non-empty) binding.
+    ready_dir = tmp_path / "ready"
+    ready_dir.mkdir()
+    rlive, rhandoff = make_meeting(ready_dir)
+    pipeline.prepare_for_graph(rlive, CFG, handoff=rhandoff, final_sha=live_sidecar.sha(rlive.read_text()), timeout=0)
+    with pytest.raises(refinement.RefinementRefused, match="stop_incomplete"):
+        pipeline.verify_empty(rlive)
+
+
+def test_empty_stop_end_to_end_rebuild_graph_and_retry_without_legacy_llm(tmp_path, monkeypatch):
+    import graph_updater as graph
+    import rebuild_transcript as rebuild
+
+    long_speech = ("**Участник A** [12:00]:\n" + "Обсуждаем план выпуска и проверку макета. " * 12 + "\n")
+    gdir = tmp_path / "graph"
+    (gdir / "Встречи").mkdir(parents=True)
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "config.yaml").write_text(
+        f"sufler:\n  graph: false\n  graph_dir: {gdir}\n  refined_debrief: true\n"
+    )
+    live, handoff = make_empty_meeting(tmp_path, speech=long_speech)
+    manual = meeting_stamp.derivative_path(live, "debrief")
+    manual.write_text("Ручной разбор владельца.\n")
+
+    # 1. rebuild_transcript passes --skip-legacy-debrief --debrief-empty and survives EXIT_NO_GRAPH retry.
+    events = []
+    class Status:
+        def __init__(self, *args): pass
+        def processing(self, *args): events.append(("stage", args[1]))
+        def failed(self, *args): events.append(("failed", args[1]))
+        def ready(self, *args): events.append(("ready",))
+        def no_speech(self, *args): events.append(("no_speech",))
+        def has_transcript(self, *args): return True
+
+    monkeypatch.setattr(rebuild, "_root", lambda: tmp_path)
+    monkeypatch.setattr(rebuild, "MeetingStatusStore", Status)
+    monkeypatch.setattr(rebuild, "running_elsewhere", lambda *a: None)
+    monkeypatch.setattr(rebuild, "mark_running", lambda *a: None)
+    monkeypatch.setattr(rebuild, "_take_rebuild_queue", lambda: None)
+    monkeypatch.setattr(rebuild, "_yield_to_live", lambda *a, **k: None)
+    monkeypatch.setattr(rebuild, "rebuild", lambda *a: (pipeline.final_written(live, live.read_text()), live)[1])
+    monkeypatch.setenv("CHAROITE_NO_RETRY", "1")
+
+    seen_args = []
+    codes = iter([rebuild.EXIT_NO_GRAPH, 0])
+    def fake_graph_run(args, **kwargs):
+        seen_args.append(args)
+        return SimpleNamespace(returncode=next(codes))
+    monkeypatch.setattr(subprocess, "run", fake_graph_run)
+
+    # First run with --debrief-handoff fails at graph step (EXIT_NO_GRAPH).
+    monkeypatch.setattr(sys, "argv", ["rebuild_transcript.py", str(live)] + pipeline.arguments(handoff))
+    with pytest.raises(RuntimeError, match="модель не дала разбор"):
+        rebuild.main()
+    # Retry run (retry_unfinished) has NO CLI --debrief-handoff; binding keeps --debrief-empty!
+    monkeypatch.setattr(sys, "argv", ["rebuild_transcript.py", str(live)])
+    rebuild.main()
+    assert len(seen_args) == 2
+    for args in seen_args:
+        assert "--skip-legacy-debrief" in args and "--debrief-empty" in args
+        assert "--refinement-refused" not in args and "--refine-before-archive" not in args
+
+    # 2. Execute graph_updater.main() with those exact flags: no LLM call, manual debrief preserved & excluded from archive.
+    archived_calls = []
+    hooks = []
+    monkeypatch.setattr(graph, "load_cfg", lambda: {"sufler": {"graph": False, "graph_dir": str(gdir), "refined_debrief": True}})
+    monkeypatch.setattr(graph, "_open_progress", lambda *_: None)
+    monkeypatch.setattr(graph, "_report", lambda *_a, **_kw: None)
+    monkeypatch.setattr(graph, "_yield_to_live", lambda: None)
+    monkeypatch.setattr(graph, "LLM", lambda *a, **k: pytest.fail("empty stop must never call legacy LLM"))
+    monkeypatch.setattr(graph, "run_post_hook", lambda *a, **k: hooks.append(True))
+    monkeypatch.setattr(graph, "reindex_memory", lambda *a, **k: None)
+    monkeypatch.setattr(graph, "archive_and_publish", lambda *a, **kw: archived_calls.append(kw))
+    monkeypatch.setattr(sys, "argv", ["graph_updater.py", str(live), "--skip-legacy-debrief", "--debrief-empty"])
+    monkeypatch.setenv("CHAROITE_ROOT", str(tmp_path))
+    graph.main()
+    assert archived_calls == [{"exclude_debrief": True}]
+    assert hooks == [True]
+    assert manual.read_text() == "Ручной разбор владельца.\n"
+
+
+@pytest.mark.parametrize("forged", [False, True])
+def test_short_speech_with_debrief_empty_flag_verifies_binding(tmp_path, monkeypatch, forged):
+    import graph_updater as graph
+
+    if forged:
+        live, handoff = make_meeting(tmp_path)  # ready, NOT empty
+    else:
+        live, handoff = make_empty_meeting(tmp_path)
+    pipeline.prepare_for_graph(live, CFG, handoff=handoff, final_sha=live_sidecar.sha(live.read_text()), timeout=0)
+    monkeypatch.setattr(graph, "load_cfg", lambda: CFG)
+    monkeypatch.setattr(graph, "_open_progress", lambda *_: None)
+    monkeypatch.setattr(graph, "_report", lambda *_a, **_kw: None)
+    monkeypatch.setattr(graph, "_yield_to_live", lambda: None)
+    monkeypatch.setattr(graph, "LLM", lambda *a, **k: pytest.fail("short empty stop must never call LLM"))
+    monkeypatch.setattr(sys, "argv", ["graph_updater.py", str(live), "--skip-legacy-debrief", "--debrief-empty"])
+    monkeypatch.setenv("CHAROITE_ROOT", str(tmp_path))
+    if forged:
+        with pytest.raises(refinement.RefinementRefused, match="stop_incomplete"):
+            graph.main()
+    else:
+        with pytest.raises(SystemExit) as outcome:
+            graph.main()
+        assert outcome.value.code == graph.EXIT_NO_SPEECH
+
+
+def test_graph_dir_none_with_debrief_empty_runs_post_hook_without_llm(tmp_path, monkeypatch):
+    import graph_updater as graph
+
+    long_speech = ("**Участник A** [12:00]:\n" + "Обсуждаем план выпуска и проверку макета. " * 12 + "\n")
+    live, handoff = make_empty_meeting(tmp_path, speech=long_speech)
+    pipeline.prepare_for_graph(live, CFG, handoff=handoff, final_sha=live_sidecar.sha(live.read_text()), timeout=0)
+    hooks = []
+    monkeypatch.setattr(graph, "load_cfg", lambda: {"sufler": {"graph": False, "graph_dir": "", "refined_debrief": True}})
+    monkeypatch.setattr(graph.graphs, "graph_dir", lambda _cfg: None)
+    monkeypatch.setattr(graph, "_open_progress", lambda *_: None)
+    monkeypatch.setattr(graph, "_report", lambda *_a, **_kw: None)
+    monkeypatch.setattr(graph, "_yield_to_live", lambda: None)
+    monkeypatch.setattr(graph, "LLM", lambda *a, **k: pytest.fail("empty stop must never call LLM"))
+    monkeypatch.setattr(graph, "run_post_hook", lambda *a, **k: hooks.append(True))
+    monkeypatch.setattr(sys, "argv", ["graph_updater.py", str(live), "--skip-legacy-debrief", "--debrief-empty"])
+    monkeypatch.setenv("CHAROITE_ROOT", str(tmp_path))
+    graph.main()
+    assert hooks == [True]

@@ -2843,8 +2843,11 @@ def main():
                 parent_proof = debrief_pipeline.prepare_for_graph(
                     live, cfg, handoff=handoff,
                     final_sha=final_proof["sha256"] if isinstance(outcome, pathlib.Path) else None)
-                graph_refinement_args = ["--skip-legacy-debrief", "--refine-before-archive",
-                                         parent_proof, "--debrief-parent-ack"]
+                if parent_proof is None:
+                    graph_refinement_args = ["--skip-legacy-debrief", "--debrief-empty"]
+                else:
+                    graph_refinement_args = ["--skip-legacy-debrief", "--refine-before-archive",
+                                             parent_proof, "--debrief-parent-ack"]
             except Exception as error:  # noqa: BLE001 — preserve the canonical rebuild and archive
                 refinement_error = f"Уточнение разбора не завершено: {type(error).__name__}: {error}"
                 log(refinement_error)
