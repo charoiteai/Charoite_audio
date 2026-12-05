@@ -148,6 +148,27 @@ final class FirstRunConfigTests: XCTestCase {
         XCTAssertEqual(started, 1)
     }
 
+    @MainActor
+    func testOpenMeetingExternallyAdvancesNonceAndSelectsMeetings() {
+        let nav = WorkspaceNavigation.shared
+        let prevSelection = nav.selection
+        let prevMeetingID = nav.selectedMeetingID
+        defer {
+            nav.selection = prevSelection
+            nav.selectedMeetingID = prevMeetingID
+        }
+
+        let before = nav.externalOpenNonce
+        nav.openMeetingExternally(id: "2026-12-05_1000")
+        XCTAssertEqual(nav.selection, .meetings)
+        XCTAssertEqual(nav.selectedMeetingID, "2026-12-05_1000")
+        XCTAssertEqual(nav.externalOpenNonce, before &+ 1)
+
+        nav.openMeetingExternally(id: "2026-12-05_1000")
+        XCTAssertEqual(nav.externalOpenNonce, before &+ 2,
+                       "повторное внешнее открытие того же ID тоже обязано сбрасывать активный поиск")
+    }
+
     /// Сторож проводки Spotlight и URL-схемы: они обязаны открывать библиотеку (.meetings).
     func testSpotlightAndURLOpenMeetingsLibrary() throws {
         let sources = URL(fileURLWithPath: #filePath)
@@ -159,6 +180,6 @@ final class FirstRunConfigTests: XCTestCase {
         let app = try String(contentsOf: sources.appendingPathComponent("App/CharoiteApp.swift"), encoding: .utf8)
         XCTAssertFalse(app.contains("open(.meeting, meetingID:"),
                        "Spotlight и charoite://meeting/<id> должны открывать библиотеку (.meetings), а не живой суфлёр")
-        XCTAssertTrue(app.contains("open(.meetings, meetingID:"))
+        XCTAssertTrue(app.contains("openMeetingExternally(id:"))
     }
 }

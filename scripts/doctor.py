@@ -527,7 +527,7 @@ def _should_probe_llm(cfg: dict, ollama_ok: bool | None) -> bool:
         import privacy as _privacy
         if _privacy.cloud_engine_active(cfg):
             return True
-        return _privacy.llm_engine(cfg) != "ollama"
+        return _privacy.llm_engine(cfg) == "mlx-server"
     except Exception:  # noqa: BLE001
         return False
 
@@ -671,7 +671,11 @@ def _import_dir(cfg: dict) -> str:
     поэтому один только config.yaml тут ничего не знает — а проверять надо
     именно ту папку, за которой следит приложение.
     """
-    raw = str((cfg.get("charoite") or cfg.get("sufler") or {}).get("importDir", "")).strip()
+    raw = str(
+        (cfg.get("charoite") or cfg.get("sufler") or {}).get("importDir")
+        or (cfg.get("audio") or {}).get("import_dir")
+        or ""
+    ).strip()
     if raw:
         return raw
     try:
@@ -690,7 +694,7 @@ def check_import_queue(cfg: dict) -> None:
     folder = pathlib.Path(raw).expanduser()
     if not folder.exists():
         line(FAIL, f"папка импорта не существует: {folder}",
-             "проверьте charoite.importDir в config.yaml")
+             "проверьте путь в Настройках → Импорт записей (или audio.import_dir в config.yaml)")
         return
     waiting = [p for p in folder.iterdir()
                if p.is_file() and p.suffix.lower() in

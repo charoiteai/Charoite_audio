@@ -112,3 +112,14 @@ def test_missing_product_refuses_and_keeps_the_previous_bundle(tmp_path, kind):
     assert "нет собранного бинаря" in out.stderr and str(product / "CharoiteApp") in out.stderr, out.stderr[-400:]
     plist = app / "build" / "Charoite.app" / "Contents" / "Info.plist"
     assert plist.read_text(encoding="utf-8") == "прежний"
+
+
+def test_stage_code_copies_demo_and_plist_declares_zh(tmp_path):
+    """Демо-граф едет в бандл, а Info.plist объявляет все три локали (ru, en, zh)."""
+    dest = tmp_path / "staged"
+    subprocess.run(["/bin/bash", str(ROOT / "app" / "stage_code.sh"), str(dest)], check=True, timeout=60)
+    assert (dest / "demo" / "graph").is_dir()
+    assert (dest / "demo" / "graph_en").is_dir()
+    assert (dest / "demo" / "graph_zh").is_dir()
+    make_app = (ROOT / "app" / "make_app.sh").read_text(encoding="utf-8")
+    assert "<string>ru</string><string>en</string><string>zh</string>" in make_app

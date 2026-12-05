@@ -137,6 +137,20 @@ enum SetupReadinessPolicy {
         return true
     }
 
+    /// Можно ли безопасно создать отсутствующую папку графа одной кнопкой:
+    /// самой папки ещё нет, но её родительский каталог уже существует.
+    static func canCreateMissingGraphFolder(at path: String, fm: FileManager = .default) -> Bool {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let url = URL(fileURLWithPath: trimmed, isDirectory: true).standardizedFileURL
+        guard !fm.fileExists(atPath: url.path) else { return false }
+        let parent = url.deletingLastPathComponent()
+        var parentIsDir: ObjCBool = false
+        return parent.path != url.path
+            && fm.fileExists(atPath: parent.path, isDirectory: &parentIsDir)
+            && parentIsDir.boolValue
+    }
+
     /// Блокирующая строка по отказу адреса модели.
     ///
     /// Текст приходит из `privacy.model_address_error` — той же развилки

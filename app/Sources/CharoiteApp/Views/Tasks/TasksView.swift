@@ -451,7 +451,7 @@ struct TasksView: View {
         }
         if scopedOpenCount == 0 && !scoped.isEmpty {
             return L.t("Открытых поручений не осталось; сделанные — по тумблеру «Сделанные».",
-                       "No open action items left; finished ones are behind the “Done” toggle.",
+                       "No open action items left; finished ones are behind the “Completed” toggle.",
                        "没有未完成任务；已完成的在「已完成」开关后。")
         }
         return L.t("Поручения из минуток появятся здесь после первой встречи. Markdown остаётся источником истины: галочка здесь — галочка в файле.",
@@ -468,7 +468,7 @@ struct TasksView: View {
     /// «5 авг» — коротко, чтобы не спорить за ширину с названием встречи.
     private static let dayFormatter: DateFormatter = {
         let f = DateFormatter()
-        f.locale = Locale.current
+        f.locale = L.locale
         f.setLocalizedDateFormatFromTemplate("d MMM")
         return f
     }()
@@ -476,7 +476,7 @@ struct TasksView: View {
     /// VoiceOver читает сокращения плохо: ему — полная дата.
     private static let voiceOverFormatter: DateFormatter = {
         let f = DateFormatter()
-        f.locale = Locale.current
+        f.locale = L.locale
         f.dateStyle = .long
         f.timeStyle = .none
         return f

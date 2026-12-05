@@ -281,17 +281,20 @@ enum AppSettings {
         for key in ["CHAROITE_NO_CLOUD", "SUFLER_NO_CLOUD"] where !(env[key] ?? "").isEmpty {
             return .rejected(
                 url: url,
-                reason: "адрес указывает не на эту машину, а рубильник \(key) "
-                      + "запрещает любой выход наружу")
+                reason: L.t(
+                    "адрес указывает не на эту машину, а рубильник \(key) запрещает любой выход наружу",
+                    "the address points off this Mac, and \(key) forbids any outbound network requests",
+                    "该地址指向本机之外，且开关 \(key) 禁止任何对外网络请求"))
         }
         if configFlag("allow_remote") {
             return .allowed(url)
         }
         return .rejected(
             url: url,
-            reason: "адрес указывает не на эту машину. Чароит локальный по "
-                  + "умолчанию: чтобы обращаться к другому хосту, поставьте в "
-                  + "config/config.yaml явное llm.allow_remote: true")
+            reason: L.t(
+                "адрес указывает не на эту машину. Чароит локальный по умолчанию: чтобы обращаться к другому хосту, поставьте в config/config.yaml явное llm.allow_remote: true",
+                "the address points off this Mac. Charoite is local by default: to reach another host, set llm.allow_remote: true in config/config.yaml",
+                "该地址指向本机之外。Charoite 默认仅在本地运行：如需访问其他主机，请在 config/config.yaml 中显式设置 llm.allow_remote: true"))
     }
 
     /// Адрес, по которому реально ходим. Отвергнутый адрес не подменяем молча —

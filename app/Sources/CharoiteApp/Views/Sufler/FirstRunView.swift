@@ -509,6 +509,14 @@ struct FirstRunView: View {
                 // Кнопка установки/запуска уже показана выше в modelsPanel —
                 // дублировать её здесь не нужно.
                 EmptyView()
+            } else if check.id == "graph",
+                      SetupReadinessPolicy.canCreateMissingGraphFolder(at: check.detail) {
+                Button(L.t("Создать папку", "Create folder", "创建文件夹")) {
+                    let dir = URL(fileURLWithPath: check.detail, isDirectory: true)
+                    FileManager.default.createPrivateDirectory(at: dir)
+                    readiness.refresh(force: true)
+                }
+                .charoite(.regular, .s)
             } else if check.id == "diarization" {
                 // Кнопка мастера — voiceInstallRow, она видна при любом неполном
                 // наборе; вторая здесь показала бы одну ошибку дважды. Ветка
@@ -562,13 +570,21 @@ struct FirstRunView: View {
                   systemImage: "info.circle")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
-            if Self.demoGraphAvailable {
-                Label(L.t("Нет встреч? В комплекте есть демо-граф (папка demo/graph) — укажите её выше и спросите «что решили по платёжному провайдеру?»",
-                          "No meetings yet? A demo graph is in demo/graph — point the graph folder above at it and ask \"what did we decide about the payment provider?\"",
-                          "还没有会议？示例图谱位于 demo/graph —— 将上方图谱文件夹指向它，然后问「支付服务商的事定了什么？」"),
-                      systemImage: "sparkles")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+            if let demoURL = Self.demoGraphURL {
+                HStack(alignment: .center, spacing: 8) {
+                    Label(L.t("Нет встреч? Попробуйте встроенный демо-граф и спросите «что решили по платёжному провайдеру?»",
+                              "No meetings yet? Try the built-in demo graph and ask \"what did we decide about the payment provider?\"",
+                              "还没有会议？试试内置示例图谱，然后问「支付服务商的事定了什么？」"),
+                          systemImage: "sparkles")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                    Button(L.t("Подключить демо-граф", "Use demo graph", "使用示例图谱")) {
+                        graphPath = demoURL.path
+                        saveConfig()
+                    }
+                    .charoite(.regular, .s)
+                }
             }
 
             HStack {
@@ -620,10 +636,21 @@ struct FirstRunView: View {
         }
     }
 
-    private static var demoGraphAvailable: Bool {
+    private static var demoGraphURL: URL? {
         let fm = FileManager.default
-        return fm.fileExists(atPath: AppSettings.charoiteRoot.appendingPathComponent("demo/graph").path)
-            || fm.fileExists(atPath: AppSettings.codeRoot.appendingPathComponent("demo/graph").path)
+        let preferred: String = switch L.lang {
+        case "en": "demo/graph_en"
+        case "zh": "demo/graph_zh"
+        default: "demo/graph"
+        }
+        let rels = preferred == "demo/graph" ? ["demo/graph"] : [preferred, "demo/graph"]
+        for base in [AppSettings.charoiteRoot, AppSettings.codeRoot] {
+            for rel in rels {
+                let candidate = base.appendingPathComponent(rel, isDirectory: true)
+                if fm.fileExists(atPath: candidate.path) { return candidate }
+            }
+        }
+        return nil
     }
 
     private func finishFirstMeetingStart() {

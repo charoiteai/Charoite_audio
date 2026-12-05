@@ -63,6 +63,22 @@ final class SetupReadinessTests: XCTestCase {
         XCTAssertTrue(SetupReadinessPolicy.semanticsRequested(in: ""))
     }
 
+    func testCanCreateMissingGraphFolderRequiresExistingParent() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("graph-create-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: base, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: base) }
+
+        let missingWithParent = base.appendingPathComponent("NewVault")
+        XCTAssertTrue(SetupReadinessPolicy.canCreateMissingGraphFolder(at: missingWithParent.path))
+
+        let nestedMissing = base.appendingPathComponent("MissingParent/NewVault")
+        XCTAssertFalse(SetupReadinessPolicy.canCreateMissingGraphFolder(at: nestedMissing.path))
+
+        XCTAssertFalse(SetupReadinessPolicy.canCreateMissingGraphFolder(at: base.path))
+        XCTAssertFalse(SetupReadinessPolicy.canCreateMissingGraphFolder(at: "   "))
+    }
+
     func testWarningsDoNotBlockAFirstMeeting() {
         let snapshot = SetupReadinessSnapshot(checks: [
             SetupCheck(id: "audio", state: .warning, title: "audio", detail: "mic only"),

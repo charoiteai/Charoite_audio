@@ -14,32 +14,17 @@ import threading
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import deps  # noqa: E402
-
-deps.explain_missing()      # запущено не из .venv — скажем рецепт, а не трейсбек
-
-import yaml  # noqa: E402
-from rich.console import Console  # noqa: E402
-from rich.panel import Panel  # noqa: E402
-
-import fact_check  # noqa: E402
-import file_locks  # noqa: E402
-import live_gate  # noqa: E402
-import threads  # noqa: E402
-from audio import AudioHub, list_devices  # noqa: E402
-from llm import LIVE_KEEP_ALIVE, LLM  # noqa: E402
-from stt import STT  # noqa: E402
-from transcript import Transcript, is_noise  # noqa: E402
-
-from charoite_paths import code_root, harden_umask, resolve_root
+from charoite_paths import code_root, harden_umask, resolve_root  # noqa: E402
 
 
 def _root() -> pathlib.Path:
     """Resolve the data root at call time: configuration may change after import."""
     return resolve_root(__file__)
-console = Console()
 
 
 def load_cfg() -> dict:
+    import yaml
+
     cfg_path = _root() / "config" / "config.yaml"
     data = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
@@ -55,8 +40,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return ap.parse_args(argv)
 
 
-def stt_loop(hub: AudioHub, stt: STT, tr: Transcript, stop: threading.Event):
+def stt_loop(hub, stt, tr, stop: threading.Event, console):  # noqa: ANN001
     import time
+    from transcript import is_noise
 
     while not stop.is_set():
         chunk = hub.pull()
@@ -78,6 +64,22 @@ def stt_loop(hub: AudioHub, stt: STT, tr: Transcript, stop: threading.Event):
 
 def main():
     harden_umask()  # данные встреч — только владельцу (аудит 16.08)
+    deps.explain_missing()  # запущено не из .venv — скажем рецепт, а не трейсбек
+
+    import yaml
+    from rich.console import Console
+    from rich.panel import Panel
+
+    import fact_check
+    import file_locks
+    import live_gate
+    import threads
+    from audio import AudioHub, list_devices
+    from llm import LIVE_KEEP_ALIVE, LLM
+    from stt import STT
+    from transcript import Transcript
+
+    console = Console()
     try:
         cfg = load_cfg()
     except FileNotFoundError:
@@ -131,7 +133,7 @@ def main():
     # (демон вешает on_status на emit, здесь до 11.09 не вешал никто).
     hub.on_status = lambda text: console.print(f"[yellow]{text}[/yellow]")
     hub.start()
-    threads.spawn(stt_loop, args=(hub, stt, tr, stop), name="console-stt", role="console",
+    threads.spawn(stt_loop, args=(hub, stt, tr, stop, console), name="console-stt", role="console",
                   detached="цикл расшифровки консоли живёт до выхода процесса")
 
     max_ctx = int(cfg["llm"]["max_context_chars"])

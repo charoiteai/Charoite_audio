@@ -18,6 +18,9 @@ copy=(cp -R)
 mkdir -p "$dest/config"
 "${copy[@]}" "$repo/src" "$dest/src"
 "${copy[@]}" "$repo/scripts" "$dest/scripts"
+if [ -d "$repo/demo" ]; then
+    "${copy[@]}" "$repo/demo" "$dest/demo"
+fi
 cp "$repo/config/config.example.yaml" "$dest/config/config.example.yaml"
 cp "$repo/pyproject.toml" "$dest/pyproject.toml"
 cp "$repo/requirements-nemotron.lock" "$dest/requirements-nemotron.lock"

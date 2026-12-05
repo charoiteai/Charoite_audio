@@ -45,6 +45,9 @@ final class WorkspaceNavigation: ObservableObject {
 
     @Published var selection: WorkspaceSection? = .today
     @Published var selectedMeetingID: String?
+    /// Сигнал внешнего открытия встречи (Spotlight / charoite://): библиотека
+    /// сбрасывает активный поиск и выравнивает день даже если ID уже был выбран.
+    @Published var externalOpenNonce = 0
     /// Фильтр, с которым карточка встречи открывает раздел поручений.
     @Published var selectedTaskMeetingID: String?
     @Published var showFirstRun = false
@@ -54,6 +57,12 @@ final class WorkspaceNavigation: ObservableObject {
     func openFirstRun() {
         showFirstRun = true
         AppDelegate.showMainWindow()
+    }
+
+    func openMeetingExternally(id: String) {
+        selectedMeetingID = id
+        externalOpenNonce &+= 1
+        open(.meetings, meetingID: id)
     }
 
     /// Единая точка старта записи из UI: до завершения первого запуска

@@ -260,7 +260,9 @@ struct TodayWorkspaceView: View {
                 if !ModelPullService.diarizationInstalled {
                     DiarizationInstallButton(alignment: .leading)
                 }
-                NemotronTodayButton()
+                if !repository.records.isEmpty {
+                    NemotronTodayButton()
+                }
                 Spacer(minLength: 0)
             }
         }

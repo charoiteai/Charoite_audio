@@ -62,6 +62,24 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
+            Section(L.t("Общие", "General", "通用")) {
+                Toggle(
+                    L.t("Запускать Charoite при входе",
+                        "Launch Charoite at login",
+                        "登录时启动 Charoite"),
+                    isOn: Binding(
+                        get: { launchAtLogin.isEnabled },
+                        set: { launchAtLogin.setEnabled($0) }))
+                if !launchAtLogin.note.isEmpty {
+                    Text(launchAtLogin.note)
+                        .font(.caption)
+                        .foregroundStyle(Theme.warning)
+                }
+                Button(L.t("Мастер настройки…", "Setup wizard…", "设置向导…")) {
+                    WorkspaceNavigation.shared.openFirstRun()
+                }
+                .charoite(.regular, .s)
+            }
             Section(L.t("Подключение", "Connection", "连接")) {
                 TextField(L.t("Папка данных", "Data folder", "数据文件夹"),
                           text: $root,
@@ -129,10 +147,6 @@ struct SettingsView: View {
                 HStack {
                     Button(L.t("Проверить", "Check", "检查")) { Task { await runCheck() } }
                         .charoite(.regular, .s)
-                    Button(L.t("Мастер настройки…", "Setup wizard…", "设置向导…")) {
-                        WorkspaceNavigation.shared.openFirstRun()
-                    }
-                    .charoite(.regular, .s)
                     if !check.isEmpty {
                         Text(check).font(.caption).foregroundStyle(.secondary)
                     }
@@ -155,9 +169,9 @@ struct SettingsView: View {
                         Text(nightlyNote).font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                Text(L.t("Ставит launchd-задачу на \(NightlyAgent.text(of: NightlyAgent.slots(for: nightlyScript))): ночь идёт в первый слот, который застанет машину, остальные слоты её не повторяют. Tier-3 ревизия ядер графа (с бэкапами), досье по темам, бриф _Сегодня.md и бенч качества памяти. Всё локально; лог в logs/nightly.log.",
-                         "Installs a launchd job at \(NightlyAgent.text(of: NightlyAgent.slots(for: nightlyScript))): the night runs in the first slot that finds the Mac awake, later slots skip it. Tier-3 review of graph cores (with backups), topic dossiers, the _Today.md brief and a memory-quality bench. All local; log in logs/nightly.log.",
-                         "在 \(NightlyAgent.text(of: NightlyAgent.slots(for: nightlyScript))) 安装 launchd 任务：夜间任务在 Mac 醒着的第一个时段运行，之后的时段不再重复。图谱核心的 Tier-3 复审（含备份）、主题档案、_Today.md 简报与记忆质量基准。全部本地运行；日志见 logs/nightly.log。"))
+                Text(L.t("Ночное расписание (\(NightlyAgent.text(of: NightlyAgent.slots(for: nightlyScript)))): запускается в первый слот, когда Mac не спит, остальные пропускает. Проверяет дубли тем в графе (с бэкапами), обновляет сводки по темам, утренний бриф _Сегодня.md и проверку качества поиска. Всё локально; лог в logs/nightly.log.",
+                         "Nightly schedule (\(NightlyAgent.text(of: NightlyAgent.slots(for: nightlyScript)))): runs in the first slot that finds the Mac awake and skips the rest. Checks duplicate topics in the graph (with backups), updates topic dossiers, builds the _Today.md brief and checks search quality. All local; log in logs/nightly.log.",
+                         "夜间计划（\(NightlyAgent.text(of: NightlyAgent.slots(for: nightlyScript)))）：在 Mac 醒着的第一个时段运行，跳过其余时段。检查图谱中的重复主题（含备份）、更新主题档案、生成 _Today.md 简报并检查搜索质量。全部本地运行；日志见 logs/nightly.log。"))
                     .font(.caption).foregroundStyle(.secondary)
 
                 // Облачная поверхность (правило ревизии: поверхность обозначает
@@ -226,18 +240,6 @@ struct SettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section(L.t("Календарь", "Calendar", "日历")) {
-                Toggle(
-                    L.t("Запускать Charoite при входе",
-                        "Launch Charoite at login",
-                        "登录时启动 Charoite"),
-                    isOn: Binding(
-                        get: { launchAtLogin.isEnabled },
-                        set: { launchAtLogin.setEnabled($0) }))
-                if !launchAtLogin.note.isEmpty {
-                    Text(launchAtLogin.note)
-                        .font(.caption)
-                        .foregroundStyle(Theme.warning)
-                }
                 Toggle(L.t("Бриф и напоминание о записи", "Brief and a nudge to record", "简报与录制提醒"), isOn: $calendarBriefs)
                     .onChange(of: calendarBriefs) { _, on in
                         on
@@ -434,7 +436,8 @@ struct SettingsView: View {
         for case let url as URL in walker where url.pathExtension == "md" {
             notes += 1
             let name = url.deletingPathExtension().lastPathComponent
-            if url.deletingLastPathComponent().lastPathComponent.hasPrefix(L.t("Встречи", "Meetings", "会议")),
+            let folder = url.deletingLastPathComponent().lastPathComponent
+            if GraphFolders.meetings.contains(folder),
                name >= (lastMeeting ?? "") {
                 lastMeeting = name
             }
