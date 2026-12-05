@@ -533,23 +533,8 @@ def _physical_graph_win32(graph: pathlib.Path) -> tuple[pathlib.Path, tuple[int,
     """Windows-ветка physical_graph: хэндл каталога, финальный путь и (st_dev, st_ino)."""
     import ctypes
     from ctypes import wintypes
-
-    class _FILETIME(ctypes.Structure):
-        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
-
-    class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
-        _fields_ = [
-            ("dwFileAttributes", wintypes.DWORD),
-            ("ftCreationTime", _FILETIME),
-            ("ftLastAccessTime", _FILETIME),
-            ("ftLastWriteTime", _FILETIME),
-            ("dwVolumeSerialNumber", wintypes.DWORD),
-            ("nFileSizeHigh", wintypes.DWORD),
-            ("nFileSizeLow", wintypes.DWORD),
-            ("nNumberOfLinks", wintypes.DWORD),
-            ("nFileIndexHigh", wintypes.DWORD),
-            ("nFileIndexLow", wintypes.DWORD),
-        ]
+    import msvcrt
+    import stat
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     create_file = kernel32.CreateFileW
@@ -561,9 +546,6 @@ def _physical_graph_win32(graph: pathlib.Path) -> tuple[pathlib.Path, tuple[int,
     get_final = kernel32.GetFinalPathNameByHandleW
     get_final.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
     get_final.restype = wintypes.DWORD
-    get_info = kernel32.GetFileInformationByHandle
-    get_info.argtypes = [wintypes.HANDLE, ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION)]
-    get_info.restype = wintypes.BOOL
     close_handle = kernel32.CloseHandle
     close_handle.argtypes = [wintypes.HANDLE]
     close_handle.restype = wintypes.BOOL
@@ -572,11 +554,13 @@ def _physical_graph_win32(graph: pathlib.Path) -> tuple[pathlib.Path, tuple[int,
     handle = create_file(str(graph), 0, 7, None, 3, 0x02000000, None)
     if not handle or handle == invalid:
         raise ctypes.WinError(ctypes.get_last_error())
+    fd: int | None = None
     try:
-        info = _BY_HANDLE_FILE_INFORMATION()
-        if not get_info(handle, ctypes.byref(info)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        if not (info.dwFileAttributes & 0x10):
+        # open_osfhandle передаёт владение handle в CRT fd; os.fstat(fd) использует
+        # тот же WinAPI FileIdInfo, что и pathlib.Path.stat() в CPython 3.12+.
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
+        seen = os.fstat(fd)
+        if not stat.S_ISDIR(seen.st_mode):
             raise NotADirectoryError(errno.ENOTDIR, "Not a directory", str(graph))
         buf = ctypes.create_unicode_buffer(4096)
         n = get_final(handle, buf, len(buf), 0)
@@ -594,14 +578,17 @@ def _physical_graph_win32(graph: pathlib.Path) -> tuple[pathlib.Path, tuple[int,
         estale = getattr(errno, "ESTALE", errno.EINVAL)
         if not representative.is_absolute():
             raise OSError(estale, "physical graph path is not absolute", str(graph))
-        identity = (info.dwVolumeSerialNumber, (info.nFileIndexHigh << 32) | info.nFileIndexLow)
+        identity = (seen.st_dev, seen.st_ino)
         for candidate in (graph, representative):
             current = candidate.stat()
             if (current.st_dev, current.st_ino) != identity:
                 raise OSError(estale, "graph identity changed", str(graph))
         return representative, identity
     finally:
-        close_handle(handle)
+        if fd is not None:
+            os.close(fd)
+        else:
+            close_handle(handle)
 
 
 def physical_graph(graph: pathlib.Path) -> tuple[pathlib.Path, tuple[int, int]]:
