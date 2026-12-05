@@ -682,7 +682,7 @@ def _import_dir(cfg: dict) -> str:
             return out.stdout.strip()
     except (OSError, subprocess.SubprocessError):
         pass
-    return str((cfg.get("audio") or {}).get("import_dir", "")).strip()
+    return str((cfg.get("audio") or {}).get("import_dir") or "").strip()
 
 
 def check_import_queue(cfg: dict) -> None:

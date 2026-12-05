@@ -921,6 +921,7 @@ def test_import_dir_prefers_app_defaults_over_audio_import_dir_fallback(monkeypa
     monkeypatch.setattr(doctor.subprocess, "run",
                         lambda *a, **kw: type("R", (), {"returncode": 1, "stdout": ""})())
     assert doctor._import_dir({"audio": {"import_dir": "/tmp/AudioInbox"}}) == "/tmp/AudioInbox"
+    assert doctor._import_dir({"audio": {"import_dir": None}}) == ""
 
 
 def test_check_config_explains_missing_pyyaml_instead_of_syntax_error(capsys, monkeypatch, tmp_path):

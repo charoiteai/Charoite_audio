@@ -144,6 +144,7 @@ enum SetupReadinessPolicy {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, (trimmed as NSString).isAbsolutePath else { return false }
         let url = URL(fileURLWithPath: trimmed, isDirectory: true).standardizedFileURL
+        guard !AppSettings.isInsideAppBundle(url) else { return false }
         guard !fm.fileExists(atPath: url.path) else { return false }
         let parent = url.deletingLastPathComponent()
         var parentIsDir: ObjCBool = false

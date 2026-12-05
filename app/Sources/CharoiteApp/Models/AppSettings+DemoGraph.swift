@@ -23,7 +23,9 @@ extension AppSettings {
             for base in bases {
                 let candidate = base.appendingPathComponent(rel, isDirectory: true).standardizedFileURL
                 var isDir: ObjCBool = false
-                if fm.fileExists(atPath: candidate.path, isDirectory: &isDir), isDir.boolValue {
+                if fm.fileExists(atPath: candidate.path, isDirectory: &isDir),
+                   isDir.boolValue,
+                   ((try? fm.contentsOfDirectory(atPath: candidate.path)) ?? []).isEmpty == false {
                     return (rel, candidate)
                 }
             }
@@ -64,8 +66,23 @@ extension AppSettings {
         var isDir: ObjCBool = false
         if fm.fileExists(atPath: dest.path, isDirectory: &isDir) {
             guard isDir.boolValue, fm.isWritableFile(atPath: dest.path) else { return nil }
-            hardenTreePermissions(at: dest, fm: fm)
-            return dest
+            let existing = (try? fm.contentsOfDirectory(atPath: dest.path)) ?? []
+            if !existing.isEmpty {
+                hardenTreePermissions(at: dest, fm: fm)
+                return dest
+            }
+            // Папка есть, но пуста — наполняем из шаблона без затирания каталога.
+            guard source.url.standardizedFileURL.path != dest.path else { return nil }
+            do {
+                for entry in try fm.contentsOfDirectory(atPath: source.url.path) {
+                    try fm.copyItem(at: source.url.appendingPathComponent(entry),
+                                    to: dest.appendingPathComponent(entry))
+                }
+                hardenTreePermissions(at: dest, fm: fm)
+                return dest
+            } catch {
+                return nil
+            }
         }
 
         let parent = dest.deletingLastPathComponent()
