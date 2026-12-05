@@ -209,8 +209,15 @@ final class FirstRunConfigTests: XCTestCase {
         XCTAssertEqual(dirMode, 0o700)
         XCTAssertEqual(fileMode, 0o600)
 
-        // Попытка материализовать внутрь .app-бандла обязана отказать.
+        // Попытка материализовать внутрь .app-бандла (в т.ч. через симлинк или
+        // внутри другого .app) обязана отказать.
         XCTAssertNil(AppSettings.materializeDemoGraph(
             lang: "en", dataRoot: code, codeRoot: code, bundleURL: bundle))
+        let otherApp = tmp.appendingPathComponent("Other.app/Contents/Data", isDirectory: true)
+        XCTAssertTrue(AppSettings.isInsideAppBundle(otherApp, bundleURL: bundle))
+        let link = tmp.appendingPathComponent("link-to-bundle")
+        try fm.createSymbolicLink(at: link, withDestinationURL: code)
+        XCTAssertTrue(AppSettings.isInsideAppBundle(link.appendingPathComponent("demo/graph_en"),
+                                                    bundleURL: bundle))
     }
 }

@@ -912,9 +912,14 @@ def test_should_probe_llm_still_true_for_cloud_and_mlx_when_ollama_tags_fail():
     assert doctor._should_probe_llm({"llm": {"model": "qwen3.5:4b"}}, False) is False
 
 
-def test_import_dir_reads_audio_import_dir_fallback(monkeypatch):
+def test_import_dir_prefers_app_defaults_over_audio_import_dir_fallback(monkeypatch):
+    """Настройка приложения выигрывает у audio.import_dir; если её нет — берётся audio.import_dir."""
     monkeypatch.setattr(doctor.subprocess, "run",
-                        lambda *a, **kw: pytest.fail("конфиг уже ответил"))
+                        lambda *a, **kw: type("R", (), {"returncode": 0, "stdout": "/tmp/AppInbox\n"})())
+    assert doctor._import_dir({"audio": {"import_dir": "/tmp/AudioInbox"}}) == "/tmp/AppInbox"
+
+    monkeypatch.setattr(doctor.subprocess, "run",
+                        lambda *a, **kw: type("R", (), {"returncode": 1, "stdout": ""})())
     assert doctor._import_dir({"audio": {"import_dir": "/tmp/AudioInbox"}}) == "/tmp/AudioInbox"
 
 

@@ -669,21 +669,20 @@ def _import_dir(cfg: dict) -> str:
 
     macOS-приложение хранит путь в своих настройках (`charoite.importDir`),
     поэтому один только config.yaml тут ничего не знает — а проверять надо
-    именно ту папку, за которой следит приложение.
+    именно ту папку, за которой следит приложение. `audio.import_dir` из
+    конфига — только запасной путь, если настройка приложения пуста.
     """
-    raw = str(
-        (cfg.get("charoite") or cfg.get("sufler") or {}).get("importDir")
-        or (cfg.get("audio") or {}).get("import_dir")
-        or ""
-    ).strip()
+    raw = str((cfg.get("charoite") or cfg.get("sufler") or {}).get("importDir", "")).strip()
     if raw:
         return raw
     try:
         out = subprocess.run(["defaults", "read", "ai.charoite.app", "charoite.importDir"],
                              capture_output=True, text=True, timeout=5)
-        return out.stdout.strip() if out.returncode == 0 else ""
+        if out.returncode == 0 and out.stdout.strip():
+            return out.stdout.strip()
     except (OSError, subprocess.SubprocessError):
-        return ""
+        pass
+    return str((cfg.get("audio") or {}).get("import_dir", "")).strip()
 
 
 def check_import_queue(cfg: dict) -> None:
