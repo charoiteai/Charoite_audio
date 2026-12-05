@@ -988,7 +988,12 @@ def _flush_to_disk(fd: int) -> bool:
 
 def flush_file(path: pathlib.Path) -> bool:
     """Файл или каталог `path` — на носитель; True — только если сброс прошёл.
-    Не открылся — тоже False: гарантии нет."""
+    Не открылся — тоже False: гарантии нет.
+
+    На Windows (`win32`): `FlushFileBuffers` на файле требует права записи
+    (`O_RDWR`, поэтому для read-only файлов вернётся `False`), а для каталога
+    без прав администратора WinAPI отказывает — проверяется существование
+    каталога (NTFS журналирует операции метаданных)."""
     if sys.platform == "win32":
         p = pathlib.Path(path)
         if p.is_dir():

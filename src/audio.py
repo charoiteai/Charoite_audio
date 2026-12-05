@@ -257,7 +257,7 @@ class TapStreamCapture:
         path = pathlib.Path(self._m["path"])
         src_sr = int(float(self._m["samplerate"]))
         stream = path.open("rb")
-        size = path.stat().st_size
+        size = max(path.stat().st_size, _stream_end(stream))
         if self._pos is not None and self._pos <= size:
             stream.seek(self._pos)          # рестарт: продолжаем, где остановились
         else:

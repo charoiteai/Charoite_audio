@@ -161,6 +161,50 @@ def test_tap_stream_capture_detects_growth_via_handle_end_when_stat_lags(tmp_pat
         finally:
             cap.stop()
 
+    # I2: при ненулевом system_start > stale_size курсор остаётся на system_start, а не прыгает в EOF.
+    pcm2 = tmp_path / "stream_offset.pcm"
+    head = (np.ones(2, dtype=np.int16) * 500).tobytes()
+    body = (np.ones(1600, dtype=np.int16) * 4000).tobytes()
+    pcm2.write_bytes(head + body)
+    monkeypatch.setattr(
+        pathlib.Path,
+        "stat",
+        lambda self, *a, **kw: type(
+            "_ZeroStat", (), {"st_size": 0, "__getattr__": lambda _s, n: getattr(real_stat(self, *a, **kw), n)}
+        )() if self == pcm2 else real_stat(self, *a, **kw),
+    )
+    cap2 = audio.TapStreamCapture(
+        {"engine": "wasapi", "system": str(pcm2), "samplerate": 16000,
+         "system_start": len(head), "system_bytes": len(head)},
+        16000, "blackhole", key="system",
+    )
+    cap2.start()
+    try:
+        blk2 = cap2.q.get(timeout=2.0)
+        assert blk2.size > 0
+        assert float(np.max(np.abs(blk2))) > 0.05
+    finally:
+        cap2.stop()
+
+
+def test_model_lease_win32_progress_keeps_same_locked_handle(tmp_path, monkeypatch):
+    """I1: на win32 progress() обновляет JSON на месте, не закрывая запертый хэндл."""
+    monkeypatch.setattr(model_lease.sys, "platform", "win32")
+    with model_lease.Lease(tmp_path, server="http://127.0.0.1:11434",
+                           engine="ollama", kind="stream", read_timeout=30.0) as lease:
+        first_handle = lease._f
+        assert first_handle is not None
+        first_deadline = lease.deadline
+        later = lease.started + 12.0
+        monkeypatch.setattr(model_lease.time, "time", lambda: later)
+        lease._written = 0.0
+        lease.progress()
+        assert lease._f is first_handle
+        assert not first_handle.closed
+        assert lease.path is not None
+        data = json.loads(lease.path.read_text(encoding="utf-8"))
+        assert data["deadline"] > first_deadline
+
 
 # --- cloud.read_secret и llm.cloud_key: без ложного chmod 600 на win32 ------
 

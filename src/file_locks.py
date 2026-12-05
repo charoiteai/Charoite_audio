@@ -105,7 +105,12 @@ LOCK_UN = fcntl.LOCK_UN
 
 
 def flock(f, op: int) -> None:
-    """Кроссплатформенный flock: POSIX fcntl.flock или WinAPI LockFileEx."""
+    """Кроссплатформенный flock: POSIX fcntl.flock или WinAPI LockFileEx.
+
+    Контракт: один захват на открытый дескриптор до `LOCK_UN` или `close()`;
+    повторный захват/апгрейд режима (`LOCK_SH` → `LOCK_EX`) на уже запертом
+    том же дескрипторе на Windows не поддерживается.
+    """
     fcntl.flock(f, op)
 
 
