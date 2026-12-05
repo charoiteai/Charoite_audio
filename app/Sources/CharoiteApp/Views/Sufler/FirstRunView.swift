@@ -519,6 +519,7 @@ struct FirstRunView: View {
                         readiness.refresh(force: true)
                     } else {
                         withAnimation {
+                            configSaved = false
                             configSaveFailure = L.t(
                                 "Не удалось создать папку \(dir.path) — проверьте права доступа",
                                 "Could not create folder \(dir.path) — check folder permissions",
@@ -595,6 +596,7 @@ struct FirstRunView: View {
                             saveConfig()
                         } else {
                             withAnimation {
+                                configSaved = false
                                 configSaveFailure = L.t(
                                     "Не удалось скопировать демо-граф в папку данных — проверьте права доступа",
                                     "Could not copy the demo graph into the data folder — check folder permissions",

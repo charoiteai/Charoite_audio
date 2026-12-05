@@ -423,7 +423,7 @@ extension NemotronVisibleActions {
     ) -> Bool {
         guard v.showOnToday else { return false }
         if hasMeetings { return true }
-        if case .idle = action, case .ready(let p) = plan, p.offer.state == "not_installed" {
+        if case .idle = action, let p = plan.effective, p.offer.state == "not_installed" {
             return false
         }
         return true
