@@ -37,7 +37,7 @@ def hint(module: str) -> str:
     return (f"Charoite: не найден пакет «{module}» — похоже, {script} запущен не тем "
             f"интерпретатором.\n"
             f"  Зависимости живут в .venv: {where} {' '.join(sys.argv[:1])}\n"
-            f"  Что ещё не готово, покажет: python3 scripts/doctor.py")
+            f"  Что ещё не готово, покажет: .venv/bin/python scripts/doctor.py")
 
 
 def explain_missing() -> None:

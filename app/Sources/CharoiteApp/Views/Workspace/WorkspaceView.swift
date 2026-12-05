@@ -3,6 +3,7 @@ import SwiftUI
 #if os(macOS)
 
 struct WorkspaceView: View {
+    @AppStorage("charoit.firstRunSeen") private var firstRunSeen = false
     @ObservedObject private var navigation = WorkspaceNavigation.shared
     @ObservedObject private var tasks = TasksService.shared
     @ObservedObject private var sufler = SuflerService.shared
@@ -72,6 +73,13 @@ struct WorkspaceView: View {
         .onAppear {
             tasks.rescan()
             MeetingProcessingService.shared.startMonitoring()
+            if !firstRunSeen { navigation.showFirstRun = true }
+        }
+        .sheet(isPresented: $navigation.showFirstRun) {
+            FirstRunView {
+                navigation.open(.meeting)
+                sufler.start()
+            }
         }
         // Готовая обработка создаёт Минутки.md с чекбоксами. Без повторного
         // скана открытый раздел задач оставался старым до ручного обновления.

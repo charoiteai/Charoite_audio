@@ -5,8 +5,10 @@
 """
 from __future__ import annotations
 
+import argparse
 import datetime as dt
 import pathlib
+import shlex
 import sys
 import threading
 
@@ -28,7 +30,7 @@ from llm import LIVE_KEEP_ALIVE, LLM  # noqa: E402
 from stt import STT  # noqa: E402
 from transcript import Transcript, is_noise  # noqa: E402
 
-from charoite_paths import harden_umask, resolve_root
+from charoite_paths import code_root, harden_umask, resolve_root
 
 
 def _root() -> pathlib.Path:
@@ -38,7 +40,19 @@ console = Console()
 
 
 def load_cfg() -> dict:
-    return yaml.safe_load((_root() / "config" / "config.yaml").read_text(encoding="utf-8"))
+    cfg_path = _root() / "config" / "config.yaml"
+    data = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise yaml.YAMLError("config.yaml должен содержать YAML-словарь")
+    return data
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(
+        description=(__doc__ or "Charoite CLI").strip(),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    return ap.parse_args(argv)
 
 
 def stt_loop(hub: AudioHub, stt: STT, tr: Transcript, stop: threading.Event):
@@ -64,7 +78,25 @@ def stt_loop(hub: AudioHub, stt: STT, tr: Transcript, stop: threading.Event):
 
 def main():
     harden_umask()  # данные встреч — только владельцу (аудит 16.08)
-    cfg = load_cfg()
+    try:
+        cfg = load_cfg()
+    except FileNotFoundError:
+        cfg_path = _root() / "config" / "config.yaml"
+        example = code_root(__file__) / "config" / "config.example.yaml"
+        cmd = (
+            f"mkdir -p {shlex.quote(str(cfg_path.parent))} && "
+            f"cp {shlex.quote(str(example))} {shlex.quote(str(cfg_path))}"
+        )
+        console.print(
+            f"[red]Не найден {cfg_path}[/red]\n"
+            f"Скопируйте пример: {cmd}\n"
+            "и заполните sufler.user_name.",
+            soft_wrap=True,
+        )
+        sys.exit(2)
+    except yaml.YAMLError as e:
+        console.print(f"[red]Ошибка в config/config.yaml: {e}[/red]")
+        sys.exit(2)
     # Лок встречи — как у демона: фон видит запись и не выгружает модель
     # посреди неё (№725). Описатель живёт до выхода процесса.
     meeting_lock, outcome = live_gate.hold_meeting(_root())
@@ -142,6 +174,8 @@ def main():
 
 
 if __name__ == "__main__":
+    harden_umask()  # данные встреч — только владельцу (аудит 16.08)
+    _parse_args()
     # корень данных называет тот, кто запускает: приложение и демон передают
     # CHAROITE_ROOT, ручной запуск без него получает рецепт и код 5 (№340)
     from charoite_paths import name_data_root_or_exit

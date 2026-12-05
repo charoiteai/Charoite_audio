@@ -310,13 +310,13 @@ incrementally as the graph changes (stored in
 
 ## Diagnosis
 
-`python3 scripts/doctor.py` checks Python, dependencies, config keys, the graph folder, Ollama and its models (incl. `bge-m3`), the SenseVoice model when that backend is chosen, and diarization — with an exact fix for every problem.
+`.venv/bin/python scripts/doctor.py` checks Python, dependencies, config keys, the graph folder, Ollama and its models (incl. `bge-m3`), the SenseVoice model when that backend is chosen, and diarization — with an exact fix for every problem.
 
 The second half of the report is about running, not installing: whether the model answers a **generation** probe (a stalled Ollama returns its model list instantly while inference sits still — that difference is the only way to tell them apart), whether any meetings got stuck on the way to the graph, how many files wait in the import folder, and how much disk is left. Any "Charoite is silent" starts here.
 
 The doctor reads the data folder named by `CHAROITE_ROOT`, otherwise the clone
 it lives in. For the prebuilt app's data, run it from a clone as
-`CHAROITE_ROOT="$HOME/Library/Application Support/Charoite" python3 scripts/doctor.py`.
+`CHAROITE_ROOT="$HOME/Library/Application Support/Charoite" .venv/bin/python scripts/doctor.py`.
 It changes nothing on its own; the one exception is an explicit
 `--restart-llm` — an emergency restart of the model server when a stuck
 generation holds it and the pipeline's own watchdog does not fire.

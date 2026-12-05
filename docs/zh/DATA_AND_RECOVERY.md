@@ -127,7 +127,7 @@ Charoite 不代替 Time Machine，也不会为任意手工编辑自动做版本�
 基础诊断：
 
 ```bash
-python3 scripts/doctor.py
+.venv/bin/python scripts/doctor.py
 ```
 
 > **装的是应用而不是仓库？** 解释器和代码都在应用包内，因此下面的命令要加上

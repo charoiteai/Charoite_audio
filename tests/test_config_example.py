@@ -201,6 +201,21 @@ def test_every_preset_starts():
         assert cfg["stt"].get(need), f"{preset.name}: нет stt.{need} для backend={backend}"
 
 
+def test_every_preset_uses_lightweight_starter_models():
+    """Все три шаблона конфига стартуют с лёгкой 4B модели, чтобы 16 ГБ Mac не уходил в своп."""
+    for preset in sorted((REPO / "config").glob("config.example*.yaml")):
+        cfg = yaml.safe_load(preset.read_text(encoding="utf-8"))
+        for section, key in (
+            ("llm", "model"),
+            ("llm", "small_model"),
+            ("llm", "fallback_model"),
+            ("sufler", "think_model"),
+            ("sufler", "markup_model"),
+        ):
+            val = cfg[section].get(key)
+            assert val == "qwen3.5:4b", f"{preset.name}: {section}.{key}={val!r}, ожидалось 'qwen3.5:4b'"
+
+
 def _known_backends() -> set[str]:
     """Имена бэкендов вытаскиваем из самого кода, чтобы список не разъезжался."""
     src = (REPO / "src" / "stt.py").read_text(encoding="utf-8")

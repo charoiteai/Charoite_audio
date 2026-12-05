@@ -113,6 +113,30 @@ enum SetupReadinessPolicy {
         return preflight ? .granted : .denied
     }
 
+    /// Предупреждать об отсутствии BlackHole только когда системный звук
+    /// действительно нечем брать: при выданном ScreenCaptureKit звонок пишется
+    /// без виртуального устройства.
+    static func shouldWarnMissingBlackHole(
+        deviceMode: String,
+        inputDevices: [String],
+        screenCapture: ScreenCaptureAccess
+    ) -> Bool {
+        guard deviceMode != "mic" else { return false }
+        if screenCapture == .granted { return false }
+        return !hasSystemAudioInput(inputDevices)
+    }
+
+    /// Нужна ли семантическая модель (bge-m3): профиль «Лёгкий» (8 ГБ)
+    /// намеренно выключает и deja_vu, и tier3 — тогда отсутствие bge-m3 не повод
+    /// для предупреждения. Читаем тем же мягким разбором, что `ModelPresetPolicy`
+    /// (`AppSettings.setConfigValues` пишет значения в кавычках).
+    static func semanticsRequested(in config: String) -> Bool {
+        let dejaVu = ModelPresetPolicy.flagIsOn(AppSettings.parseValue("deja_vu", in: config))
+        let tier3 = ModelPresetPolicy.flagIsOn(AppSettings.parseValue("tier3", in: config))
+        if dejaVu == false && tier3 == false { return false }
+        return true
+    }
+
     /// Блокирующая строка по отказу адреса модели.
     ///
     /// Текст приходит из `privacy.model_address_error` — той же развилки
@@ -472,8 +496,11 @@ print(json.dumps({"missing": missing, "inputs": inputs, "audio_error": audio_err
         if let address = SetupReadinessPolicy.refusedModelAddressCheck(local.addressError) {
             checks.append(address)
         }
+        let screenCapture = SetupReadinessPolicy.screenCaptureAccess(
+            preflight: CGPreflightScreenCaptureAccess(),
+            grantedInThisSession: SystemAudioCapture.accessGrantedInThisSession)
         checks.append(microphoneCheck(microphone))
-        if let audioCheck = audioCheck(local: local) {
+        if let audioCheck = audioCheck(local: local, screenCapture: screenCapture) {
             checks.append(audioCheck)
         }
         checks.append(screenCaptureCheck())
@@ -612,7 +639,10 @@ print(json.dumps({"missing": missing, "inputs": inputs, "audio_error": audio_err
         }
     }
 
-    private static func audioCheck(local: LocalSetupProbe) -> SetupCheck? {
+    private static func audioCheck(
+        local: LocalSetupProbe,
+        screenCapture: SetupReadinessPolicy.ScreenCaptureAccess
+    ) -> SetupCheck? {
         guard local.pythonError == nil, local.pythonMissingModules.isEmpty else { return nil }
         let deviceMode = local.configText.flatMap { AppSettings.parseValue("device", in: $0) } ?? "auto"
         if let audioError = local.audioError {
@@ -641,14 +671,18 @@ print(json.dumps({"missing": missing, "inputs": inputs, "audio_error": audio_err
                             "Only a virtual input is visible; your voice will not be recorded",
                             "仅检测到虚拟音频输入；您的声音不会被录制"))
         }
-        if deviceMode != "mic", !SetupReadinessPolicy.hasSystemAudioInput(local.inputDevices) {
+        if SetupReadinessPolicy.shouldWarnMissingBlackHole(
+            deviceMode: deviceMode,
+            inputDevices: local.inputDevices,
+            screenCapture: screenCapture
+        ) {
             return SetupCheck(
                 id: "audio",
                 state: .warning,
                 title: L.t("Только очные встречи", "In-person meetings only", "仅支持线下会议"),
-                detail: L.t("Микрофон найден, BlackHole — нет: звук Zoom/Meet не попадёт в запись",
-                            "A microphone was found, but not BlackHole: Zoom/Meet audio will not be recorded",
-                            "已找到麦克风，但未找到 BlackHole：Zoom/Meet 的声音不会被录制"))
+                detail: L.t("Микрофон найден, а системный звук не настроен (разрешение «Запись экрана» или BlackHole): звук Zoom/Meet не попадёт в запись",
+                            "A microphone was found, but system audio is not ready (Screen Recording permission or BlackHole): Zoom/Meet audio will not be recorded",
+                            "已找到麦克风，但系统音频未就绪（「屏幕录制」权限或 BlackHole）：Zoom/Meet 的声音不会被录制"))
         }
         let detail: String
         switch deviceMode {
@@ -705,7 +739,8 @@ print(json.dumps({"missing": missing, "inputs": inputs, "audio_error": audio_err
                     detail: missing.map { "ollama pull \($0)" }.joined(separator: "  ·  ")))
             }
             let embed = AppSettings.parseValue("embed_model", in: config) ?? "bge-m3:latest"
-            if !SetupReadinessPolicy.modelAvailable(embed, in: installed) {
+            if SetupReadinessPolicy.semanticsRequested(in: config),
+               !SetupReadinessPolicy.modelAvailable(embed, in: installed) {
                 checks.append(SetupCheck(
                     id: "semantics",
                     state: .warning,

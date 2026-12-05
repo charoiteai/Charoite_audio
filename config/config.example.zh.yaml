@@ -56,11 +56,14 @@ llm:
   # 仅影响应用下次启动 MLX：必须是正整数，不能为 null/字符串/小数/布尔值。
   # 省略时 classic 保持原参数，live_feed 使用128。不会重启健康的现有服务器。
   # mlx_prefill_step_size: 128
-  model: qwen3.6:35b-a3b             # 主模型（提示、纪要、姓名）——中文原生
+  model: qwen3.5:4b                  # 主模型（提示、纪要、姓名）— 3.2GB，中文原生
   # 预设（见 docs/MODELS.md）：
-  #  16GB 内存：model: gemma4:latest · small_model: qwen3.5:2b
-  small_model: qwen3.5:4b            # 轻量模型（要点、分类）— 3.4GB
-  fallback_model: gemma4:latest
+  #   8GB 内存：model: qwen3.5:4b · small_model: qwen3.5:4b · deja_vu: false · tier3: false
+  #  16GB 内存：model: qwen3.5:4b · small_model: qwen3.5:4b（当前模板）
+  #  32GB 内存：model: qwen3.8:27b-mlx · small_model: qwen3.5:4b
+  #  64GB 内存：model: qwen3.6:35b-mlx · small_model: qwen3.5:4b
+  small_model: qwen3.5:4b            # 轻量模型（要点、分类）— 同上
+  fallback_model: qwen3.5:4b
   max_context_chars: 6000
   temperature: 0.4
   num_ctx: 8192                      # 必须设置：否则 KV 缓存会膨胀
@@ -83,7 +86,7 @@ sufler:
 
   quiet: true             # 安静模式：后台用轻量模型，重模型按需调用
   instant: true           # 对方提问时的即时回答（⚡）
-  think_model: qwen3.6:35b-a3b
+  think_model: qwen3.5:4b
 
   # 会议文档的语言：提示、摘要、纪要、知识图谱字段值（ru | en | zh）。
   # 与上面的 stt.language 不同——那个控制语音识别。可以听一种语言、
@@ -192,7 +195,7 @@ sufler:
   # 代价是通话期间多一个带模型的进程。
   live_nemotron: off
   live_dialog_markup: true  # 轻量模型在段落内区分发言
-  markup_model: gemma4:latest
+  markup_model: qwen3.5:4b
 
   # 副驾驶角色：针对什么样的会议调校提示。可自由修改。
   role: |

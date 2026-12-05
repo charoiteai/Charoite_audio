@@ -10,11 +10,10 @@ struct SuflerView: View {
     @ObservedObject private var tasksSvc = TasksService.shared
     @ObservedObject private var calendar = CalendarService.shared
     @ObservedObject private var navigation = WorkspaceNavigation.shared
+    @AppStorage("charoit.firstRunSeen") private var firstRunSeen = false
     @State private var question = ""
     @State private var feedScroll = MeetingFeedReader()
     @State private var feedScrollProbe = ChatScrollProbe()
-    @State private var showFirstRun = false
-    @AppStorage("charoit.firstRunSeen") private var firstRunSeen = false
     // чат встроен в суфлёр (панель справа); видимость запоминается
     @AppStorage("sufler.showChat") private var showChat = false
     @Environment(\.openWindow) private var openWindow
@@ -65,18 +64,12 @@ struct SuflerView: View {
         .onChange(of: sufler.thread.isEmpty) { _, empty in
             if empty { feedScroll.reset() }
         }
-        .sheet(isPresented: $showFirstRun) {
-            FirstRunView { sufler.start() }
-        }
         // Идёт запись — подсказка о начале встречи молчит; остановились —
         // снова имеет смысл (следующая встреча дня).
         .onChange(of: sufler.isRunning) { _, running in
             CalendarService.shared.recording(running)
         }
         .onAppear {
-            // Первый запуск: объясняем, что это и зачем микрофон, ДО того как
-            // человек нажмёт «Слушать встречу» и получит системный запрос.
-            if !firstRunSeen { showFirstRun = true }
             TasksService.shared.rescan()   // бейдж «Задачи · N» актуален сразу
             CalendarService.shared.recording(sufler.isRunning)
             // Dev-хуки скринов/смоков: на живой машине владельца клавиатурный
@@ -115,7 +108,9 @@ struct SuflerView: View {
                 Spacer(minLength: 8)
                 Button(L.t("Начать запись", "Start recording", "开始录制")) {
                     CalendarService.shared.dismissCue()
-                    sufler.start()
+                    navigation.startRecordingFromUI(firstRunSeen: firstRunSeen) {
+                        sufler.start()
+                    }
                 }
                 .charoite(.prominent)
                 Button(L.t("Не сейчас", "Not now", "暂不")) {
@@ -189,21 +184,11 @@ struct SuflerView: View {
     /// «первый существующий» вёл в личный с одной встречей, пока вся работа
     /// шла в соседнем. Стенограммы суфлёра — последний рубеж.
     private func openMeetingsFolder() {
-        let home = FileManager.default.homeDirectoryForCurrentUser
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
         let icloud = home.appendingPathComponent(
             "Library/Mobile Documents/iCloud~md~obsidian/Documents")
-        var candidates: [URL] = []
-        // граф встреч в Obsidian: любая папка «Встречи-архив»/«Встречи» в vault
-        if let vaults = try? FileManager.default.contentsOfDirectory(
-            at: icloud, includingPropertiesForKeys: nil) {
-            for v in vaults {
-                candidates.append(v.appendingPathComponent(L.t("Встречи-архив", "Meeting archive", "会议档案")))
-                candidates.append(v.appendingPathComponent(L.t("Встречи", "Meetings", "会议")))
-            }
-        }
-        candidates.append(AppSettings.charoiteRoot.appendingPathComponent("transcripts"))
 
-        let fm = FileManager.default
         // самая свежая правка ВНУТРИ папки — надёжнее даты самой папки: iCloud
         // трогает каталоги при синке, а нам важно, где недавно писали встречу
         func lastActivity(_ dir: URL) -> Date {
@@ -213,6 +198,30 @@ struct SuflerView: View {
                 .compactMap { try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate }
                 .max() ?? .distantPast
         }
+
+        if let graphDir = AppSettings.graphDir, fm.fileExists(atPath: graphDir.path) {
+            let graphCandidates = GraphFolders.meetings
+                .map { graphDir.appendingPathComponent($0) }
+                .filter { fm.fileExists(atPath: $0.path) }
+            if let best = graphCandidates.max(by: { lastActivity($0) < lastActivity($1) }) {
+                NSWorkspace.shared.open(best)
+                return
+            }
+            NSWorkspace.shared.open(graphDir)
+            return
+        }
+
+        var candidates: [URL] = []
+        if let vaults = try? fm.contentsOfDirectory(
+            at: icloud, includingPropertiesForKeys: nil) {
+            for v in vaults {
+                for folder in GraphFolders.meetings {
+                    candidates.append(v.appendingPathComponent(folder))
+                }
+            }
+        }
+        candidates.append(AppSettings.charoiteRoot.appendingPathComponent("transcripts"))
+
         let existing = candidates.filter { fm.fileExists(atPath: $0.path) }
         if let best = existing.max(by: { lastActivity($0) < lastActivity($1) }) {
             NSWorkspace.shared.open(best)
@@ -516,7 +525,13 @@ struct SuflerView: View {
 
     private var recordingControl: some View {
         Button {
-            sufler.toggle()
+            if sufler.isRunning {
+                sufler.toggle()
+            } else {
+                navigation.startRecordingFromUI(firstRunSeen: firstRunSeen) {
+                    sufler.start()
+                }
+            }
         } label: {
             Label {
                 Text(sufler.isRunning ? L.t("Стоп", "Stop", "停止") : L.t("Слушать встречу", "Listen to meeting", "聆听会议"))

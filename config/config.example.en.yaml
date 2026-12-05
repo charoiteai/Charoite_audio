@@ -57,11 +57,14 @@ llm:
   # App-managed MLX startup only: positive integer, never null/string/float/bool.
   # Omitted: legacy classic argv; live_feed selects 128. No healthy-server restart.
   # mlx_prefill_step_size: 128
-  model: qwen3.6:35b-a3b             # main model (hints, summaries, names)
-  small_model: qwen3.5:4b            # light model (theses, classification) — 3.4GB
-  fallback_model: gemma4:latest
+  model: qwen3.5:4b                  # main model (hints, summaries, names) — 3.2GB
+  small_model: qwen3.5:4b            # light model (theses, classification) — same
+  fallback_model: qwen3.5:4b
   # Presets (see docs/MODELS.md):
-  #  16GB RAM:  model: gemma4:latest · small_model: qwen3.5:2b
+  #   8GB RAM:  model: qwen3.5:4b · small_model: qwen3.5:4b · deja_vu: false · tier3: false
+  #  16GB RAM:  model: qwen3.5:4b · small_model: qwen3.5:4b (this preset)
+  #  32GB RAM:  model: qwen3.8:27b-mlx · small_model: qwen3.5:4b
+  #  64GB RAM:  model: qwen3.6:35b-mlx · small_model: qwen3.5:4b
   max_context_chars: 6000
   temperature: 0.4
   num_ctx: 8192                      # required: without it the KV cache balloons
@@ -85,7 +88,7 @@ sufler:
 
   quiet: true             # quiet mode: background on the light model, heavy one on demand
   instant: true           # instant answer when the other side asks you a question (⚡)
-  think_model: qwen3.6:35b-a3b
+  think_model: qwen3.5:4b
 
   # Language of meeting DOCUMENTS: hints, summaries, minutes, graph field
   # values (ru | en). Not the same as stt.language above — that one is about
@@ -117,13 +120,6 @@ sufler:
 
   # --- knowledge graph (optional; empty = off) ---
   graph_dir: ""           # Obsidian graph folder, e.g. ~/Documents/Charoite/Work
-  # custom minutes template (optional): a markdown skeleton with your team's
-  # sections; empty — default (Topics/Decisions/Actions/Questions/Risks)
-  # minutes_template: |
-  #   # Minutes
-  #   ## Agenda
-  #   ## Agreed
-  #   ## Actions
   default_project: Work   # which graph receives work meetings
   graph_context_chars: 2500
   # bge-m3 embedder during a live meeting (false on 8 GB). The déjà-vu loop and
@@ -230,7 +226,7 @@ sufler:
   # Nemotron (docs/DIARIZATION.md). The price is a second model process on the call.
   live_nemotron: off
   live_dialog_markup: true  # a light model splits paragraphs into speaker turns
-  markup_model: gemma4:latest  # markup must not paraphrase — gemma keeps words intact
+  markup_model: qwen3.5:4b     # light model splits paragraphs into speaker turns
 
   # The sufler role: what kind of meetings to tune hints for. Edit freely.
   role: |

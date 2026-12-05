@@ -144,7 +144,7 @@ version arbitrary hand edits.
 Baseline diagnosis:
 
 ```bash
-python3 scripts/doctor.py
+.venv/bin/python scripts/doctor.py
 ```
 
 > **Installed the app rather than the repository?** The interpreter and the

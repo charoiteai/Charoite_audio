@@ -56,6 +56,7 @@ enum MenuBarHealth {
 
 /// Меню-бар: статус, быстрый вопрос локальной модели, диктовка и заметка.
 struct MenuBarView: View {
+    @AppStorage("charoit.firstRunSeen") private var firstRunSeen = false
     @ObservedObject private var sufler = SuflerService.shared
     @ObservedObject private var processing = MeetingProcessingService.shared
     @ObservedObject private var dictation = DictationService.shared
@@ -145,8 +146,9 @@ struct MenuBarView: View {
                     .disabled(sufler.isTransitioning)
                 } else {
                     Button {
-                        navigation.open(.meeting)
-                        SuflerService.shared.start()
+                        navigation.startRecordingFromUI(firstRunSeen: firstRunSeen) {
+                            SuflerService.shared.start()
+                        }
                     } label: {
                         Label(L.t("Начать запись", "Start recording", "开始录音"),
                               systemImage: "record.circle")

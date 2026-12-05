@@ -145,7 +145,7 @@ CHAROITE_ROOT="$PWD" .venv/bin/python src/main.py     # 终端里的实时逐字
 哪里不工作？一条命令告诉你缺什么、怎么修：
 
 ```bash
-python3 scripts/doctor.py
+.venv/bin/python scripts/doctor.py
 ```
 
 

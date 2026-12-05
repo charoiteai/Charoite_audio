@@ -18,7 +18,7 @@ struct CharoiteApp: App {
                 .onContinueUserActivity(CSSearchableItemActionType) { activity in
                     guard let id = activity.userInfo?[CSSearchableItemActivityIdentifier] as? String
                     else { return }
-                    WorkspaceNavigation.shared.open(.meeting, meetingID: id)
+                    WorkspaceNavigation.shared.open(.meetings, meetingID: id)
                 }
         }
         .defaultSize(width: 1180, height: 760)
@@ -306,7 +306,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 Self.showMainWindow()
                 SuflerService.shared.toggle()
             case ("meeting", let id) where !id.isEmpty:
-                WorkspaceNavigation.shared.open(.meeting, meetingID: id)
+                WorkspaceNavigation.shared.open(.meetings, meetingID: id)
             case ("tasks", _):
                 WorkspaceNavigation.shared.openTasks()
             case ("today", _):
