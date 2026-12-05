@@ -1040,17 +1040,27 @@ def replace_file(tmp: pathlib.Path, target: pathlib.Path) -> None:
     os.replace(tmp, target)
 
 
-def background_popen_args(argv: list[str]) -> tuple[list[str], dict[str, typing.Any]]:
-    """Аргументы фонового воркера с пониженным приоритетом без `nice` на Windows."""
+def background_cmd(argv: list[str]) -> list[str]:
+    """Команда фонового воркера с пониженным приоритетом (`nice` только на POSIX)."""
+    return list(argv) if sys.platform == "win32" else ["nice", "-n", "10", *argv]
+
+
+def background_popen_kwargs() -> dict[str, typing.Any]:
+    """Параметры отвязки и приоритета фонового процесса для `subprocess.Popen/run`."""
     if sys.platform != "win32":
-        return (["nice", "-n", "10", *argv], {"start_new_session": True})
+        return {"start_new_session": True}
     import subprocess
     flags = (
         getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
         | getattr(subprocess, "CREATE_NO_WINDOW", 0)
         | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     )
-    return (list(argv), {"creationflags": flags})
+    return {"creationflags": flags}
+
+
+def background_popen_args(argv: list[str]) -> tuple[list[str], dict[str, typing.Any]]:
+    """Аргументы фонового воркера с пониженным приоритетом без `nice` на Windows."""
+    return (background_cmd(argv), background_popen_kwargs())
 
 
 def durable_replace(tmp: pathlib.Path, target: pathlib.Path) -> bool:

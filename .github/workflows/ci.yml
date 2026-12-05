@@ -255,9 +255,11 @@ jobs:
           python-version: "3.12"
           cache: pip
       - name: Deps
+        shell: bash
         timeout-minutes: 8
         run: pip -q install . "pytest==${PYTEST_VERSION}" "pytest-timeout==${PYTEST_TIMEOUT_VERSION}" "setuptools==${SETUPTOOLS_VERSION}"
       - name: pytest
+        shell: bash
         timeout-minutes: 10
         run: python -m pytest tests/test_windows_compat.py tests/test_file_locks.py tests/test_meeting_processing.py tests/test_cloud_engine.py -q -rs
 

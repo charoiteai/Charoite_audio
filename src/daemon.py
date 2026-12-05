@@ -80,7 +80,8 @@ import meeting_stamp  # noqa: E402
 from charoite_paths import (
     LOG_KINDS,
     MODELS_DIR,
-    background_popen_args,
+    background_cmd,
+    background_popen_kwargs,
     code_root,
     log_path,
     meeting_log,
@@ -839,16 +840,15 @@ def _rebuild_orphans_sequentially(lives: list[pathlib.Path]) -> None:
                       f"пересборка без журнала", file=sys.stderr)
                 rlog = subprocess.DEVNULL
             try:
-                cmd, popen_kw = background_popen_args([
-                    sys.executable,
-                    str(CODE / "src" / "rebuild_transcript.py"), str(live),
-                ])
                 subprocess.run(
-                    cmd,
+                    background_cmd([
+                        sys.executable,
+                        str(CODE / "src" / "rebuild_transcript.py"), str(live),
+                    ]),
                     stdin=subprocess.DEVNULL,   # командный пайп приложения — не его дело
                     stdout=rlog, stderr=subprocess.STDOUT,
                     check=False,
-                    **popen_kw,
+                    **background_popen_kwargs(),
                 )
             finally:
                 if rlog is not subprocess.DEVNULL:
@@ -4117,15 +4117,14 @@ def main():
                 statuses.processing(tr.path, "waiting_for_audio")
             except Exception:  # noqa: BLE001 — статус вспомогателен; встречу всё равно обрабатываем
                 pass
-            cmd, popen_kw = background_popen_args(
-                [sys.executable, str(CODE / "src" / "rebuild_transcript.py"), str(tr.path)]
-                + debrief_args
-            )
             subprocess.Popen(
-                cmd,
+                background_cmd(
+                    [sys.executable, str(CODE / "src" / "rebuild_transcript.py"), str(tr.path)]
+                    + debrief_args
+                ),
                 stdin=subprocess.DEVNULL,
                 stdout=glog, stderr=subprocess.STDOUT,
-                **popen_kw,
+                **background_popen_kwargs(),
             )
             # Не константа «2-4 мин»: живые встречи считаются и по пять минут,
             # и по двадцать — обещание расходилось с правдой в разы, и человек
