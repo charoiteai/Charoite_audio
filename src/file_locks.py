@@ -28,44 +28,49 @@ import os
 import pathlib
 import time
 
-try:
-    import fcntl
-except ImportError:  # Windows: WinAPI LockFileEx на сторожевом байте (не блокирует read())
-    import ctypes
-    from ctypes import wintypes
-    import msvcrt
+_LOCKFILE_FAIL_IMMEDIATELY = 0x00000001
+_LOCKFILE_EXCLUSIVE_LOCK = 0x00000002
+_ERROR_LOCK_VIOLATION = 33
+_ERROR_NOT_LOCKED = 158
+_ERROR_IO_PENDING = 997
+# Сторожевой байт за пределами PID/JSON-данных: mandatory LockFileEx не мешает
+# читателям (`running_elsewhere`, `model_lease`) читать содержимое файла под чужим локом.
+_WIN_LOCK_OFFSET = 0x7FFFFFFF
 
-    _LOCKFILE_FAIL_IMMEDIATELY = 0x00000001
-    _LOCKFILE_EXCLUSIVE_LOCK = 0x00000002
-    _ERROR_LOCK_VIOLATION = 33
-    _ERROR_NOT_LOCKED = 158
-    _ERROR_IO_PENDING = 997
-    # Сторожевой байт за пределами PID/JSON-данных: mandatory LockFileEx не мешает
-    # читателям (`running_elsewhere`, `model_lease`) читать содержимое файла под чужим локом.
-    _WIN_LOCK_OFFSET = 0x7FFFFFFF
+
+def _make_win_fcntl(kernel32=None, msvcrt_mod=None, get_last_error=None):
+    """Собрать Windows-шим `fcntl` поверх WinAPI `LockFileEx`/`UnlockFileEx`."""
+    import ctypes
 
     class _OVERLAPPED(ctypes.Structure):
         _fields_ = [
             ("Internal", ctypes.c_void_p),
             ("InternalHigh", ctypes.c_void_p),
-            ("Offset", wintypes.DWORD),
-            ("OffsetHigh", wintypes.DWORD),
-            ("hEvent", wintypes.HANDLE),
+            ("Offset", ctypes.c_uint32),
+            ("OffsetHigh", ctypes.c_uint32),
+            ("hEvent", ctypes.c_void_p),
         ]
 
-    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    _LockFileEx = _kernel32.LockFileEx
-    _LockFileEx.argtypes = [
-        wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
-        wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_OVERLAPPED),
+    if msvcrt_mod is None:
+        import msvcrt as msvcrt_mod  # type: ignore[no-redef]
+    if kernel32 is None:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    if get_last_error is None:
+        get_last_error = ctypes.get_last_error
+    win_error = getattr(ctypes, "WinError", lambda code: OSError(code, f"WinError {code}"))
+
+    lock_ex = kernel32.LockFileEx
+    lock_ex.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(_OVERLAPPED),
     ]
-    _LockFileEx.restype = wintypes.BOOL
-    _UnlockFileEx = _kernel32.UnlockFileEx
-    _UnlockFileEx.argtypes = [
-        wintypes.HANDLE, wintypes.DWORD,
-        wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_OVERLAPPED),
+    lock_ex.restype = ctypes.c_int
+    unlock_ex = kernel32.UnlockFileEx
+    unlock_ex.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint32,
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(_OVERLAPPED),
     ]
-    _UnlockFileEx.restype = wintypes.BOOL
+    unlock_ex.restype = ctypes.c_int
 
     class _WinFcntl:
         LOCK_SH = 1
@@ -76,27 +81,33 @@ except ImportError:  # Windows: WinAPI LockFileEx на сторожевом ба
         @staticmethod
         def flock(f, op: int) -> None:
             fd = f if isinstance(f, int) else f.fileno()
-            handle = msvcrt.get_osfhandle(fd)
+            handle = msvcrt_mod.get_osfhandle(fd)
             ov = _OVERLAPPED(Offset=_WIN_LOCK_OFFSET, OffsetHigh=0)
             if op & _WinFcntl.LOCK_UN:
-                if not _UnlockFileEx(handle, 0, 1, 0, ctypes.byref(ov)):
-                    err = ctypes.get_last_error()
+                if not unlock_ex(handle, 0, 1, 0, ctypes.byref(ov)):
+                    err = get_last_error()
                     if err != _ERROR_NOT_LOCKED:
-                        raise ctypes.WinError(err)
+                        raise win_error(err)
                 return
             flags = 0
             if op & _WinFcntl.LOCK_EX:
                 flags |= _LOCKFILE_EXCLUSIVE_LOCK
             if op & _WinFcntl.LOCK_NB:
                 flags |= _LOCKFILE_FAIL_IMMEDIATELY
-            if not _LockFileEx(handle, flags, 0, 1, 0, ctypes.byref(ov)):
-                err = ctypes.get_last_error()
+            if not lock_ex(handle, flags, 0, 1, 0, ctypes.byref(ov)):
+                err = get_last_error()
                 if err in (_ERROR_LOCK_VIOLATION, _ERROR_IO_PENDING):
                     raise BlockingIOError(
                         errno.EWOULDBLOCK, "Resource temporarily unavailable")
-                raise ctypes.WinError(err)
+                raise win_error(err)
 
-    fcntl = _WinFcntl()  # type: ignore[assignment]
+    return _WinFcntl()
+
+
+try:
+    import fcntl
+except ImportError:  # Windows: WinAPI LockFileEx на сторожевом байте (не блокирует read())
+    fcntl = _make_win_fcntl()  # type: ignore[assignment]
 
 LOCK_SH = fcntl.LOCK_SH
 LOCK_EX = fcntl.LOCK_EX

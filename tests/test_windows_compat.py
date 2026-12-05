@@ -202,8 +202,200 @@ def test_model_lease_win32_progress_keeps_same_locked_handle(tmp_path, monkeypat
         assert lease._f is first_handle
         assert not first_handle.closed
         assert lease.path is not None
-        data = json.loads(lease.path.read_text(encoding="utf-8"))
+        lease_path = lease.path
+        data = json.loads(lease_path.read_text(encoding="utf-8"))
         assert data["deadline"] > first_deadline
+    assert not lease_path.exists()
+
+
+def test_flush_file_win32_branches(tmp_path, monkeypatch):
+    """Закрывает все win32-ветки flush_file на любом раннере (каталог, файл, нет файла)."""
+    monkeypatch.setattr(charoite_paths.sys, "platform", "win32")
+    assert charoite_paths.flush_file(tmp_path) is True
+    assert charoite_paths.flush_file(tmp_path / "missing.txt") is False
+    target = tmp_path / "doc.txt"
+    target.write_text("data", encoding="utf-8")
+    assert charoite_paths.flush_file(target) is True
+
+
+def test_win_fcntl_lockfileex_contract():
+    """Проверяет WinAPI-шим file_locks._make_win_fcntl на любой ОС."""
+    calls: list[tuple[str, tuple]] = []
+    state = {"lock_ok": True, "unlock_ok": True, "err": 0}
+
+    class _Fn:
+        def __init__(self, name):
+            self.name = name
+
+        def __call__(self, *args):
+            calls.append((self.name, args))
+            return 1 if state[f"{self.name}_ok"] else 0
+
+    fake_k32 = type("_K32", (), {"LockFileEx": _Fn("lock"), "UnlockFileEx": _Fn("unlock")})()
+    fake_msvcrt = type("_MS", (), {"get_osfhandle": staticmethod(lambda fd: fd + 100)})()
+    wf = file_locks._make_win_fcntl(fake_k32, fake_msvcrt, lambda: state["err"])
+    assert (wf.LOCK_SH, wf.LOCK_EX, wf.LOCK_NB, wf.LOCK_UN) == (1, 2, 4, 8)
+
+    wf.flock(5, wf.LOCK_EX | wf.LOCK_NB)
+    assert calls[-1][0] == "lock" and calls[-1][1][0] == 105 and calls[-1][1][1] == 3
+    wf.flock(5, wf.LOCK_SH)
+    assert calls[-1][1][1] == 0
+
+    for code in (33, 997):
+        state["lock_ok"], state["err"] = False, code
+        with pytest.raises(BlockingIOError):
+            wf.flock(5, wf.LOCK_EX | wf.LOCK_NB)
+
+    state["lock_ok"], state["err"] = False, 5
+    with pytest.raises(OSError):
+        wf.flock(5, wf.LOCK_EX)
+
+    state["unlock_ok"], state["err"] = False, 158
+    wf.flock(5, wf.LOCK_UN)  # ERROR_NOT_LOCKED не бросает
+
+    state["unlock_ok"], state["err"] = False, 6
+    with pytest.raises(OSError):
+        wf.flock(5, wf.LOCK_UN)
+
+
+def test_physical_graph_win32_contract_and_guards(tmp_path, monkeypatch):
+    """Покрывает все ветки _physical_graph_win32 (CreateFileW, буфер, UNC/\\?\\, identity)."""
+    import ctypes
+    import stat as stat_mod
+
+    graph = tmp_path / "g"
+    graph.mkdir()
+    real_st = graph.stat()
+
+    created_args: list[tuple] = []
+    closed_handles: list[int] = []
+    closed_fds: list[int] = []
+    cfg = {
+        "handle": 42,
+        "err": 5,
+        "st_mode": real_st.st_mode,
+        "st_dev": real_st.st_dev,
+        "st_ino": real_st.st_ino,
+        "paths": [f"\\\\?\\{graph}"],
+        "first_n": None,
+        "second_n": None,
+    }
+    final_calls: list[int] = []
+
+    class _Create:
+        def __call__(self, *args):
+            created_args.append(args)
+            return cfg["handle"]
+
+    class _GetFinal:
+        def __call__(self, handle, buf, size, flags):
+            idx = len(final_calls)
+            final_calls.append(size)
+            if idx == 0 and cfg["first_n"] is not None:
+                return cfg["first_n"]
+            if idx >= 1 and cfg["second_n"] is not None:
+                return cfg["second_n"]
+            val = cfg["paths"][min(idx, len(cfg["paths"]) - 1)]
+            buf.value = val
+            return len(val)
+
+    class _Close:
+        def __call__(self, h):
+            closed_handles.append(h)
+            return 1
+
+    fake_k32 = type("_K", (), {
+        "CreateFileW": _Create(),
+        "GetFinalPathNameByHandleW": _GetFinal(),
+        "CloseHandle": _Close(),
+    })()
+    fake_msvcrt = type("_M", (), {"open_osfhandle": staticmethod(lambda h, fl: 777)})()
+
+    def fake_fstat(fd):
+        return type("_St", (), {"st_mode": cfg["st_mode"], "st_dev": cfg["st_dev"], "st_ino": cfg["st_ino"]})()
+
+    monkeypatch.setattr(charoite_paths.os, "fstat", fake_fstat)
+    monkeypatch.setattr(charoite_paths.os, "close", closed_fds.append)
+
+    # 1. Штатный случай \\?\<path> + сверка аргументов CreateFileW и os.close(fd)
+    rep, ident = charoite_paths._physical_graph_win32(
+        graph, _kernel32=fake_k32, _msvcrt=fake_msvcrt, _get_last_error=lambda: cfg["err"])
+    assert rep == graph and ident == (real_st.st_dev, real_st.st_ino)
+    assert created_args[-1] == (str(graph), 0, 7, None, 3, 0x02000000, None)
+    assert final_calls == [4096] and closed_fds == [777] and closed_handles == []
+
+    # 2. Перевыделение буфера при n == 4096 → 4097
+    final_calls.clear()
+    cfg["first_n"] = 4096
+    rep2, _ = charoite_paths._physical_graph_win32(
+        graph, _kernel32=fake_k32, _msvcrt=fake_msvcrt, _get_last_error=lambda: cfg["err"])
+    assert rep2 == graph and final_calls == [4096, 4097]
+    cfg["first_n"] = None
+
+    # 3. Отказ при handle == 0 и handle == INVALID_HANDLE_VALUE
+    for bad_h in (0, ctypes.c_void_p(-1).value):
+        cfg["handle"] = bad_h
+        with pytest.raises(OSError):
+            charoite_paths._physical_graph_win32(
+                graph, _kernel32=fake_k32, _msvcrt=fake_msvcrt, _get_last_error=lambda: 5)
+    cfg["handle"] = 42
+
+    # 4. Отказ open_osfhandle закрывает raw handle через CloseHandle
+    bad_msvcrt = type("_BM", (), {"open_osfhandle": staticmethod(lambda h, fl: (_ for _ in ()).throw(OSError("bad")))})()
+    with pytest.raises(OSError):
+        charoite_paths._physical_graph_win32(
+            graph, _kernel32=fake_k32, _msvcrt=bad_msvcrt, _get_last_error=lambda: 5)
+    assert closed_handles == [42]
+
+    # 5. Не каталог → NotADirectoryError
+    cfg["st_mode"] = stat_mod.S_IFREG | 0o600
+    with pytest.raises(NotADirectoryError):
+        charoite_paths._physical_graph_win32(
+            graph, _kernel32=fake_k32, _msvcrt=fake_msvcrt, _get_last_error=lambda: 5)
+    cfg["st_mode"] = real_st.st_mode
+
+    # 6. Отказ GetFinalPathNameByHandleW (n == 0 и повторное переполнение n >= len(buf))
+    for f_n, s_n in ((0, None), (4096, 4097)):
+        final_calls.clear()
+        cfg["first_n"], cfg["second_n"] = f_n, s_n
+        with pytest.raises(OSError):
+            charoite_paths._physical_graph_win32(
+                graph, _kernel32=fake_k32, _msvcrt=fake_msvcrt, _get_last_error=lambda: 5)
+    cfg["first_n"], cfg["second_n"] = None, None
+
+    # 7. Префикс \\?\UNC\ → \\... и неабсолютный путь → OSError
+    cfg["paths"] = ["relative/path"]
+    with pytest.raises(OSError, match="not absolute"):
+        charoite_paths._physical_graph_win32(
+            graph, _kernel32=fake_k32, _msvcrt=fake_msvcrt, _get_last_error=lambda: 5)
+
+    cfg["paths"] = [f"\\\\?\\UNC\\{str(graph).lstrip('/')}"]
+    orig_stat = pathlib.Path.stat
+    monkeypatch.setattr(pathlib.Path, "stat", lambda self, *a, **kw: fake_fstat(0))
+    monkeypatch.setattr(pathlib.Path, "is_absolute", lambda self: str(self).startswith("\\\\") or str(self).startswith("/"))
+    rep_unc, _ = charoite_paths._physical_graph_win32(
+        graph, _kernel32=fake_k32, _msvcrt=fake_msvcrt, _get_last_error=lambda: 5)
+    assert str(rep_unc).startswith("\\\\") and "UNC" not in str(rep_unc)
+    monkeypatch.setattr(pathlib.Path, "stat", orig_stat)
+
+    # 8. Расхождение identity → OSError
+    cfg["paths"] = [f"\\\\?\\{graph}"]
+    cfg["st_ino"] = real_st.st_ino + 1
+    with pytest.raises(OSError, match="identity changed"):
+        charoite_paths._physical_graph_win32(
+            graph, _kernel32=fake_k32, _msvcrt=fake_msvcrt, _get_last_error=lambda: 5)
+
+    # 9. Проверка use_last_error=True при дефолтном WinDLL и возврата из physical_graph на win32
+    cfg["st_ino"] = real_st.st_ino
+    dll_calls: list[tuple] = []
+    monkeypatch.setattr(ctypes, "WinDLL", lambda name, **kw: (dll_calls.append((name, kw)) or fake_k32), raising=False)
+    rep_def, _ = charoite_paths._physical_graph_win32(
+        graph, _msvcrt=fake_msvcrt, _get_last_error=lambda: 5)
+    assert rep_def == graph and dll_calls == [("kernel32", {"use_last_error": True})]
+
+    monkeypatch.setattr(charoite_paths.sys, "platform", "win32")
+    monkeypatch.setattr(charoite_paths, "_physical_graph_win32", lambda g: (g, (11, 22)))
+    assert charoite_paths.physical_graph(graph) == (graph, (11, 22))
 
 
 # --- cloud.read_secret и llm.cloud_key: без ложного chmod 600 на win32 ------

@@ -529,36 +529,40 @@ def _graph_backups_resolved(graph: pathlib.Path, kind: str = "cloud_backup",
     return base / kind
 
 
-def _physical_graph_win32(graph: pathlib.Path) -> tuple[pathlib.Path, tuple[int, int]]:
+def _physical_graph_win32(graph: pathlib.Path, *, _kernel32=None, _msvcrt=None,
+                          _get_last_error=None) -> tuple[pathlib.Path, tuple[int, int]]:
     """Windows-ветка physical_graph: хэндл каталога, финальный путь и (st_dev, st_ino)."""
     import ctypes
-    from ctypes import wintypes
-    import msvcrt
     import stat
 
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    if _msvcrt is None:
+        import msvcrt as _msvcrt  # type: ignore[no-redef]
+    kernel32 = _kernel32 or ctypes.WinDLL("kernel32", use_last_error=True)
+    get_last_error = _get_last_error or ctypes.get_last_error
+    win_error = getattr(ctypes, "WinError", lambda code: OSError(code, f"WinError {code}"))
+
     create_file = kernel32.CreateFileW
     create_file.argtypes = [
-        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
-        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+        ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
     ]
-    create_file.restype = wintypes.HANDLE
+    create_file.restype = ctypes.c_void_p
     get_final = kernel32.GetFinalPathNameByHandleW
-    get_final.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
-    get_final.restype = wintypes.DWORD
+    get_final.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32]
+    get_final.restype = ctypes.c_uint32
     close_handle = kernel32.CloseHandle
-    close_handle.argtypes = [wintypes.HANDLE]
-    close_handle.restype = wintypes.BOOL
+    close_handle.argtypes = [ctypes.c_void_p]
+    close_handle.restype = ctypes.c_int
 
     invalid = ctypes.c_void_p(-1).value
     handle = create_file(str(graph), 0, 7, None, 3, 0x02000000, None)
     if not handle or handle == invalid:
-        raise ctypes.WinError(ctypes.get_last_error())
+        raise win_error(get_last_error())
     fd: int | None = None
     try:
         # open_osfhandle передаёт владение handle в CRT fd; os.fstat(fd) использует
         # тот же WinAPI FileIdInfo, что и pathlib.Path.stat() в CPython 3.12+.
-        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
+        fd = _msvcrt.open_osfhandle(handle, os.O_RDONLY)
         seen = os.fstat(fd)
         if not stat.S_ISDIR(seen.st_mode):
             raise NotADirectoryError(errno.ENOTDIR, "Not a directory", str(graph))
@@ -568,7 +572,7 @@ def _physical_graph_win32(graph: pathlib.Path) -> tuple[pathlib.Path, tuple[int,
             buf = ctypes.create_unicode_buffer(n + 1)
             n = get_final(handle, buf, len(buf), 0)
         if n == 0 or n >= len(buf):
-            raise ctypes.WinError(ctypes.get_last_error())
+            raise win_error(get_last_error())
         raw_path = buf.value
         if raw_path.startswith("\\\\?\\UNC\\"):
             raw_path = "\\\\" + raw_path[8:]
