@@ -40,14 +40,15 @@ rename сохраняет inode и замок. Читатель судит о ж
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import json
 import math
 import os
 import pathlib
+import sys
 import time
 import uuid
 
+from file_locks import fcntl
 import once
 
 LEASE_DIR = pathlib.Path("data") / "llm_inflight"
@@ -171,14 +172,41 @@ class Lease:
         подменяется целиком). Прежний fd закрывается только ПОСЛЕ rename:
         замок на имени не прерывается ни на миг."""
         assert self.path is not None
+        payload = {"pid": os.getpid(), "server": self.server, "engine": self.engine,
+                   "kind": self.kind, "started": self.started, "deadline": self.deadline}
+        if sys.platform == "win32":
+            # На Windows os.replace поверх открытого файла даёт PermissionError, а
+            # закрытие self._f до replace открывало бы окно незапертого файла. Замок
+            # стоит на сторожевом байте 0x7FFFFFFF (file_locks._WIN_LOCK_OFFSET) и не
+            # мешает читателям: держим один хэндл всю жизнь аренды и обновляем JSON
+            # на месте без разрыва замка.
+            if self._f is None:
+                fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+                f = os.fdopen(fd, "r+", encoding="utf-8")
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    json.dump(payload, f)
+                    f.flush()
+                except OSError:
+                    with contextlib.suppress(OSError):
+                        f.close()
+                    with contextlib.suppress(OSError):
+                        self.path.unlink()
+                    raise
+                self._f = f
+            else:
+                self._f.seek(0)
+                self._f.truncate(0)
+                json.dump(payload, self._f)
+                self._f.flush()
+            self._written = time.time()
+            return
         tmp = self.path.with_name(f".{self.path.name}{_TMP_SUFFIX}")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         f = os.fdopen(fd, "w")
         try:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)   # свой новый файл: берётся всегда
-            json.dump({"pid": os.getpid(), "server": self.server, "engine": self.engine,
-                       "kind": self.kind, "started": self.started, "deadline": self.deadline},
-                      f)
+            json.dump(payload, f)
             f.flush()
             os.replace(tmp, self.path)
         except OSError:
@@ -214,16 +242,29 @@ class Lease:
             with contextlib.suppress(OSError):
                 if p.stat().st_mtime > cutoff:
                     continue
+                probe_op = (fcntl.LOCK_SH if sys.platform == "win32" else fcntl.LOCK_EX)
                 with p.open("r") as f:
                     try:
-                        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        fcntl.flock(f, probe_op | fcntl.LOCK_NB)
                     except BlockingIOError:
                         continue              # держат — живой владелец
-                    p.unlink()                # никем не заперт и не молод — сирота
+                    if sys.platform != "win32":
+                        p.unlink()            # никем не заперт и не молод — сирота
+                        continue
+                    fcntl.flock(f, fcntl.LOCK_UN)
+                p.unlink()                    # на Windows unlink после close()
 
     def _drop(self) -> None:
         f, path = self._f, self.path
         self._f, self.path = None, None
+        if sys.platform == "win32":
+            if f is not None:
+                with contextlib.suppress(OSError):
+                    f.close()
+            if path is not None:
+                with contextlib.suppress(OSError):
+                    path.unlink()
+            return
         if path is not None:
             with contextlib.suppress(OSError):
                 path.unlink()                 # сначала имя: читатель не увидит незапертый файл
@@ -298,8 +339,9 @@ def _read_held(p: pathlib.Path, attempts: int = 3) -> dict | None:
         except FileNotFoundError:
             return None
         with f:
+            probe_op = (fcntl.LOCK_SH if sys.platform == "win32" else fcntl.LOCK_EX)
             try:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(f, probe_op | fcntl.LOCK_NB)
             except BlockingIOError:
                 pass                          # держат — живой владелец
             except OSError:

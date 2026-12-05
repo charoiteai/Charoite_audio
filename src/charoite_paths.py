@@ -35,7 +35,10 @@
 """
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows: F_GETPATH / F_FULLFSYNC отсутствуют
+    fcntl = None  # type: ignore[assignment]
 import contextlib
 import dataclasses
 import errno
@@ -45,6 +48,7 @@ import pathlib
 import shutil
 import sys
 import threading
+import time
 import typing
 
 
@@ -525,6 +529,72 @@ def _graph_backups_resolved(graph: pathlib.Path, kind: str = "cloud_backup",
     return base / kind
 
 
+def _physical_graph_win32(graph: pathlib.Path, *, _kernel32=None, _msvcrt=None,
+                          _get_last_error=None) -> tuple[pathlib.Path, tuple[int, int]]:
+    """Windows-ветка physical_graph: хэндл каталога, финальный путь и (st_dev, st_ino)."""
+    import ctypes
+    import stat
+
+    if _msvcrt is None:
+        import msvcrt as _msvcrt  # type: ignore[no-redef]
+    kernel32 = _kernel32 or ctypes.WinDLL("kernel32", use_last_error=True)
+    get_last_error = _get_last_error or ctypes.get_last_error
+    win_error = getattr(ctypes, "WinError", lambda code: OSError(code, f"WinError {code}"))
+
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+    ]
+    create_file.restype = ctypes.c_void_p
+    get_final = kernel32.GetFinalPathNameByHandleW
+    get_final.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32]
+    get_final.restype = ctypes.c_uint32
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [ctypes.c_void_p]
+    close_handle.restype = ctypes.c_int
+
+    invalid = ctypes.c_void_p(-1).value
+    handle = create_file(str(graph), 0, 7, None, 3, 0x02000000, None)
+    if not handle or handle == invalid:
+        raise win_error(get_last_error())
+    fd: int | None = None
+    try:
+        # open_osfhandle передаёт владение handle в CRT fd; os.fstat(fd) использует
+        # тот же WinAPI FileIdInfo, что и pathlib.Path.stat() в CPython 3.12+.
+        fd = _msvcrt.open_osfhandle(handle, os.O_RDONLY)
+        seen = os.fstat(fd)
+        if not stat.S_ISDIR(seen.st_mode):
+            raise NotADirectoryError(errno.ENOTDIR, "Not a directory", str(graph))
+        buf = ctypes.create_unicode_buffer(4096)
+        n = get_final(handle, buf, len(buf), 0)
+        if n >= len(buf):
+            buf = ctypes.create_unicode_buffer(n + 1)
+            n = get_final(handle, buf, len(buf), 0)
+        if n == 0 or n >= len(buf):
+            raise win_error(get_last_error())
+        raw_path = buf.value
+        if raw_path.startswith("\\\\?\\UNC\\"):
+            raw_path = "\\\\" + raw_path[8:]
+        elif raw_path.startswith("\\\\?\\"):
+            raw_path = raw_path[4:]
+        representative = pathlib.Path(raw_path)
+        estale = getattr(errno, "ESTALE", errno.EINVAL)
+        if not representative.is_absolute():
+            raise OSError(estale, "physical graph path is not absolute", str(graph))
+        identity = (seen.st_dev, seen.st_ino)
+        for candidate in (graph, representative):
+            current = candidate.stat()
+            if (current.st_dev, current.st_ino) != identity:
+                raise OSError(estale, "graph identity changed", str(graph))
+        return representative, identity
+    finally:
+        if fd is not None:
+            os.close(fd)
+        else:
+            close_handle(handle)
+
+
 def physical_graph(graph: pathlib.Path) -> tuple[pathlib.Path, tuple[int, int]]:
     """Existing directory proved against an open fd; never guess after failure.
 
@@ -532,6 +602,8 @@ def physical_graph(graph: pathlib.Path) -> tuple[pathlib.Path, tuple[int, int]]:
     No case or Unicode folding: distinct directories must stay distinct.
     """
     graph = pathlib.Path(graph)
+    if sys.platform == "win32":
+        return _physical_graph_win32(graph)
     fd = os.open(graph, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         seen = os.fstat(fd)
@@ -894,7 +966,7 @@ def _flush_to_disk(fd: int) -> bool:
     macOS `os.fsync` отдаёт их только диску, а его кэш при пропаже питания
     теряется: нужен `F_FULLFSYNC`; `os.fsync` — там, где его нет. Любой отказ
     (том не умеет, EIO) — False: гарантии нет, чем бы ни кончилось."""
-    full = getattr(fcntl, "F_FULLFSYNC", None)
+    full = getattr(fcntl, "F_FULLFSYNC", None) if fcntl is not None else None
     try:
         if full is not None:
             fcntl.fcntl(fd, full)
@@ -907,7 +979,27 @@ def _flush_to_disk(fd: int) -> bool:
 
 def flush_file(path: pathlib.Path) -> bool:
     """Файл или каталог `path` — на носитель; True — только если сброс прошёл.
-    Не открылся — тоже False: гарантии нет."""
+    Не открылся — тоже False: гарантии нет.
+
+    На Windows (`win32`): `FlushFileBuffers` на файле требует права записи
+    (`O_RDWR`, поэтому для read-only файлов вернётся `False`), а для каталога
+    без прав администратора WinAPI отказывает — проверяется существование
+    каталога (NTFS журналирует операции метаданных)."""
+    if sys.platform == "win32":
+        p = pathlib.Path(path)
+        if p.is_dir():
+            return True
+        try:
+            fd = os.open(p, os.O_RDWR)
+        except OSError:
+            return False
+        try:
+            return _flush_to_disk(fd)
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     try:
         fd = os.open(path, os.O_RDONLY)
     except OSError:
@@ -919,6 +1011,47 @@ def flush_file(path: pathlib.Path) -> bool:
             os.close(fd)
         except OSError:
             pass
+
+
+_WIN_REPLACE_RETRIES = 7
+_WIN_REPLACE_PAUSE_S = 0.025
+
+
+def replace_file(tmp: pathlib.Path, target: pathlib.Path) -> None:
+    """Атомарная замена `target` файлом `tmp` с ретраем при PermissionError на Windows."""
+    if sys.platform != "win32":
+        os.replace(tmp, target)
+        return
+    for _ in range(_WIN_REPLACE_RETRIES):
+        try:
+            os.replace(tmp, target)
+            return
+        except PermissionError:
+            time.sleep(_WIN_REPLACE_PAUSE_S)
+    os.replace(tmp, target)
+
+
+def background_cmd(argv: list[str]) -> list[str]:
+    """Команда фонового воркера с пониженным приоритетом (`nice` только на POSIX)."""
+    return list(argv) if sys.platform == "win32" else ["nice", "-n", "10", *argv]
+
+
+def background_popen_kwargs() -> dict[str, typing.Any]:
+    """Параметры отвязки и приоритета фонового процесса для `subprocess.Popen/run`."""
+    if sys.platform != "win32":
+        return {"start_new_session": True}
+    import subprocess
+    flags = (
+        getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
+        | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    )
+    return {"creationflags": flags}
+
+
+def background_popen_args(argv: list[str]) -> tuple[list[str], dict[str, typing.Any]]:
+    """Аргументы фонового воркера с пониженным приоритетом без `nice` на Windows."""
+    return (background_cmd(argv), background_popen_kwargs())
 
 
 def durable_replace(tmp: pathlib.Path, target: pathlib.Path) -> bool:
@@ -933,5 +1066,5 @@ def durable_replace(tmp: pathlib.Path, target: pathlib.Path) -> bool:
     этого после краха питания под `.wav` бывал усечённый файл или нули, а
     `.pcm` рядом уже снят (opusfix8). Ошибка самого `replace` — исключение."""
     data = flush_file(tmp)
-    os.replace(tmp, target)
+    replace_file(tmp, target)
     return flush_file(target.parent) and data

@@ -303,11 +303,12 @@ def read_secret(path: pathlib.Path) -> str:
         key = path.read_text(encoding="utf-8").strip()
     except (OSError, UnicodeDecodeError):
         return ""
-    try:
-        mode = path.stat().st_mode & 0o077
-    except OSError:
-        mode = 0
-    if mode:
-        print(f"cloud: {path} доступен не только владельцу (chmod 600 рекомендуется)",
-              file=sys.stderr, flush=True)
+    if sys.platform != "win32":
+        try:
+            mode = path.stat().st_mode & 0o077
+        except OSError:
+            mode = 0
+        if mode:
+            print(f"cloud: {path} доступен не только владельцу (chmod 600 рекомендуется)",
+                  file=sys.stderr, flush=True)
     return key
