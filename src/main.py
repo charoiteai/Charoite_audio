@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import pathlib
+import shlex
 import sys
 import threading
 
@@ -81,10 +82,16 @@ def main():
         cfg = load_cfg()
     except FileNotFoundError:
         cfg_path = _root() / "config" / "config.yaml"
+        example = pathlib.Path(__file__).resolve().parent.parent / "config" / "config.example.yaml"
+        cmd = (
+            f"mkdir -p {shlex.quote(str(cfg_path.parent))} && "
+            f"cp {shlex.quote(str(example))} {shlex.quote(str(cfg_path))}"
+        )
         console.print(
             f"[red]Не найден {cfg_path}[/red]\n"
-            "Скопируйте пример: cp config/config.example.yaml config/config.yaml "
-            "и заполните sufler.user_name."
+            f"Скопируйте пример: {cmd}\n"
+            "и заполните sufler.user_name.",
+            soft_wrap=True,
         )
         sys.exit(2)
     except yaml.YAMLError as e:

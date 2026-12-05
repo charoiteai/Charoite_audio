@@ -517,14 +517,17 @@ def _should_probe_llm(cfg: dict, ollama_ok: bool | None) -> bool:
 
     Если локальная Ollama уже не ответила на /api/tags, повторная проба
     генерации на тот же локальный адрес только дублирует ✗ и путает диагноз
-    («инференс встал»). При активном cloud_engine проба идёт на облачный шлюз.
+    («инференс встал»). Для mlx-server и cloud_engine проба сохраняется:
+    mlx-server не отвечает на /api/tags, а облачный шлюз не зависит от Ollama.
     """
     if ollama_ok is not False:
         return True
     sys.path.insert(0, str(CODE / "src"))
     try:
         import privacy as _privacy
-        return _privacy.cloud_engine_active(cfg)
+        if _privacy.cloud_engine_active(cfg):
+            return True
+        return _privacy.llm_engine(cfg) != "ollama"
     except Exception:  # noqa: BLE001
         return False
 
