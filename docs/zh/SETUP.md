@@ -217,7 +217,7 @@ ollama pull bge-m3   # 约 1.2 GB；没有它搜索只做词法匹配
 
 ## 诊断
 
-`python3 scripts/doctor.py` 会检查 Python、依赖、配置键、图谱文件夹、Ollama 及其模型（含 `bge-m3`）、选用 SenseVoice 后端时的模型，以及说话人分离——并为每个问题给出确切的修复方法。
+`.venv/bin/python scripts/doctor.py` 会检查 Python、依赖、配置键、图谱文件夹、Ollama 及其模型（含 `bge-m3`）、选用 SenseVoice 后端时的模型，以及说话人分离——并为每个问题给出确切的修复方法。
 
 报告的后半部分关心的是运行，而不是安装：模型能否响应一次**生成**探测（卡住的
 Ollama 会瞬间返回模型列表，而推理原地不动——这是区分两者的唯一方法）、有没有
@@ -226,7 +226,7 @@ Ollama 会瞬间返回模型列表，而推理原地不动——这是区分两�
 
 doctor 读取 `CHAROITE_ROOT` 指明的数据文件夹，没有时读取它所在的克隆目录。要检查
 预编译应用的数据，请在克隆目录中运行
-`CHAROITE_ROOT="$HOME/Library/Application Support/Charoite" python3 scripts/doctor.py`。
+`CHAROITE_ROOT="$HOME/Library/Application Support/Charoite" .venv/bin/python scripts/doctor.py`。
 它自己不会修改任何东西；唯一的例外是显式的 `--restart-llm`：当卡住的生成占着模型
 服务、而流水线自身的看门狗又没有触发时，用它紧急重启模型服务。
 

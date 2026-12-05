@@ -148,7 +148,7 @@
 Базовая диагностика:
 
 ```bash
-python3 scripts/doctor.py
+.venv/bin/python scripts/doctor.py
 ```
 
 > **Поставили приложение, а не репозиторий?** Интерпретатор и код лежат

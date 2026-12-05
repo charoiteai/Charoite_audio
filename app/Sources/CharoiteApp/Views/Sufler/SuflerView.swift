@@ -10,6 +10,7 @@ struct SuflerView: View {
     @ObservedObject private var tasksSvc = TasksService.shared
     @ObservedObject private var calendar = CalendarService.shared
     @ObservedObject private var navigation = WorkspaceNavigation.shared
+    @AppStorage("charoit.firstRunSeen") private var firstRunSeen = false
     @State private var question = ""
     @State private var feedScroll = MeetingFeedReader()
     @State private var feedScrollProbe = ChatScrollProbe()
@@ -107,7 +108,9 @@ struct SuflerView: View {
                 Spacer(minLength: 8)
                 Button(L.t("Начать запись", "Start recording", "开始录制")) {
                     CalendarService.shared.dismissCue()
-                    sufler.start()
+                    navigation.startRecordingFromUI(firstRunSeen: firstRunSeen) {
+                        sufler.start()
+                    }
                 }
                 .charoite(.prominent)
                 Button(L.t("Не сейчас", "Not now", "暂不")) {
@@ -522,7 +525,13 @@ struct SuflerView: View {
 
     private var recordingControl: some View {
         Button {
-            sufler.toggle()
+            if sufler.isRunning {
+                sufler.toggle()
+            } else {
+                navigation.startRecordingFromUI(firstRunSeen: firstRunSeen) {
+                    sufler.start()
+                }
+            }
         } label: {
             Label {
                 Text(sufler.isRunning ? L.t("Стоп", "Stop", "停止") : L.t("Слушать встречу", "Listen to meeting", "聆听会议"))

@@ -33,7 +33,7 @@
 如果就绪检查没有解释问题，请在仓库根目录运行：
 
 ```bash
-python3 scripts/doctor.py
+.venv/bin/python scripts/doctor.py
 ```
 
 `doctor` 不只检查安装，还会实际测试模型生成、未完成会议、导入队列和磁盘
@@ -162,7 +162,7 @@ python3 scripts/doctor.py
 
 1. 打开错误状态提供的逐字稿。如果其中有对话，重试所需的源数据仍在。
 2. 在会议上按**“重试处理”**（或菜单栏的**“重试”**）。重试进行时，第二次启动会被阻止。
-3. 若重试没有开始，运行 `python3 scripts/doctor.py`。常见情况是 Ollama 能列出
+3. 若重试没有开始，运行 `.venv/bin/python scripts/doctor.py`。常见情况是 Ollama 能列出
    模型，但生成请求本身已经卡住。
 4. 按提示重启 Ollama，再从应用中重试。
 5. 若状态记录已消失、逐字稿仍在，手动运行：

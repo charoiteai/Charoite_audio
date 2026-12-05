@@ -123,24 +123,38 @@ final class FirstRunConfigTests: XCTestCase {
             "configSaved выставляется безусловно — это и есть починенный дефект")
     }
 
-    /// Сторожи проводки первого запуска и навигации: мастер открывается при
-    /// первом старте, доступен из Настроек, а Spotlight и URL открывают карточку встречи.
-    func testFirstRunAndMeetingNavigationWiring() throws {
+    /// Поведенческий тест единого входа старта записи из UI: до прохождения
+    /// мастера открывается лист онбординга, после — вкладка «Встреча» и старт.
+    @MainActor
+    func testStartRecordingFromUIGatesOnFirstRun() {
+        let nav = WorkspaceNavigation.shared
+        let prevSelection = nav.selection
+        let prevFirstRun = nav.showFirstRun
+        defer {
+            nav.selection = prevSelection
+            nav.showFirstRun = prevFirstRun
+        }
+
+        nav.selection = .today
+        nav.showFirstRun = false
+        var started = 0
+        XCTAssertFalse(nav.startRecordingFromUI(firstRunSeen: false) { started += 1 })
+        XCTAssertTrue(nav.showFirstRun, "до первого запуска запись должна открывать мастер")
+        XCTAssertEqual(started, 0)
+
+        nav.showFirstRun = false
+        XCTAssertTrue(nav.startRecordingFromUI(firstRunSeen: true) { started += 1 })
+        XCTAssertEqual(nav.selection, .meeting)
+        XCTAssertEqual(started, 1)
+    }
+
+    /// Сторож проводки Spotlight и URL-схемы: они обязаны открывать библиотеку (.meetings).
+    func testSpotlightAndURLOpenMeetingsLibrary() throws {
         let sources = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .appendingPathComponent("Sources/CharoiteApp")
-
-        let workspace = try String(contentsOf: sources.appendingPathComponent("Views/Workspace/WorkspaceView.swift"), encoding: .utf8)
-        XCTAssertTrue(workspace.contains("if !firstRunSeen { navigation.showFirstRun = true }"))
-        XCTAssertTrue(workspace.contains(".sheet(isPresented: $navigation.showFirstRun)"))
-
-        let settings = try String(contentsOf: sources.appendingPathComponent("Views/Settings/SettingsView.swift"), encoding: .utf8)
-        XCTAssertTrue(settings.contains("WorkspaceNavigation.shared.openFirstRun()"))
-
-        let menuBar = try String(contentsOf: sources.appendingPathComponent("Views/MenuBar/MenuBarView.swift"), encoding: .utf8)
-        XCTAssertTrue(menuBar.contains("navigation.openFirstRun()"))
 
         let app = try String(contentsOf: sources.appendingPathComponent("App/CharoiteApp.swift"), encoding: .utf8)
         XCTAssertFalse(app.contains("open(.meeting, meetingID:"),

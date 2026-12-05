@@ -146,10 +146,7 @@ struct MenuBarView: View {
                     .disabled(sufler.isTransitioning)
                 } else {
                     Button {
-                        if !firstRunSeen {
-                            navigation.openFirstRun()
-                        } else {
-                            navigation.open(.meeting)
+                        navigation.startRecordingFromUI(firstRunSeen: firstRunSeen) {
                             SuflerService.shared.start()
                         }
                     } label: {

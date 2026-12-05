@@ -44,7 +44,7 @@ understand post-processing, take the result and recover from a failure.
 If readiness does not explain the problem, run this from the repository root:
 
 ```bash
-python3 scripts/doctor.py
+.venv/bin/python scripts/doctor.py
 ```
 
 `doctor` checks both installation and runtime health: a real model-generation
@@ -214,7 +214,7 @@ Move from the safest action to the more manual one:
    there is enough source data for a retry.
 2. Press **Retry processing** on the meeting (or **Retry** in the menu bar). A
    second run is blocked while this one is active.
-3. If it does not start, run `python3 scripts/doctor.py`. A common failure is
+3. If it does not start, run `.venv/bin/python scripts/doctor.py`. A common failure is
    Ollama returning its model list while generation itself is stuck.
 4. Restart Ollama when instructed, then retry from the app.
 5. If the status is gone but the transcript exists, run:

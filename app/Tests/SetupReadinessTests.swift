@@ -55,7 +55,10 @@ final class SetupReadinessTests: XCTestCase {
     func testSemanticsNotRequestedWhenBothContoursDisabled() {
         let lightPreset = "sufler:\n  deja_vu: false\n  tier3: false\n"
         XCTAssertFalse(SetupReadinessPolicy.semanticsRequested(in: lightPreset))
-        let partial = "sufler:\n  deja_vu: true\n  tier3: false\n"
+        let quotedLightPreset = "sufler:\n  deja_vu: \"false\"\n  tier3: \"false\"\n"
+        XCTAssertFalse(SetupReadinessPolicy.semanticsRequested(in: quotedLightPreset),
+                       "AppSettings.setConfigValues пишет булевы значения в кавычках")
+        let partial = "sufler:\n  deja_vu: \"true\"\n  tier3: \"false\"\n"
         XCTAssertTrue(SetupReadinessPolicy.semanticsRequested(in: partial))
         XCTAssertTrue(SetupReadinessPolicy.semanticsRequested(in: ""))
     }

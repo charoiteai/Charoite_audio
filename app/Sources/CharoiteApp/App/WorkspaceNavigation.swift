@@ -56,6 +56,19 @@ final class WorkspaceNavigation: ObservableObject {
         AppDelegate.showMainWindow()
     }
 
+    /// Единая точка старта записи из UI: до завершения первого запуска
+    /// открывает мастер, а после — переводит на «Встречу» и запускает запись.
+    @discardableResult
+    func startRecordingFromUI(firstRunSeen: Bool, start: () -> Void) -> Bool {
+        guard firstRunSeen else {
+            openFirstRun()
+            return false
+        }
+        open(.meeting)
+        start()
+        return true
+    }
+
     func open(_ section: WorkspaceSection, meetingID: String? = nil) {
         if let meetingID { selectedMeetingID = meetingID }
         // Общий вход в «Задачи» (кнопка «Задачи · N» на «Встрече», меню) —

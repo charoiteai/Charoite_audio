@@ -128,10 +128,11 @@ enum SetupReadinessPolicy {
 
     /// Нужна ли семантическая модель (bge-m3): профиль «Лёгкий» (8 ГБ)
     /// намеренно выключает и deja_vu, и tier3 — тогда отсутствие bge-m3 не повод
-    /// для предупреждения.
+    /// для предупреждения. Читаем тем же мягким разбором, что `ModelPresetPolicy`
+    /// (`AppSettings.setConfigValues` пишет значения в кавычках).
     static func semanticsRequested(in config: String) -> Bool {
-        let dejaVu = AppSettings.parseBool("deja_vu", in: config)
-        let tier3 = AppSettings.parseBool("tier3", in: config)
+        let dejaVu = ModelPresetPolicy.flagIsOn(AppSettings.parseValue("deja_vu", in: config))
+        let tier3 = ModelPresetPolicy.flagIsOn(AppSettings.parseValue("tier3", in: config))
         if dejaVu == false && tier3 == false { return false }
         return true
     }

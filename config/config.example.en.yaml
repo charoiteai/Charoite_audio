@@ -120,13 +120,6 @@ sufler:
 
   # --- knowledge graph (optional; empty = off) ---
   graph_dir: ""           # Obsidian graph folder, e.g. ~/Documents/Charoite/Work
-  # custom minutes template (optional): a markdown skeleton with your team's
-  # sections; empty — default (Topics/Decisions/Actions/Questions/Risks)
-  # minutes_template: |
-  #   # Minutes
-  #   ## Agenda
-  #   ## Agreed
-  #   ## Actions
   default_project: Work   # which graph receives work meetings
   graph_context_chars: 2500
   # bge-m3 embedder during a live meeting (false on 8 GB). The déjà-vu loop and

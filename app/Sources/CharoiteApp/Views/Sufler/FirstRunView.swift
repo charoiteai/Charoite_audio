@@ -74,6 +74,11 @@ struct FirstRunView: View {
             // ли он вообще и что нажать.
             Task { await runtime.refresh() }
         }
+        .onChange(of: runtime.state) { _, state in
+            if state == .running {
+                readiness.refresh(force: true)
+            }
+        }
     }
 
     private var stepsBlock: some View {
@@ -236,10 +241,16 @@ struct FirstRunView: View {
         }
     }
 
+    private var ollamaBannerVisible: Bool {
+        runtime.busy != nil
+            || !OllamaRuntimeService.actionTitle(for: runtime.state).isEmpty
+            || runtime.failure != nil
+    }
+
     @ViewBuilder
     private var ollamaSetupBanner: some View {
         let action = OllamaRuntimeService.actionTitle(for: runtime.state)
-        if runtime.busy != nil || !action.isEmpty || runtime.failure != nil {
+        if ollamaBannerVisible {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -250,8 +261,13 @@ struct FirstRunView: View {
                         Text(busy).font(.caption).foregroundStyle(.secondary)
                     } else {
                         if !action.isEmpty {
-                            Button(action) { Task { await runtime.fix() } }
-                                .charoite(.regular, .s)
+                            Button(action) {
+                                Task {
+                                    await runtime.fix()
+                                    readiness.refresh(force: true)
+                                }
+                            }
+                            .charoite(.regular, .s)
                         }
                         Text(OllamaRuntimeService.explanation(for: runtime.state))
                             .font(.caption).foregroundStyle(.secondary)
@@ -490,23 +506,9 @@ struct FirstRunView: View {
             // «запустите Ollama» человек читал, уже перетащив приложение в
             // «Программы», и дальше шёл искать команды. Теперь это кнопка.
             if check.id == "ollama", models.isEmpty {
-                HStack(spacing: 8) {
-                    if let busy = runtime.busy {
-                        ProgressView().controlSize(.mini)
-                        Text(busy).font(.caption).foregroundStyle(.secondary)
-                    } else {
-                        let title = OllamaRuntimeService.actionTitle(for: runtime.state)
-                        if !title.isEmpty {
-                            Button(title) { Task { await runtime.fix() } }
-                                .charoite(.regular, .s)
-                        }
-                        Text(OllamaRuntimeService.explanation(for: runtime.state))
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                if let err = runtime.failure {
-                    Text(err).font(.caption).foregroundStyle(.red)
-                }
+                // Кнопка установки/запуска уже показана выше в modelsPanel —
+                // дублировать её здесь не нужно.
+                EmptyView()
             } else if check.id == "diarization" {
                 // Кнопка мастера — voiceInstallRow, она видна при любом неполном
                 // наборе; вторая здесь показала бы одну ошибку дважды. Ветка

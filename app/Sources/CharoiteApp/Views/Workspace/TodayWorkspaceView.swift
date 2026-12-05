@@ -244,10 +244,7 @@ struct TodayWorkspaceView: View {
 
     private var recordButton: some View {
         RecordCapsule(isRecording: false, clockFrom: nil) {
-            if !firstRunSeen {
-                navigation.openFirstRun()
-            } else {
-                navigation.open(.meeting)
+            navigation.startRecordingFromUI(firstRunSeen: firstRunSeen) {
                 sufler.toggle()
             }
         }
