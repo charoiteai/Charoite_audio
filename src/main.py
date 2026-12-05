@@ -30,7 +30,7 @@ from llm import LIVE_KEEP_ALIVE, LLM  # noqa: E402
 from stt import STT  # noqa: E402
 from transcript import Transcript, is_noise  # noqa: E402
 
-from charoite_paths import harden_umask, resolve_root
+from charoite_paths import code_root, harden_umask, resolve_root
 
 
 def _root() -> pathlib.Path:
@@ -82,7 +82,7 @@ def main():
         cfg = load_cfg()
     except FileNotFoundError:
         cfg_path = _root() / "config" / "config.yaml"
-        example = pathlib.Path(__file__).resolve().parent.parent / "config" / "config.example.yaml"
+        example = code_root(__file__) / "config" / "config.example.yaml"
         cmd = (
             f"mkdir -p {shlex.quote(str(cfg_path.parent))} && "
             f"cp {shlex.quote(str(example))} {shlex.quote(str(cfg_path))}"
