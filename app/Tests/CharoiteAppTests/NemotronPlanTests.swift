@@ -332,4 +332,27 @@ final class NemotronPlanTests: XCTestCase {
         XCTAssertFalse(text.contains(".keyboardShortcut(.defaultAction)"))
         XCTAssertFalse(text.contains(".keyboardShortcut(.return"))
     }
+
+    func testShouldShowOnTodayHidesInitialOfferWithoutMeetings() {
+        let offer = Self.plan("not_installed", install: true)
+        let ready = NemotronPlanState.ready(offer)
+        let replanning = NemotronPlanState.planning(previous: offer)
+        let broken = NemotronPlanState.ready(Self.plan("enabled_broken", install: true))
+
+        XCTAssertFalse(NemotronVisibleActions.shouldShowOnToday(
+            visible(ready), action: .idle, plan: ready, hasMeetings: false),
+            "чистый стартовый оффер на пустом «Сегодня» скрыт до первой встречи")
+        XCTAssertFalse(NemotronVisibleActions.shouldShowOnToday(
+            visible(replanning), action: .idle, plan: replanning, hasMeetings: false),
+            "повторное планирование not_installed не должно вызывать мигание кнопки")
+        XCTAssertTrue(NemotronVisibleActions.shouldShowOnToday(
+            visible(ready), action: .idle, plan: ready, hasMeetings: true))
+        XCTAssertTrue(NemotronVisibleActions.shouldShowOnToday(
+            visible(ready, action: .running(.install, lastLine: "50%")),
+            action: .running(.install, lastLine: "50%"), plan: ready, hasMeetings: false),
+            "активная установка видна даже при 0 встречах")
+        XCTAssertTrue(NemotronVisibleActions.shouldShowOnToday(
+            visible(broken), action: .idle, plan: broken, hasMeetings: false),
+            "поломка включённого движка видна даже при 0 встречах")
+    }
 }

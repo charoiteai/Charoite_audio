@@ -107,7 +107,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 	<key>CFBundleDevelopmentRegion</key>
 	<string>ru</string>
 	<key>CFBundleLocalizations</key>
-	<array><string>ru</string><string>en</string></array>
+	<array><string>ru</string><string>en</string><string>zh</string></array>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSCalendarsUsageDescription</key>

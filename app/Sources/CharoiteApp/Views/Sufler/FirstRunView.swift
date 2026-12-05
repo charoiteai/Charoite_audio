@@ -509,6 +509,25 @@ struct FirstRunView: View {
                 // Кнопка установки/запуска уже показана выше в modelsPanel —
                 // дублировать её здесь не нужно.
                 EmptyView()
+            } else if check.id == "graph",
+                      check.state == .blocked,
+                      SetupReadinessPolicy.canCreateMissingGraphFolder(at: check.detail) {
+                Button(L.t("Создать папку", "Create folder", "创建文件夹")) {
+                    let dir = URL(fileURLWithPath: check.detail, isDirectory: true)
+                    if FileManager.default.createPrivateDirectory(at: dir) {
+                        withAnimation { configSaveFailure = nil }
+                        readiness.refresh(force: true)
+                    } else {
+                        withAnimation {
+                            configSaved = false
+                            configSaveFailure = L.t(
+                                "Не удалось создать папку \(dir.path) — проверьте права доступа",
+                                "Could not create folder \(dir.path) — check folder permissions",
+                                "无法创建文件夹 \(dir.path) — 请检查目录权限")
+                        }
+                    }
+                }
+                .charoite(.regular, .s)
             } else if check.id == "diarization" {
                 // Кнопка мастера — voiceInstallRow, она видна при любом неполном
                 // наборе; вторая здесь показала бы одну ошибку дважды. Ветка
@@ -562,13 +581,31 @@ struct FirstRunView: View {
                   systemImage: "info.circle")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
-            if Self.demoGraphAvailable {
-                Label(L.t("Нет встреч? В комплекте есть демо-граф (папка demo/graph) — укажите её выше и спросите «что решили по платёжному провайдеру?»",
-                          "No meetings yet? A demo graph is in demo/graph — point the graph folder above at it and ask \"what did we decide about the payment provider?\"",
-                          "还没有会议？示例图谱位于 demo/graph —— 将上方图谱文件夹指向它，然后问「支付服务商的事定了什么？」"),
-                      systemImage: "sparkles")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+            if AppSettings.demoGraphSource() != nil {
+                HStack(alignment: .center, spacing: 8) {
+                    Label(L.t("Нет встреч? Попробуйте встроенный демо-граф и спросите «что решили по платёжному провайдеру?»",
+                              "No meetings yet? Try the built-in demo graph and ask \"what did we decide about the payment provider?\"",
+                              "还没有会议？试试内置示例图谱，然后问「支付服务商的事定了什么？」"),
+                          systemImage: "sparkles")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                    Button(L.t("Подключить демо-граф", "Use demo graph", "使用示例图谱")) {
+                        if let demoURL = AppSettings.materializeDemoGraph() {
+                            graphPath = demoURL.path
+                            saveConfig()
+                        } else {
+                            withAnimation {
+                                configSaved = false
+                                configSaveFailure = L.t(
+                                    "Не удалось скопировать демо-граф в папку данных — проверьте права доступа",
+                                    "Could not copy the demo graph into the data folder — check folder permissions",
+                                    "无法将示例图谱复制到数据文件夹 — 请检查目录权限")
+                            }
+                        }
+                    }
+                    .charoite(.regular, .s)
+                }
             }
 
             HStack {
@@ -618,12 +655,6 @@ struct FirstRunView: View {
         default:
             readiness.refresh(force: true)
         }
-    }
-
-    private static var demoGraphAvailable: Bool {
-        let fm = FileManager.default
-        return fm.fileExists(atPath: AppSettings.charoiteRoot.appendingPathComponent("demo/graph").path)
-            || fm.fileExists(atPath: AppSettings.codeRoot.appendingPathComponent("demo/graph").path)
     }
 
     private func finishFirstMeetingStart() {

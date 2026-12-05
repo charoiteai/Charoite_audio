@@ -374,7 +374,7 @@ struct SuflerView: View {
                 // минуту» было бы враньём. Тезисный контур из панели убран
                 // (пакет владельца 24.08), его тумблер больше не участвует.
                 placeholder = L.t(
-                    "Подсказки выключены — нить не растёт. Включи плашку сверху.",
+                    "Подсказки выключены — нить не растёт. Включите плашку сверху.",
                     "Hints are off — the thread won't grow. Turn the chip on above.",
                     "提示已关闭——脉络不会生长。请打开上方开关。")
             } else if running {
@@ -697,9 +697,7 @@ struct SuflerView: View {
                       systemImage: "folder")
             }
         } label: {
-            Label(tasksOpen > 0
-                  ? L.t("Ещё · \(tasksOpen)", "More · \(tasksOpen)", "更多 · \(tasksOpen)")
-                  : L.t("Ещё", "More", "更多"), systemImage: "ellipsis")
+            Label(L.t("Ещё", "More", "更多"), systemImage: "ellipsis")
         }
         .fixedSize()
         .help(L.t("Библиотека, задачи и дополнительные окна", "Library, tasks and additional windows", "资料库、任务和其他窗口"))

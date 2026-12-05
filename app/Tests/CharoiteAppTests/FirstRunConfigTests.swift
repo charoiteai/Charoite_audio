@@ -148,6 +148,27 @@ final class FirstRunConfigTests: XCTestCase {
         XCTAssertEqual(started, 1)
     }
 
+    @MainActor
+    func testOpenMeetingExternallyAdvancesNonceAndSelectsMeetings() {
+        let nav = WorkspaceNavigation.shared
+        let prevSelection = nav.selection
+        let prevMeetingID = nav.selectedMeetingID
+        defer {
+            nav.selection = prevSelection
+            nav.selectedMeetingID = prevMeetingID
+        }
+
+        let before = nav.externalOpenNonce
+        nav.openMeetingExternally(id: "2026-12-05_1000")
+        XCTAssertEqual(nav.selection, .meetings)
+        XCTAssertEqual(nav.selectedMeetingID, "2026-12-05_1000")
+        XCTAssertEqual(nav.externalOpenNonce, before &+ 1)
+
+        nav.openMeetingExternally(id: "2026-12-05_1000")
+        XCTAssertEqual(nav.externalOpenNonce, before &+ 2,
+                       "повторное внешнее открытие того же ID тоже обязано сбрасывать активный поиск")
+    }
+
     /// Сторож проводки Spotlight и URL-схемы: они обязаны открывать библиотеку (.meetings).
     func testSpotlightAndURLOpenMeetingsLibrary() throws {
         let sources = URL(fileURLWithPath: #filePath)
@@ -159,6 +180,44 @@ final class FirstRunConfigTests: XCTestCase {
         let app = try String(contentsOf: sources.appendingPathComponent("App/CharoiteApp.swift"), encoding: .utf8)
         XCTAssertFalse(app.contains("open(.meeting, meetingID:"),
                        "Spotlight и charoite://meeting/<id> должны открывать библиотеку (.meetings), а не живой суфлёр")
-        XCTAssertTrue(app.contains("open(.meetings, meetingID:"))
+        XCTAssertTrue(app.contains("openMeetingExternally(id:"))
+    }
+
+    /// Демо-граф копируется из read-only корня кода в записываемую папку данных
+    /// с правами 0700/0600 и приоритетом языка UI, и никогда не пишется внутрь `.app`.
+    func testMaterializeDemoGraphCopiesToWritableDataRootAndPrefersLocale() throws {
+        let fm = FileManager.default
+        let code = tmp.appendingPathComponent("bundle/Charoite.app/Contents/Resources/charoite", isDirectory: true)
+        let data = tmp.appendingPathComponent("data", isDirectory: true)
+        let bundle = tmp.appendingPathComponent("bundle/Charoite.app", isDirectory: true)
+        try fm.createDirectory(at: code.appendingPathComponent("demo/graph_en"), withIntermediateDirectories: true)
+        try "hello".write(to: code.appendingPathComponent("demo/graph_en/note.md"), atomically: true, encoding: .utf8)
+        try fm.createDirectory(at: data.appendingPathComponent("demo/graph"), withIntermediateDirectories: true)
+
+        // В dataRoot уже есть русский demo/graph, но для lang="en" должен
+        // выиграть demo/graph_en из codeRoot и скопироваться в dataRoot.
+        let materialized = AppSettings.materializeDemoGraph(
+            lang: "en", dataRoot: data, codeRoot: code, bundleURL: bundle)
+        let expected = data.appendingPathComponent("demo/graph_en").standardizedFileURL
+        XCTAssertEqual(materialized?.standardizedFileURL, expected)
+        XCTAssertFalse(AppSettings.isInsideAppBundle(expected, bundleURL: bundle))
+
+        let copiedFile = expected.appendingPathComponent("note.md")
+        XCTAssertEqual(try String(contentsOf: copiedFile, encoding: .utf8), "hello")
+        let dirMode = (try fm.attributesOfItem(atPath: expected.path)[.posixPermissions] as? NSNumber)?.intValue
+        let fileMode = (try fm.attributesOfItem(atPath: copiedFile.path)[.posixPermissions] as? NSNumber)?.intValue
+        XCTAssertEqual(dirMode, 0o700)
+        XCTAssertEqual(fileMode, 0o600)
+
+        // Попытка материализовать внутрь .app-бандла (в т.ч. через симлинк или
+        // внутри другого .app) обязана отказать.
+        XCTAssertNil(AppSettings.materializeDemoGraph(
+            lang: "en", dataRoot: code, codeRoot: code, bundleURL: bundle))
+        let otherApp = tmp.appendingPathComponent("Other.app/Contents/Data", isDirectory: true)
+        XCTAssertTrue(AppSettings.isInsideAppBundle(otherApp, bundleURL: bundle))
+        let link = tmp.appendingPathComponent("link-to-bundle")
+        try fm.createSymbolicLink(at: link, withDestinationURL: code)
+        XCTAssertTrue(AppSettings.isInsideAppBundle(link.appendingPathComponent("demo/graph_en"),
+                                                    bundleURL: bundle))
     }
 }

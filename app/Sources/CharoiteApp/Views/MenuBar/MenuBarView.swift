@@ -135,48 +135,53 @@ struct MenuBarView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            // Запись и результат — прямо здесь: за ними не нужно открывать окно.
-            HStack(spacing: 10) {
-                if sufler.isRunning {
-                    Button {
-                        SuflerService.shared.stop()
-                    } label: {
-                        Label(L.t("Остановить", "Stop", "停止"), systemImage: "stop.circle")
-                    }
-                    .disabled(sufler.isTransitioning)
-                } else {
-                    Button {
-                        navigation.startRecordingFromUI(firstRunSeen: firstRunSeen) {
-                            SuflerService.shared.start()
+            // Запись и результат — в первом ряду, ссылки навигации — во втором,
+            // чтобы в 300 pt подписи кнопок не сжимались при ошибке обработки.
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    if sufler.isRunning {
+                        Button {
+                            SuflerService.shared.stop()
+                        } label: {
+                            Label(L.t("Остановить", "Stop", "停止"), systemImage: "stop.circle")
                         }
-                    } label: {
-                        Label(L.t("Начать запись", "Start recording", "开始录音"),
-                              systemImage: "record.circle")
+                        .disabled(sufler.isTransitioning)
+                    } else {
+                        Button {
+                            navigation.startRecordingFromUI(firstRunSeen: firstRunSeen) {
+                                SuflerService.shared.start()
+                            }
+                        } label: {
+                            Label(L.t("Начать запись", "Start recording", "开始录音"),
+                                  systemImage: "record.circle")
+                        }
+                        .disabled(processing.isProcessing || sufler.isTransitioning)
                     }
-                    .disabled(processing.isProcessing || sufler.isTransitioning)
-                }
-                if !sufler.isRunning, let title = processing.actionTitle {
-                    Button(title) {
-                        navigation.open(.meetings, meetingID: processing.snapshot?.meetingID)
+                    if !sufler.isRunning, let title = processing.actionTitle {
+                        Button(title) {
+                            navigation.open(.meetings, meetingID: processing.snapshot?.meetingID)
+                        }
+                    }
+                    if !sufler.isRunning, processing.canRetry || processing.retryInFlight {
+                        Button(L.t("Повторить", "Retry", "重试")) { processing.retry() }
+                            .disabled(processing.retryInFlight)
                     }
                 }
-                if !sufler.isRunning, processing.canRetry || processing.retryInFlight {
-                    Button(L.t("Повторить", "Retry", "重试")) { processing.retry() }
-                        .disabled(processing.retryInFlight)
+                HStack(spacing: 12) {
+                    // Всегда, а не только при непустой истории: окно честно
+                    // объясняет пустоту само, а спрятанная кнопка выглядела как
+                    // отсутствие функции. И «Последние», а не «Все»: список
+                    // показывает двадцать встреч за две недели, «Все встречи»
+                    // обещали архив, которого за этой кнопкой нет.
+                    Button(L.t("Последние встречи", "Recent meetings", "近期会议")) {
+                        navigation.open(.meetings)
+                    }
+                    .charoite(.link, .s)
+                    Button(L.t("Сегодня", "Today", "今天")) {
+                        navigation.open(.today)
+                    }
+                    .charoite(.link, .s)
                 }
-                // Всегда, а не только при непустой истории: окно честно
-                // объясняет пустоту само, а спрятанная кнопка выглядела как
-                // отсутствие функции. И «Последние», а не «Все»: список
-                // показывает двадцать встреч за две недели, «Все встречи»
-                // обещали архив, которого за этой кнопкой нет.
-                Button(L.t("Последние встречи", "Recent meetings", "近期会议")) {
-                    navigation.open(.meetings)
-                }
-                .charoite(.link, .s)
-                Button(L.t("Сегодня", "Today", "今天")) {
-                    navigation.open(.today)
-                }
-                .charoite(.link, .s)
             }
 
             HStack(spacing: 8) {

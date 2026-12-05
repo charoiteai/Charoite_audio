@@ -28,7 +28,7 @@ understand post-processing, take the result and recover from a failure.
    apart". The same place holds the second
    engine, Nemotron: it labels voices after the meeting more accurately, while
    sherpa stays as the fallback. Before you press "Install and enable for
-   meeting processing" it shows the disk space (environment about 601 MB,
+   meeting processing" it shows the disk space (environment about 687 MB,
    weights 191 MB, voice set 47 MB if missing), the free space the install needs
    and the weights licence, NVIDIA OpenMDW 1.1 — pressing it means you accept.
    "Enable" checks the engine first, "Disable" brings sherpa back. The live

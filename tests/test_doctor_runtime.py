@@ -894,17 +894,34 @@ def test_main_skips_duplicate_llm_probe_when_local_ollama_unreachable(capsys, mo
 
 
 def test_should_probe_llm_still_true_for_cloud_and_mlx_when_ollama_tags_fail():
-    """При cloud_engine или mlx-server проба генерации сохраняется даже при отказе /api/tags."""
+    """При активном cloud_engine или mlx-server проба генерации сохраняется; при выключенном cloud_engine — нет."""
     cloud_cfg = {
         "llm": {"engine": "cloud", "model": "qwen3.5:4b", "cloud_base_url": "https://api.example.com/v1"},
         "sufler": {"cloud_engine": True},
+    }
+    cloud_off_cfg = {
+        "llm": {"engine": "cloud", "model": "qwen3.5:4b", "cloud_base_url": "https://api.example.com/v1"},
+        "sufler": {"cloud_engine": False},
     }
     mlx_cfg = {
         "llm": {"engine": "mlx-server", "mlx_base_url": "http://127.0.0.1:8080", "model": "qwen3.5:4b"},
     }
     assert doctor._should_probe_llm(cloud_cfg, False) is True
+    assert doctor._should_probe_llm(cloud_off_cfg, False) is False
     assert doctor._should_probe_llm(mlx_cfg, False) is True
     assert doctor._should_probe_llm({"llm": {"model": "qwen3.5:4b"}}, False) is False
+
+
+def test_import_dir_prefers_app_defaults_over_audio_import_dir_fallback(monkeypatch):
+    """Настройка приложения выигрывает у audio.import_dir; если её нет — берётся audio.import_dir."""
+    monkeypatch.setattr(doctor.subprocess, "run",
+                        lambda *a, **kw: type("R", (), {"returncode": 0, "stdout": "/tmp/AppInbox\n"})())
+    assert doctor._import_dir({"audio": {"import_dir": "/tmp/AudioInbox"}}) == "/tmp/AppInbox"
+
+    monkeypatch.setattr(doctor.subprocess, "run",
+                        lambda *a, **kw: type("R", (), {"returncode": 1, "stdout": ""})())
+    assert doctor._import_dir({"audio": {"import_dir": "/tmp/AudioInbox"}}) == "/tmp/AudioInbox"
+    assert doctor._import_dir({"audio": {"import_dir": None}}) == ""
 
 
 def test_check_config_explains_missing_pyyaml_instead_of_syntax_error(capsys, monkeypatch, tmp_path):

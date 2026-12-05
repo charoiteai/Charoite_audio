@@ -66,6 +66,13 @@ struct MeetingLibraryView: View {
         .onChange(of: navigation.selectedMeetingID) { _, _ in
             if !searchActive { alignDayWithExplicitSelection() }
         }
+        .onChange(of: navigation.externalOpenNonce) { _, _ in
+            if searchActive {
+                query = ""
+                cancelSearch()
+            }
+            alignDayWithExplicitSelection()
+        }
         .onChange(of: selectedDay) { _, _ in
             reloadDayEvents()
             chooseDefaultIfNeeded()

@@ -527,7 +527,7 @@ def _should_probe_llm(cfg: dict, ollama_ok: bool | None) -> bool:
         import privacy as _privacy
         if _privacy.cloud_engine_active(cfg):
             return True
-        return _privacy.llm_engine(cfg) != "ollama"
+        return _privacy.llm_engine(cfg) == "mlx-server"
     except Exception:  # noqa: BLE001
         return False
 
@@ -669,7 +669,8 @@ def _import_dir(cfg: dict) -> str:
 
     macOS-приложение хранит путь в своих настройках (`charoite.importDir`),
     поэтому один только config.yaml тут ничего не знает — а проверять надо
-    именно ту папку, за которой следит приложение.
+    именно ту папку, за которой следит приложение. `audio.import_dir` из
+    конфига — только запасной путь, если настройка приложения пуста.
     """
     raw = str((cfg.get("charoite") or cfg.get("sufler") or {}).get("importDir", "")).strip()
     if raw:
@@ -677,9 +678,11 @@ def _import_dir(cfg: dict) -> str:
     try:
         out = subprocess.run(["defaults", "read", "ai.charoite.app", "charoite.importDir"],
                              capture_output=True, text=True, timeout=5)
-        return out.stdout.strip() if out.returncode == 0 else ""
+        if out.returncode == 0 and out.stdout.strip():
+            return out.stdout.strip()
     except (OSError, subprocess.SubprocessError):
-        return ""
+        pass
+    return str((cfg.get("audio") or {}).get("import_dir") or "").strip()
 
 
 def check_import_queue(cfg: dict) -> None:
@@ -690,7 +693,7 @@ def check_import_queue(cfg: dict) -> None:
     folder = pathlib.Path(raw).expanduser()
     if not folder.exists():
         line(FAIL, f"папка импорта не существует: {folder}",
-             "проверьте charoite.importDir в config.yaml")
+             "проверьте путь в Настройках → Импорт записей (или audio.import_dir в config.yaml)")
         return
     waiting = [p for p in folder.iterdir()
                if p.is_file() and p.suffix.lower() in
