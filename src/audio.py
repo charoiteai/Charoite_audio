@@ -55,6 +55,8 @@ def find_system_audio() -> int | None:
     в стенограмме не будет второй стороны разговора — вызывающий пишет это
     в источники.
     """
+    if sys.platform == "win32":
+        return None
     return find_device("blackhole")
 
 
@@ -212,6 +214,15 @@ def fresh_sck_manifest() -> dict | None:
     return _fresh_manifest(_sck_stream_manifest(), "system")
 
 
+def _stream_end(stream) -> int:
+    """Конец открытого файла по хэндлу: на NTFS метаданные `stat()` могут отставать."""
+    pos = stream.tell()
+    stream.seek(0, os.SEEK_END)
+    end = stream.tell()
+    stream.seek(pos)
+    return end
+
+
 class TapStreamCapture:
     """Системный звук из файла-потока приложения — интерфейс как у Capture.
 
@@ -274,7 +285,7 @@ class TapStreamCapture:
         floor = self._m.get(f"{self.key}_bytes")
         floor = int(floor) if isinstance(floor, (int, float)) and not isinstance(floor, bool) else stream.tell()
         deadline = time.time() + 3.0
-        while path.stat().st_size <= max(floor, stream.tell()):
+        while max(path.stat().st_size, _stream_end(stream)) <= max(floor, stream.tell()):
             if time.time() > deadline:
                 stream.close()
                 raise RuntimeError("поток приложения не растёт — приложение кадров не пишет")
@@ -577,9 +588,10 @@ def discover_captures(mode: str, sr: int) -> Discovery:
     # Микрофон в манифесте = система отдаёт оба канала одним потоком.
     mic_from_stream = bool(sck and sck.get("mic"))
 
+    stream_engine = "WASAPI" if sck and sck.get("engine") == "wasapi" else "ScreenCaptureKit"
     if mode in ("auto", "mix", "blackhole") and sck is not None:
         captures.append(TapStreamCapture(sck, sr, "blackhole", key="system"))
-        sources.append("Системный звук (ScreenCaptureKit)")
+        sources.append(f"Системный звук ({stream_engine})")
     elif mode in ("auto", "mix", "blackhole") and bh is not None:
         captures.append(Capture(bh, sr, "blackhole"))
         sources.append("BlackHole")
@@ -590,7 +602,7 @@ def discover_captures(mode: str, sr: int) -> Discovery:
             # вообще, и вместе с ним уходит класс аварий «мёртвый стрим
             # виснет на close», стоивший записей 20.07 и 06.08.
             captures.append(TapStreamCapture(sck, sr, "mic", key="mic"))
-            sources.append("Микрофон (ScreenCaptureKit)")
+            sources.append(f"Микрофон ({stream_engine})")
         elif mode != "auto" or bh is None or mic is not None or sck is not None:
             captures.append(Capture(mic, sr, "mic"))
             sources.append("Микрофон")

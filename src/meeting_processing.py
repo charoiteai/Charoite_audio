@@ -7,7 +7,7 @@ without importing audio, STT, or diarization stacks.
 from __future__ import annotations
 
 import contextlib
-import fcntl
+from file_locks import fcntl
 import json
 import math
 import os
@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 from typing import Any, Callable
+from charoite_paths import replace_file
 import graphs
 import live_sidecar
 import meeting_stamp
@@ -1030,7 +1031,7 @@ class MeetingStatusStore:
                 handle.write("\n")
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(tmp, target)
+            replace_file(tmp, target)
         finally:
             tmp.unlink(missing_ok=True)
 

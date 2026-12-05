@@ -21,8 +21,23 @@ import os
 import pathlib
 import shutil
 import stat
+import sys
+import time
 import uuid
 from collections.abc import Callable
+
+
+def _replace_file(tmp: pathlib.Path, path: pathlib.Path) -> None:
+    if sys.platform != "win32":
+        tmp.replace(path)
+        return
+    for _ in range(7):
+        try:
+            tmp.replace(path)
+            return
+        except PermissionError:
+            time.sleep(0.025)
+    tmp.replace(path)
 
 
 #: Версия файла для expect-гейта: `(st_mtime_ns, st_size, st_ino)`.
@@ -118,7 +133,7 @@ def write_text(path: pathlib.Path, text: str, *, encoding: str = "utf-8",
                 return False
             if expect_absent and path.exists():
                 return False
-        tmp.replace(path)
+        _replace_file(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)   # replace уже унёс файл — это не ошибка
     return True
@@ -160,7 +175,7 @@ def write_bytes(path: pathlib.Path, data: bytes) -> None:
     try:
         tmp.write_bytes(data)
         _carry_over_metadata(path, tmp, keep_mode=True)
-        tmp.replace(path)
+        _replace_file(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)   # replace уже унёс файл — это не ошибка
 

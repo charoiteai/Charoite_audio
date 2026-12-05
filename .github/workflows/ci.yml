@@ -237,6 +237,30 @@ jobs:
         timeout-minutes: 12
         run: python -m pytest tests/ -q -n 3 --dist loadgroup -rs
 
+  # Кроссплатформенный контур ядра на Windows x86_64 (№1165): LockFileEx,
+  # physical_graph, flush_file, safe_write, TapStreamCapture и фоновые воркеры.
+  tests-windows:
+    name: pytest Windows (core)
+    runs-on: windows-latest
+    # 2 + 3 + 8 + 10 = 23, плюс минута запаса (CEILING_MARGIN)
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        timeout-minutes: 3
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Deps
+        timeout-minutes: 8
+        run: pip -q install . "pytest==${PYTEST_VERSION}" "pytest-timeout==${PYTEST_TIMEOUT_VERSION}" "setuptools==${SETUPTOOLS_VERSION}"
+      - name: pytest
+        timeout-minutes: 10
+        run: python -m pytest tests/test_windows_compat.py tests/test_file_locks.py tests/test_meeting_processing.py tests/test_cloud_engine.py -q -rs
+
   mutation:
     name: mutation (changed lines)
     runs-on: ubuntu-24.04

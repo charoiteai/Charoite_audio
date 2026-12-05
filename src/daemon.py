@@ -80,6 +80,7 @@ import meeting_stamp  # noqa: E402
 from charoite_paths import (
     LOG_KINDS,
     MODELS_DIR,
+    background_popen_args,
     code_root,
     log_path,
     meeting_log,
@@ -838,13 +839,16 @@ def _rebuild_orphans_sequentially(lives: list[pathlib.Path]) -> None:
                       f"пересборка без журнала", file=sys.stderr)
                 rlog = subprocess.DEVNULL
             try:
+                cmd, popen_kw = background_popen_args([
+                    sys.executable,
+                    str(CODE / "src" / "rebuild_transcript.py"), str(live),
+                ])
                 subprocess.run(
-                    ["nice", "-n", "10", sys.executable,
-                     str(CODE / "src" / "rebuild_transcript.py"), str(live)],
-                    start_new_session=True,
+                    cmd,
                     stdin=subprocess.DEVNULL,   # командный пайп приложения — не его дело
                     stdout=rlog, stderr=subprocess.STDOUT,
                     check=False,
+                    **popen_kw,
                 )
             finally:
                 if rlog is not subprocess.DEVNULL:
@@ -4113,12 +4117,15 @@ def main():
                 statuses.processing(tr.path, "waiting_for_audio")
             except Exception:  # noqa: BLE001 — статус вспомогателен; встречу всё равно обрабатываем
                 pass
+            cmd, popen_kw = background_popen_args(
+                [sys.executable, str(CODE / "src" / "rebuild_transcript.py"), str(tr.path)]
+                + debrief_args
+            )
             subprocess.Popen(
-                ["nice", "-n", "10", sys.executable,
-                 str(CODE / "src" / "rebuild_transcript.py"), str(tr.path)]
-                + debrief_args,
-                start_new_session=True, stdin=subprocess.DEVNULL,
+                cmd,
+                stdin=subprocess.DEVNULL,
                 stdout=glog, stderr=subprocess.STDOUT,
+                **popen_kw,
             )
             # Не константа «2-4 мин»: живые встречи считаются и по пять минут,
             # и по двадцать — обещание расходилось с правдой в разы, и человек

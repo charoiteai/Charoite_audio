@@ -40,14 +40,15 @@ rename сохраняет inode и замок. Читатель судит о ж
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import json
 import math
 import os
 import pathlib
+import sys
 import time
 import uuid
 
+from file_locks import fcntl
 import once
 
 LEASE_DIR = pathlib.Path("data") / "llm_inflight"
@@ -180,6 +181,10 @@ class Lease:
                        "kind": self.kind, "started": self.started, "deadline": self.deadline},
                       f)
             f.flush()
+            if sys.platform == "win32" and self._f is not None:
+                old_win, self._f = self._f, None
+                with contextlib.suppress(OSError):
+                    old_win.close()
             os.replace(tmp, self.path)
         except OSError:
             with contextlib.suppress(OSError):
@@ -214,16 +219,29 @@ class Lease:
             with contextlib.suppress(OSError):
                 if p.stat().st_mtime > cutoff:
                     continue
+                probe_op = (fcntl.LOCK_SH if sys.platform == "win32" else fcntl.LOCK_EX)
                 with p.open("r") as f:
                     try:
-                        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        fcntl.flock(f, probe_op | fcntl.LOCK_NB)
                     except BlockingIOError:
                         continue              # держат — живой владелец
-                    p.unlink()                # никем не заперт и не молод — сирота
+                    if sys.platform != "win32":
+                        p.unlink()            # никем не заперт и не молод — сирота
+                        continue
+                    fcntl.flock(f, fcntl.LOCK_UN)
+                p.unlink()                    # на Windows unlink после close()
 
     def _drop(self) -> None:
         f, path = self._f, self.path
         self._f, self.path = None, None
+        if sys.platform == "win32":
+            if f is not None:
+                with contextlib.suppress(OSError):
+                    f.close()
+            if path is not None:
+                with contextlib.suppress(OSError):
+                    path.unlink()
+            return
         if path is not None:
             with contextlib.suppress(OSError):
                 path.unlink()                 # сначала имя: читатель не увидит незапертый файл
@@ -298,8 +316,9 @@ def _read_held(p: pathlib.Path, attempts: int = 3) -> dict | None:
         except FileNotFoundError:
             return None
         with f:
+            probe_op = (fcntl.LOCK_SH if sys.platform == "win32" else fcntl.LOCK_EX)
             try:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(f, probe_op | fcntl.LOCK_NB)
             except BlockingIOError:
                 pass                          # держат — живой владелец
             except OSError:
