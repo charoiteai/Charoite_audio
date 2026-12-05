@@ -367,7 +367,9 @@ struct SettingsView: View {
         switch NightlyAgent.shown(script: nightlyScript) {
         case .ours:
             let have = NightlyAgent.text(of: NightlyAgent.slots(for: nightlyScript))
-            return L.t("включён · \(have) — ревизия ядер, утренний бриф, бенч памяти", "on · \(have) — core review, morning brief, memory bench", "已开启 · \(have) — 核心复审、晨间简报、记忆基准")
+            return L.t("включён · \(have) — проверка дублей тем, сводки по темам, утренний бриф",
+                       "on · \(have) — duplicate topic check, topic dossiers, morning brief",
+                       "已开启 · \(have) — 重复主题检查、主题档案、晨间简报")
         case .manual(let have):
             let app = NightlyAgent.text(of: NightlyAgent.slots(for: nightlyScript))
             return L.t("включён, агент настроен вручную · \(have) (приложение ставит \(app))",

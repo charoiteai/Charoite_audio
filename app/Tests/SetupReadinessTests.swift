@@ -77,6 +77,13 @@ final class SetupReadinessTests: XCTestCase {
 
         XCTAssertFalse(SetupReadinessPolicy.canCreateMissingGraphFolder(at: base.path))
         XCTAssertFalse(SetupReadinessPolicy.canCreateMissingGraphFolder(at: "   "))
+        XCTAssertFalse(
+            SetupReadinessPolicy.canCreateMissingGraphFolder(
+                at: "Стенограмма сохранится, но память встреч не построится"),
+            "текст warning не является путём и никогда не должен вызывать кнопку «Создать папку»")
+        XCTAssertFalse(
+            SetupReadinessPolicy.canCreateMissingGraphFolder(at: "demo/graph"),
+            "относительный путь не должен разрешаться от CWD")
     }
 
     func testWarningsDoNotBlockAFirstMeeting() {

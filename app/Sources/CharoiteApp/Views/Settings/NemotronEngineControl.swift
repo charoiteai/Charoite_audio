@@ -129,6 +129,7 @@ private struct ConsentBlock: View {
 /// Компактная кнопка «Nemotron…» на «Сегодня»: видна по действию или беде
 /// (`showOnToday`), действие — в поповере. Лист мастера не открывает.
 struct NemotronTodayButton: View {
+    var hasMeetings: Bool = true
     @ObservedObject private var service = NemotronEngineService.shared
     @ObservedObject private var activity = EngineInstallActivity.shared
     @ObservedObject private var sufler = SuflerService.shared
@@ -138,8 +139,10 @@ struct NemotronTodayButton: View {
         let v = NemotronVisibleActions.make(action: service.action, plan: service.plan,
                                             busy: activity.busy, recording: sufler.hasActiveLifecycle,
                                             processRunning: service.processRunning, refusal: service.startRefusal())
+        let visible = NemotronVisibleActions.shouldShowOnToday(
+            v, action: service.action, plan: service.plan, hasMeetings: hasMeetings)
         Group {
-            if v.showOnToday {
+            if visible {
                 Button(L.t("Nemotron…", "Nemotron…", "Nemotron…")) { shown = true }
                     .charoite(.regular, .s)
                     .popover(isPresented: $shown, arrowEdge: .bottom) {

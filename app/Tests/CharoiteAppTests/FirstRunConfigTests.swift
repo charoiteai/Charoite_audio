@@ -182,4 +182,35 @@ final class FirstRunConfigTests: XCTestCase {
                        "Spotlight и charoite://meeting/<id> должны открывать библиотеку (.meetings), а не живой суфлёр")
         XCTAssertTrue(app.contains("openMeetingExternally(id:"))
     }
+
+    /// Демо-граф копируется из read-only корня кода в записываемую папку данных
+    /// с правами 0700/0600 и приоритетом языка UI, и никогда не пишется внутрь `.app`.
+    func testMaterializeDemoGraphCopiesToWritableDataRootAndPrefersLocale() throws {
+        let fm = FileManager.default
+        let code = tmp.appendingPathComponent("bundle/Charoite.app/Contents/Resources/charoite", isDirectory: true)
+        let data = tmp.appendingPathComponent("data", isDirectory: true)
+        let bundle = tmp.appendingPathComponent("bundle/Charoite.app", isDirectory: true)
+        try fm.createDirectory(at: code.appendingPathComponent("demo/graph_en"), withIntermediateDirectories: true)
+        try "hello".write(to: code.appendingPathComponent("demo/graph_en/note.md"), atomically: true, encoding: .utf8)
+        try fm.createDirectory(at: data.appendingPathComponent("demo/graph"), withIntermediateDirectories: true)
+
+        // В dataRoot уже есть русский demo/graph, но для lang="en" должен
+        // выиграть demo/graph_en из codeRoot и скопироваться в dataRoot.
+        let materialized = AppSettings.materializeDemoGraph(
+            lang: "en", dataRoot: data, codeRoot: code, bundleURL: bundle)
+        let expected = data.appendingPathComponent("demo/graph_en").standardizedFileURL
+        XCTAssertEqual(materialized?.standardizedFileURL, expected)
+        XCTAssertFalse(AppSettings.isInsideAppBundle(expected, bundleURL: bundle))
+
+        let copiedFile = expected.appendingPathComponent("note.md")
+        XCTAssertEqual(try String(contentsOf: copiedFile, encoding: .utf8), "hello")
+        let dirMode = (try fm.attributesOfItem(atPath: expected.path)[.posixPermissions] as? NSNumber)?.intValue
+        let fileMode = (try fm.attributesOfItem(atPath: copiedFile.path)[.posixPermissions] as? NSNumber)?.intValue
+        XCTAssertEqual(dirMode, 0o700)
+        XCTAssertEqual(fileMode, 0o600)
+
+        // Попытка материализовать внутрь .app-бандла обязана отказать.
+        XCTAssertNil(AppSettings.materializeDemoGraph(
+            lang: "en", dataRoot: code, codeRoot: code, bundleURL: bundle))
+    }
 }

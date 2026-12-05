@@ -411,4 +411,21 @@ extension NemotronVisibleActions {
         if o.state == "enabled_broken" || o.state == "backend_unknown" { return true }
         return !NemotronPlan.knownStates.contains(o.state)
     }
+
+    /// На пустом экране «Сегодня» (0 встреч) скрываем только чистый стартовый
+    /// оффер (`not_installed` при `idle`), чтобы не пугать новичка до первой
+    /// встречи; активная установка, итог и ошибки остаются видимы всегда.
+    static func shouldShowOnToday(
+        _ v: NemotronVisibleActions,
+        action: NemotronEngineService.Action,
+        plan: NemotronPlanState,
+        hasMeetings: Bool
+    ) -> Bool {
+        guard v.showOnToday else { return false }
+        if hasMeetings { return true }
+        if case .idle = action, case .ready(let p) = plan, p.offer.state == "not_installed" {
+            return false
+        }
+        return true
+    }
 }

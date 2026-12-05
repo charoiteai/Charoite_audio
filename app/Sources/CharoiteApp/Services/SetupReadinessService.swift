@@ -138,10 +138,11 @@ enum SetupReadinessPolicy {
     }
 
     /// Можно ли безопасно создать отсутствующую папку графа одной кнопкой:
+    /// путь обязан быть абсолютным (не человекочитаемым текстом warning),
     /// самой папки ещё нет, но её родительский каталог уже существует.
     static func canCreateMissingGraphFolder(at path: String, fm: FileManager = .default) -> Bool {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
+        guard !trimmed.isEmpty, (trimmed as NSString).isAbsolutePath else { return false }
         let url = URL(fileURLWithPath: trimmed, isDirectory: true).standardizedFileURL
         guard !fm.fileExists(atPath: url.path) else { return false }
         let parent = url.deletingLastPathComponent()

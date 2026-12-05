@@ -510,11 +510,21 @@ struct FirstRunView: View {
                 // дублировать её здесь не нужно.
                 EmptyView()
             } else if check.id == "graph",
+                      check.state == .blocked,
                       SetupReadinessPolicy.canCreateMissingGraphFolder(at: check.detail) {
                 Button(L.t("Создать папку", "Create folder", "创建文件夹")) {
                     let dir = URL(fileURLWithPath: check.detail, isDirectory: true)
-                    FileManager.default.createPrivateDirectory(at: dir)
-                    readiness.refresh(force: true)
+                    if FileManager.default.createPrivateDirectory(at: dir) {
+                        withAnimation { configSaveFailure = nil }
+                        readiness.refresh(force: true)
+                    } else {
+                        withAnimation {
+                            configSaveFailure = L.t(
+                                "Не удалось создать папку \(dir.path) — проверьте права доступа",
+                                "Could not create folder \(dir.path) — check folder permissions",
+                                "无法创建文件夹 \(dir.path) — 请检查目录权限")
+                        }
+                    }
                 }
                 .charoite(.regular, .s)
             } else if check.id == "diarization" {
@@ -570,7 +580,7 @@ struct FirstRunView: View {
                   systemImage: "info.circle")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
-            if let demoURL = Self.demoGraphURL {
+            if AppSettings.demoGraphSource() != nil {
                 HStack(alignment: .center, spacing: 8) {
                     Label(L.t("Нет встреч? Попробуйте встроенный демо-граф и спросите «что решили по платёжному провайдеру?»",
                               "No meetings yet? Try the built-in demo graph and ask \"what did we decide about the payment provider?\"",
@@ -580,8 +590,17 @@ struct FirstRunView: View {
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 0)
                     Button(L.t("Подключить демо-граф", "Use demo graph", "使用示例图谱")) {
-                        graphPath = demoURL.path
-                        saveConfig()
+                        if let demoURL = AppSettings.materializeDemoGraph() {
+                            graphPath = demoURL.path
+                            saveConfig()
+                        } else {
+                            withAnimation {
+                                configSaveFailure = L.t(
+                                    "Не удалось скопировать демо-граф в папку данных — проверьте права доступа",
+                                    "Could not copy the demo graph into the data folder — check folder permissions",
+                                    "无法将示例图谱复制到数据文件夹 — 请检查目录权限")
+                            }
+                        }
                     }
                     .charoite(.regular, .s)
                 }
@@ -634,23 +653,6 @@ struct FirstRunView: View {
         default:
             readiness.refresh(force: true)
         }
-    }
-
-    private static var demoGraphURL: URL? {
-        let fm = FileManager.default
-        let preferred: String = switch L.lang {
-        case "en": "demo/graph_en"
-        case "zh": "demo/graph_zh"
-        default: "demo/graph"
-        }
-        let rels = preferred == "demo/graph" ? ["demo/graph"] : [preferred, "demo/graph"]
-        for base in [AppSettings.charoiteRoot, AppSettings.codeRoot] {
-            for rel in rels {
-                let candidate = base.appendingPathComponent(rel, isDirectory: true)
-                if fm.fileExists(atPath: candidate.path) { return candidate }
-            }
-        }
-        return nil
     }
 
     private func finishFirstMeetingStart() {
