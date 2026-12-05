@@ -115,6 +115,11 @@ def check_config() -> dict:
         return {}
     try:
         import yaml
+    except ModuleNotFoundError as e:
+        line(FAIL, f"config.yaml не проверен: нет пакета PyYAML ({e})",
+             "запустите из окружения: .venv/bin/python scripts/doctor.py")
+        return {}
+    try:
         cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
     except Exception as e:  # noqa: BLE001
         line(FAIL, f"config.yaml не читается: {e}", "проверьте YAML-синтаксис")
@@ -153,7 +158,7 @@ def _tagged(name: str) -> str:
     return name if ":" in name else f"{name}:latest"
 
 
-def check_ollama(cfg: dict) -> None:
+def check_ollama(cfg: dict) -> bool | None:
     # На облачном движке чат-модели локально нет по замыслу, но Ollama всё
     # равно нужна: на ней живут эмбеддинги. Проверяем её напрямую и не
     # требуем llm.model — иначе доктор советует докачать 20 ГБ, от которых
@@ -164,7 +169,7 @@ def check_ollama(cfg: dict) -> None:
     cloud = _privacy.cloud_engine_active(cfg)
     base = _privacy.llm_base_url(cfg) if cloud else llm_url(cfg)
     if base is None:
-        return
+        return None
     try:
         # base выдан privacy.llm_base_url: либо loopback, либо явно
         # разрешённый владельцем адрес; не пользовательский ввод.
@@ -174,7 +179,7 @@ def check_ollama(cfg: dict) -> None:
     except OSError:
         line(FAIL, f"Ollama не отвечает ({base})",
              "установите с ollama.com и запустите; либо поправьте llm.base_url")
-        return
+        return False
     line(OK, f"Ollama ({len(models)} моделей)")
     main = "" if cloud else str(cfg.get("llm", {}).get("model", ""))
     if cloud:
@@ -198,6 +203,7 @@ def check_ollama(cfg: dict) -> None:
     else:
         line(WARN, f"{want} не установлена — поиск будет чисто лексическим",
              f"ollama pull {want}")
+    return True
 
 
 def check_stt(cfg: dict) -> None:
@@ -506,6 +512,23 @@ def check_night_provider(cfg: dict) -> None:
         line(OK, "ночной провайдер tinfoil: пакеты и ключ на месте")
 
 
+def _should_probe_llm(cfg: dict, ollama_ok: bool | None) -> bool:
+    """Нужно ли запускать пробу генерации после check_ollama.
+
+    Если локальная Ollama уже не ответила на /api/tags, повторная проба
+    генерации на тот же локальный адрес только дублирует ✗ и путает диагноз
+    («инференс встал»). При активном cloud_engine проба идёт на облачный шлюз.
+    """
+    if ollama_ok is not False:
+        return True
+    sys.path.insert(0, str(CODE / "src"))
+    try:
+        import privacy as _privacy
+        return _privacy.cloud_engine_active(cfg)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def check_llm_alive(cfg: dict) -> bool | str | None:
     """Отвечает ли модель на самом деле.
 
@@ -748,14 +771,14 @@ def main() -> None:
     check_python()
     check_deps()
     cfg = check_config()
-    check_ollama(cfg)
+    ollama_ok = check_ollama(cfg)
     check_stt(cfg)
     check_models()
     check_nli()
     check_engine(cfg)
     check_night_provider(cfg)
     print("\nРабочее состояние")
-    alive = check_llm_alive(cfg)
+    alive = check_llm_alive(cfg) if _should_probe_llm(cfg, ollama_ok) else None
     check_strict_json(cfg, alive)
     check_pipeline()
     check_import_queue(cfg)

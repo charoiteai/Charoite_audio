@@ -32,6 +32,34 @@ final class SetupReadinessTests: XCTestCase {
             ["BlackHole 2ch"]))
     }
 
+    func testScreenCaptureSuppressesMissingBlackHoleWarning() {
+        let micOnly = ["MacBook Microphone"]
+        XCTAssertFalse(
+            SetupReadinessPolicy.shouldWarnMissingBlackHole(
+                deviceMode: "auto", inputDevices: micOnly, screenCapture: .granted),
+            "при выданном ScreenCaptureKit звонок пишется без BlackHole")
+        XCTAssertTrue(
+            SetupReadinessPolicy.shouldWarnMissingBlackHole(
+                deviceMode: "auto", inputDevices: micOnly, screenCapture: .denied))
+        XCTAssertTrue(
+            SetupReadinessPolicy.shouldWarnMissingBlackHole(
+                deviceMode: "auto", inputDevices: micOnly, screenCapture: .grantedNeedsRestart))
+        XCTAssertFalse(
+            SetupReadinessPolicy.shouldWarnMissingBlackHole(
+                deviceMode: "mic", inputDevices: micOnly, screenCapture: .denied))
+        XCTAssertFalse(
+            SetupReadinessPolicy.shouldWarnMissingBlackHole(
+                deviceMode: "auto", inputDevices: ["MacBook Microphone", "BlackHole 2ch"], screenCapture: .denied))
+    }
+
+    func testSemanticsNotRequestedWhenBothContoursDisabled() {
+        let lightPreset = "sufler:\n  deja_vu: false\n  tier3: false\n"
+        XCTAssertFalse(SetupReadinessPolicy.semanticsRequested(in: lightPreset))
+        let partial = "sufler:\n  deja_vu: true\n  tier3: false\n"
+        XCTAssertTrue(SetupReadinessPolicy.semanticsRequested(in: partial))
+        XCTAssertTrue(SetupReadinessPolicy.semanticsRequested(in: ""))
+    }
+
     func testWarningsDoNotBlockAFirstMeeting() {
         let snapshot = SetupReadinessSnapshot(checks: [
             SetupCheck(id: "audio", state: .warning, title: "audio", detail: "mic only"),

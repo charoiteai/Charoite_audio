@@ -164,7 +164,7 @@ CHAROITE_ROOT="$PWD" .venv/bin/python src/main.py     # живая стеног�
 Что-то не работает? Одна команда покажет, чего не хватает и как починить:
 
 ```bash
-python3 scripts/doctor.py
+.venv/bin/python scripts/doctor.py
 ```
 
 **Ещё нет встреч?** Наведите `graph_dir` на встроенный [демо-граф](demo/README.md)

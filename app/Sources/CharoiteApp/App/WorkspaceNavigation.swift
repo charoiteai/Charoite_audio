@@ -47,8 +47,14 @@ final class WorkspaceNavigation: ObservableObject {
     @Published var selectedMeetingID: String?
     /// Фильтр, с которым карточка встречи открывает раздел поручений.
     @Published var selectedTaskMeetingID: String?
+    @Published var showFirstRun = false
 
     private init() {}
+
+    func openFirstRun() {
+        showFirstRun = true
+        AppDelegate.showMainWindow()
+    }
 
     func open(_ section: WorkspaceSection, meetingID: String? = nil) {
         if let meetingID { selectedMeetingID = meetingID }

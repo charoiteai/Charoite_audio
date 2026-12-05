@@ -865,3 +865,84 @@ def test_a_post_release_of_the_tested_branch_warns_without_reinstall_advice(key,
         assert "обновите mlx-audio" not in out
         assert f"откажет загрузка — {doctor.diarize_nemotron.INSTALL_RECIPE}" in tail
     assert doctor.issues == issues
+
+
+def test_main_skips_duplicate_llm_probe_when_local_ollama_unreachable(capsys, monkeypatch, tmp_path):
+    """Если check_ollama вернул False для локальной Ollama, main() не дублирует пробой генерации ✗."""
+    charoite_paths.use_data_root(tmp_path, replace=True)
+    for name in ("check_python", "check_deps", "check_stt", "check_models",
+                 "check_nli", "check_engine", "check_night_provider",
+                 "check_pipeline", "check_import_queue", "check_disk"):
+        monkeypatch.setattr(doctor, name, lambda *a, **kw: None)
+    monkeypatch.setattr(doctor, "check_config", lambda: {"llm": {"model": "qwen3.5:4b"}})
+    monkeypatch.setattr(doctor, "check_ollama", lambda cfg: False)
+    called = False
+
+    def _boom(cfg):
+        nonlocal called
+        called = True
+        return False
+
+    seen: dict = {}
+    monkeypatch.setattr(doctor, "check_llm_alive", _boom)
+    monkeypatch.setattr(doctor, "check_strict_json", lambda cfg, alive: seen.update(alive=alive))
+    monkeypatch.setattr(sys, "argv", ["doctor.py"])
+
+    doctor.main()
+    assert not called
+    assert seen == {"alive": None}
+
+
+def test_should_probe_llm_still_true_for_cloud_when_local_ollama_unreachable():
+    """При активном cloud_engine проба генерации идёт на облачный шлюз даже при выключенной локальной Ollama."""
+    cfg = {
+        "llm": {"engine": "cloud", "model": "qwen3.5:4b", "cloud_base_url": "https://api.example.com/v1"},
+        "sufler": {"cloud_engine": True},
+    }
+    assert doctor._should_probe_llm(cfg, False) is True
+    assert doctor._should_probe_llm({"llm": {"model": "qwen3.5:4b"}}, False) is False
+
+
+def test_check_config_explains_missing_pyyaml_instead_of_syntax_error(capsys, monkeypatch, tmp_path):
+    """Запуск doctor.py системным python3 без PyYAML даёт рецепт про .venv, а не ложную ошибку YAML."""
+    import builtins
+
+    cfg_dir = tmp_path / "config"
+    cfg_dir.mkdir()
+    (cfg_dir / "config.yaml").write_text("sufler:\n  user_name: Test\n", encoding="utf-8")
+    charoite_paths.use_data_root(tmp_path, replace=True)
+
+    real_import = builtins.__import__
+
+    def _no_yaml(name, *args, **kwargs):
+        if name == "yaml":
+            raise ModuleNotFoundError("No module named 'yaml'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _no_yaml)
+    assert doctor.check_config() == {}
+    out = capsys.readouterr().out
+    assert ".venv/bin/python scripts/doctor.py" in out
+    assert "YAML-синтаксис" not in out
+
+
+def test_main_cli_help_and_missing_config(tmp_path):
+    """src/main.py --help работает без CHAROITE_ROOT; отсутствующий config.yaml даёт рецепт, а не traceback."""
+    import subprocess
+
+    help_res = subprocess.run(
+        [sys.executable, str(ROOT / "src" / "main.py"), "--help"],
+        capture_output=True, text=True, check=False,
+        env={k: v for k, v in os.environ.items() if k != "CHAROITE_ROOT"},
+    )
+    assert help_res.returncode == 0, help_res.stderr
+    assert "usage:" in help_res.stdout.lower()
+
+    env = dict(os.environ, CHAROITE_ROOT=str(tmp_path))
+    miss_res = subprocess.run(
+        [sys.executable, str(ROOT / "src" / "main.py")],
+        capture_output=True, text=True, check=False, env=env,
+    )
+    assert miss_res.returncode == 2
+    assert "Traceback" not in miss_res.stderr
+    assert "config.example.yaml" in (miss_res.stdout + miss_res.stderr)

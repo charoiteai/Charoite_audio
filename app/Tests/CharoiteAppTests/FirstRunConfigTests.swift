@@ -122,4 +122,29 @@ final class FirstRunConfigTests: XCTestCase {
             body.contains("configSaved = true\n"),
             "configSaved выставляется безусловно — это и есть починенный дефект")
     }
+
+    /// Сторожи проводки первого запуска и навигации: мастер открывается при
+    /// первом старте, доступен из Настроек, а Spotlight и URL открывают карточку встречи.
+    func testFirstRunAndMeetingNavigationWiring() throws {
+        let sources = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/CharoiteApp")
+
+        let workspace = try String(contentsOf: sources.appendingPathComponent("Views/Workspace/WorkspaceView.swift"), encoding: .utf8)
+        XCTAssertTrue(workspace.contains("if !firstRunSeen { navigation.showFirstRun = true }"))
+        XCTAssertTrue(workspace.contains(".sheet(isPresented: $navigation.showFirstRun)"))
+
+        let settings = try String(contentsOf: sources.appendingPathComponent("Views/Settings/SettingsView.swift"), encoding: .utf8)
+        XCTAssertTrue(settings.contains("WorkspaceNavigation.shared.openFirstRun()"))
+
+        let menuBar = try String(contentsOf: sources.appendingPathComponent("Views/MenuBar/MenuBarView.swift"), encoding: .utf8)
+        XCTAssertTrue(menuBar.contains("navigation.openFirstRun()"))
+
+        let app = try String(contentsOf: sources.appendingPathComponent("App/CharoiteApp.swift"), encoding: .utf8)
+        XCTAssertFalse(app.contains("open(.meeting, meetingID:"),
+                       "Spotlight и charoite://meeting/<id> должны открывать библиотеку (.meetings), а не живой суфлёр")
+        XCTAssertTrue(app.contains("open(.meetings, meetingID:"))
+    }
 }

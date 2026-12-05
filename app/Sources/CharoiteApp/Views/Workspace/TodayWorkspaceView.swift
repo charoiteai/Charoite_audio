@@ -244,9 +244,12 @@ struct TodayWorkspaceView: View {
 
     private var recordButton: some View {
         RecordCapsule(isRecording: false, clockFrom: nil) {
-            navigation.open(.meeting)
-            // The Meeting sheet owns first-run setup before recording.
-            if firstRunSeen { sufler.toggle() }
+            if !firstRunSeen {
+                navigation.openFirstRun()
+            } else {
+                navigation.open(.meeting)
+                sufler.toggle()
+            }
         }
     }
 

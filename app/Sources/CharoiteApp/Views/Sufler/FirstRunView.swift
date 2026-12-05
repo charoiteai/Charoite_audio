@@ -61,11 +61,11 @@ struct FirstRunView: View {
             }
             footer
         }
-        .padding(28)
-        // 860, а не 720: с блоком выбора моделей нижняя кнопка уходила под
-        // край — человек её не видел и не прокручивал, потому что не знал,
-        // что там что-то есть. Экран 13" (1117 pt) держит 860 с запасом.
-        .frame(width: 580, height: 860)
+        .padding(24)
+        // Потолок 740 pt: MacBook Air 13" (900 pt минус строка меню и Dock)
+        // держит окно вместе с footer и кнопкой старта без обрезки снизу.
+        .frame(width: 580)
+        .frame(minHeight: 540, idealHeight: 680, maxHeight: 740)
         .onAppear {
             warmUpFolderAccess()
             readiness.refresh(force: true)
@@ -80,14 +80,14 @@ struct FirstRunView: View {
         VStack(alignment: .leading, spacing: 12) {
                 step("waveform.circle.fill",
                      L.t("Слушает встречу", "Listens to the meeting", "旁听会议"),
-                     L.t("Берёт звук из микрофона и, если настроен BlackHole, из звонка. Бот не входит во встречу; сообщите участникам о записи.",
-                         "Takes audio from the microphone and, when BlackHole is configured, from the call. No bot joins; tell participants about the recording.",
-                         "采集麦克风声音，并在配置 BlackHole 后采集通话声音。不会有机器人加入；请告知参与者正在录音。"))
+                     L.t("Берёт звук из микрофона и системный звук звонка (через разрешение macOS). Бот не входит во встречу; сообщите участникам о записи.",
+                         "Takes audio from the microphone and system call audio (via macOS permission). No bot joins; tell participants about the recording.",
+                         "采集麦克风和通话系统声音（通过 macOS 权限）。不会有机器人加入；请告知参与者正在录音。"))
                 step("lock.laptopcomputer",
                      L.t("Всё остаётся на этом Mac", "Everything stays on this Mac", "一切都留在这台 Mac 上"),
-                     L.t("Распознавание речи и разбор идут локально; записи и стенограммы остаются здесь. В облако уходит только то, что вы включите сами — слой Claude на встрече.",
-                         "Speech recognition and analysis run locally; recordings and transcripts stay here. Only what you turn on yourself goes to the cloud — the Claude layer during a meeting.",
-                         "语音识别与分析在本地进行；录音与逐字稿留在本机。只有你自己开启的内容才会上云——会议中的 Claude 层。"))
+                     L.t("Распознавание речи и разбор идут локально; записи и стенограммы остаются здесь. В облако уходит только то, что вы включите сами в Настройках.",
+                         "Speech recognition and analysis run locally; recordings and transcripts stay here. Only what you turn on yourself in Settings goes to the cloud.",
+                         "语音识别与分析在本地进行；录音与逐字稿留在本机。只有您在设置中主动开启的功能才会上云。"))
                 step("list.bullet.rectangle",
                      L.t("После встречи — сам напишет", "Writes it up afterwards", "会后自动整理"),
                      L.t("Стенограмма, тезисы, минутки и решения складываются в папку встреч. Потом можно спросить: «что обсуждали вчера?»",
@@ -166,6 +166,7 @@ struct FirstRunView: View {
                 Text(L.t("\(memory) ГБ памяти", "\(memory) GB of memory", "\(memory) GB 内存"))
                     .font(.subheadline).foregroundStyle(.secondary)
             }
+            ollamaSetupBanner
             ForEach(ModelPresetPolicy.all) { preset in
                 Button { presetID = preset.id } label: {
                     HStack(alignment: .top, spacing: 8) {
@@ -235,6 +236,38 @@ struct FirstRunView: View {
         }
     }
 
+    @ViewBuilder
+    private var ollamaSetupBanner: some View {
+        let action = OllamaRuntimeService.actionTitle(for: runtime.state)
+        if runtime.busy != nil || !action.isEmpty || runtime.failure != nil {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(Theme.warning)
+                        .accessibilityHidden(true)
+                    if let busy = runtime.busy {
+                        ProgressView().controlSize(.small)
+                        Text(busy).font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        if !action.isEmpty {
+                            Button(action) { Task { await runtime.fix() } }
+                                .charoite(.regular, .s)
+                        }
+                        Text(OllamaRuntimeService.explanation(for: runtime.state))
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                if let err = runtime.failure {
+                    Text(err).font(.caption).foregroundStyle(.red)
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
+        }
+    }
+
     private var selectedPreset: ModelPreset {
         ModelPresetPolicy.preset(id: presetID) ?? ModelPresetPolicy.all[1]
     }
@@ -281,7 +314,8 @@ struct FirstRunView: View {
             HStack(spacing: 8) {
                 Button(L.t("Сохранить", "Save", "保存")) { saveConfig() }
                     .charoite(.prominent, .m)
-                    .disabled(ownerName.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(ownerName.trimmingCharacters(in: .whitespaces).isEmpty
+                              && graphPath.trimmingCharacters(in: .whitespaces).isEmpty)
                 if configSaved {
                     Text(L.t("Сохранено в config.yaml", "Saved to config.yaml", "已保存到 config.yaml"))
                         .font(.subheadline).foregroundStyle(.secondary)
@@ -312,9 +346,6 @@ struct FirstRunView: View {
             if !ModelPullService.diarizationInstalled {
                 voiceInstallRow
             }
-            // Второй движок разметки — по желанию; Enter остаётся у «Начать
-            // слушать встречу», у кнопок Nemotron своего сочетания нет.
-            NemotronEngineControl()
         }
     }
 
@@ -359,13 +390,15 @@ struct FirstRunView: View {
 
     private func saveConfig() {
         let name = ownerName.trimmingCharacters(in: .whitespaces)
-        guard !name.isEmpty else { return }
+        let graph = graphPath.trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty || !graph.isEmpty else { return }
         // Результат записи проверяем: раньше «Сохранено» показывалось даже
         // тогда, когда config.yaml не создавался вовсе, и новый пользователь
         // упирался в красную готовность без единой подсказки (аудит P0-7).
-        let ok = AppSettings.setConfigValue("user_name", name)
-            && AppSettings.setConfigValue("graph_dir",
-                                          graphPath.trimmingCharacters(in: .whitespaces))
+        var pairs: [(String, String)] = []
+        if !name.isEmpty { pairs.append(("user_name", name)) }
+        pairs.append(("graph_dir", graph))
+        let ok = AppSettings.setConfigValues(pairs)
         withAnimation {
             configSaved = ok
             configSaveFailure = ok ? nil : Self.saveFailureHint()
@@ -404,21 +437,18 @@ struct FirstRunView: View {
                     .charoite(.quiet, .s)
                 }
             }
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 8) {
-                    ForEach(readiness.snapshot?.checks ?? []) { check in
-                        readinessRow(check)
-                    }
-                    if readiness.snapshot == nil, !readiness.isChecking {
-                        Text(L.t("Не удалось выполнить проверку",
-                                 "The readiness check could not run",
-                                 "无法执行准备情况检查"))
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                    }
+            LazyVStack(alignment: .leading, spacing: 8) {
+                ForEach(readiness.snapshot?.checks ?? []) { check in
+                    readinessRow(check)
+                }
+                if readiness.snapshot == nil, !readiness.isChecking {
+                    Text(L.t("Не удалось выполнить проверку",
+                             "The readiness check could not run",
+                             "无法执行准备情况检查"))
+                        .font(.caption)
+                        .foregroundStyle(.red)
                 }
             }
-            .frame(height: 205)
         }
         .padding(12)
         .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 10))
@@ -530,13 +560,14 @@ struct FirstRunView: View {
                   systemImage: "info.circle")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
-            // новичку без встреч есть что пощупать: демо-граф в комплекте
-            Label(L.t("Нет встреч? В комплекте демо-граф (папка demo/) — наведи на него graph_dir и спроси «что решили по платёжному провайдеру?»",
-                      "No meetings yet? A demo graph ships in demo/ — point graph_dir at it and ask \"what did we decide about the payment provider?\"",
-                      "还没有会议？随附示例图谱（demo/ 文件夹）——把 graph_dir 指向它，然后问「支付服务商的事定了什么？」"),
-                  systemImage: "sparkles")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
+            if Self.demoGraphAvailable {
+                Label(L.t("Нет встреч? В комплекте есть демо-граф (папка demo/graph) — укажите её выше и спросите «что решили по платёжному провайдеру?»",
+                          "No meetings yet? A demo graph is in demo/graph — point the graph folder above at it and ask \"what did we decide about the payment provider?\"",
+                          "还没有会议？示例图谱位于 demo/graph —— 将上方图谱文件夹指向它，然后问「支付服务商的事定了什么？」"),
+                      systemImage: "sparkles")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
 
             HStack {
                 Button(L.t("Осмотрюсь сам", "I'll look around", "我自己看看")) {
@@ -585,6 +616,12 @@ struct FirstRunView: View {
         default:
             readiness.refresh(force: true)
         }
+    }
+
+    private static var demoGraphAvailable: Bool {
+        let fm = FileManager.default
+        return fm.fileExists(atPath: AppSettings.charoiteRoot.appendingPathComponent("demo/graph").path)
+            || fm.fileExists(atPath: AppSettings.codeRoot.appendingPathComponent("demo/graph").path)
     }
 
     private func finishFirstMeetingStart() {

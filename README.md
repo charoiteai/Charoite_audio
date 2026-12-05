@@ -161,7 +161,7 @@ To build the app with the embedded runtime yourself:
 Something not working? One command shows what is missing and how to fix it:
 
 ```bash
-python3 scripts/doctor.py
+.venv/bin/python scripts/doctor.py
 ```
 
 

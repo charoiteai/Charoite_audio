@@ -129,6 +129,10 @@ struct SettingsView: View {
                 HStack {
                     Button(L.t("Проверить", "Check", "检查")) { Task { await runCheck() } }
                         .charoite(.regular, .s)
+                    Button(L.t("Мастер настройки…", "Setup wizard…", "设置向导…")) {
+                        WorkspaceNavigation.shared.openFirstRun()
+                    }
+                    .charoite(.regular, .s)
                     if !check.isEmpty {
                         Text(check).font(.caption).foregroundStyle(.secondary)
                     }
