@@ -61,16 +61,38 @@ extension SetupReadinessPolicy {
 
 /// Чистая политика готовности — отдельно от файлов, сети и TCC ради тестов.
 enum SetupReadinessPolicy {
-    static func modelAvailable(_ configured: String, in installed: [String]) -> Bool {
-        let wanted = configured.lowercased()
-        let wantedBase = wanted.split(separator: ":", maxSplits: 1).first.map(String.init) ?? wanted
-        return installed.contains { candidate in
+    /// Совпадение имён моделей Ollama с учётом неявного тега `:latest`:
+    /// `mymodel` == `mymodel:latest`, но `qwen3.5:2b` != `qwen3.5:4b`.
+    static func modelsMatch(_ lhs: String, _ rhs: String) -> Bool {
+        func normalize(_ name: String) -> String {
+            let low = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return low.hasSuffix(":latest") ? String(low.dropLast(":latest".count)) : low
+        }
+        return normalize(lhs) == normalize(rhs)
+    }
+
+    /// Находит фактическое имя установленной модели в списке `/api/tags`,
+    /// удовлетворяющее `configured` (точное совпадение, `:latest`, либо любой
+    /// тег, если `configured` задан без `:`).
+    static func matchedModel(_ configured: String, in installed: [String]) -> String? {
+        let wanted = configured.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !wanted.isEmpty else { return nil }
+        if let exact = installed.first(where: { $0.lowercased() == wanted }) {
+            return exact
+        }
+        if let normalized = installed.first(where: { modelsMatch($0, wanted) }) {
+            return normalized
+        }
+        guard !wanted.contains(":") else { return nil }
+        return installed.first { candidate in
             let current = candidate.lowercased()
             let currentBase = current.split(separator: ":", maxSplits: 1).first.map(String.init) ?? current
-            // Явный тег — часть модели: qwen3.5:2b не заменяет qwen3.5:4b.
-            // Базовое имя без тега означает «любой установленный тег».
-            return current == wanted || (!wanted.contains(":") && currentBase == wantedBase)
+            return currentBase == wanted
         }
+    }
+
+    static func modelAvailable(_ configured: String, in installed: [String]) -> Bool {
+        matchedModel(configured, in: installed) != nil
     }
 
     static func missingModels(_ configured: [String], installed: [String]) -> [String] {

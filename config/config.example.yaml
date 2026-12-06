@@ -82,7 +82,7 @@ llm:
   #   8 ГБ:  model: qwen3.5:4b · small_model: qwen3.5:4b · deja_vu: false · tier3: false
   #  16 ГБ:  model: qwen3.5:4b · small_model: qwen3.5:4b (набор этого шаблона)
   #  32 ГБ:  model: qwen3.8:27b-mlx · small_model: qwen3.5:4b
-  #  64 ГБ:  model: qwen3.6:35b-mlx · small_model: qwen3.5:4b
+  #  64 ГБ:  model: qwen4:35b-a3b · small_model: qwen3.5:4b (Ollama 0.40.21+; откат: qwen3.6:35b-mlx)
   #  English:   stt.backend: parakeet · промпты в sufler.role — на английский
   max_context_chars: 6000
   temperature: 0.4

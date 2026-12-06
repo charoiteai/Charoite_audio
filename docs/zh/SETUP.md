@@ -14,8 +14,7 @@ brew services start ollama
 ollama pull qwen3.5:4b   # 随附配置的模型方案（8–16 GB）
 ```
 
-32 GB 时主模型换成 `qwen3.8:27b-mlx`，64 GB 及以上换成 `qwen3.6:35b-mlx`
-（`qwen3.5:4b` 仍作轻量模型）——首次运行向导会按本机内存选定方案并自行下载，见下文。
+32 GB 时主模型换成 `qwen3.8:27b-mlx`，64 GB 及以上换成 `qwen4:35b-a3b`（需 Ollama 0.40.21+，回退 `qwen3.6:35b-mlx`；`qwen3.5:4b` 仍作轻量模型）——首次运行向导会按本机内存选定方案并自行下载，见下文。
 
 **两者只装其一：要么用 brew，要么用 Ollama.app，不要同时装。** 应用会启动自己的服务端并占用 11434 端口；此后 brew 服务无法启动，只会悄悄停在 `error` 状态，而 brew 的升级也形同虚设——真正在跑的仍是旧版服务端。症状看上去人畜无害：`ollama --version` 会提示客户端与服务端版本不一致。若已装了应用而你想用 brew：退出应用，关掉它的开机自启（`launchctl disable gui/$(id -u)/com.ollama.ollama`）并删除它——服务会自行起来。
 

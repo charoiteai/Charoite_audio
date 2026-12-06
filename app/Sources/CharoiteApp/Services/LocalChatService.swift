@@ -52,8 +52,18 @@ final class LocalChatService: ObservableObject {
         return url
     }
 
-    init(historyURL: URL? = nil) {
+    init(historyURL: URL? = nil, defaultModel: String? = nil) {
         historyOverride = historyURL
+        let fallbackDefault = ModelPresetPolicy.all[0].model
+        if let explicit = defaultModel?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            model = explicit
+        } else if historyURL == nil,
+                  let configured = AppSettings.configValue("model")?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !configured.isEmpty {
+            model = configured
+        } else {
+            model = fallbackDefault
+        }
         if let data = try? Data(contentsOf: self.historyURL),
            let saved = try? JSONDecoder().decode([Message].self, from: data) {
             messages = saved
@@ -80,13 +90,18 @@ final class LocalChatService: ObservableObject {
     @Published var isStreaming = false
     /// Пузырь, чей поток уже получил `done`: «Стоп» после этого ответ не обрывает.
     var completedBubble: UUID?
-    @Published var model = "qwen3.6:35b-a3b"
+    @Published var model: String = ModelPresetPolicy.all[0].model
     @Published var useMemory = true
     @Published var status = ""
 
     // живой список из Ollama /api/tags: у пользователя свои модели, хардкод
-    // из трёх имён превращал пикер в лотерею «есть ли такая». Фолбэк — прежний.
-    @Published var models = ["qwen3.6:35b-a3b", "gemma4:26b", "gemma4:latest"]
+    // из трёх имён превращал пикер в лотерею «есть ли такая». Фолбэк — пресеты.
+    @Published var models: [String] = ModelPresetPolicy.defaultChatModels
+    /// Фактический список моделей из последнего успешного `/api/tags` (включая пустой).
+    /// Хранится отдельно от пикерного `models`, чтобы маршрутизация во время встречи
+    /// никогда не принимала фолбэк-список или устаревший список за подтверждённый.
+    private var installedModelsFromServer: [String]?
+    private var hasSyncedModelsFromServer = false
 
     /// nil — ещё не спрашивали; true/false — Ollama ответила/нет. Питает
     /// строку шапки «Ollama отвечает»; где она — на этом Mac или на сервере из
@@ -118,9 +133,42 @@ final class LocalChatService: ObservableObject {
         let names = list.compactMap { $0["name"] as? String }
             .filter { !$0.contains("bge") && !$0.contains("embed") }
             .sorted()
+        installedModelsFromServer = names
         guard !names.isEmpty else { return }
         models = names
-        if !names.contains(model), let first = names.first { model = first }
+        let preferConfigured = !hasSyncedModelsFromServer
+        hasSyncedModelsFromServer = true
+        model = Self.resolveModelAfterRefresh(
+            current: model,
+            installed: names,
+            configuredMain: AppSettings.configValue("model"),
+            preferConfigured: preferConfigured
+        )
+    }
+
+    /// Выбор модели пикера после ответа `/api/tags`: при первой синхронизации
+    /// уважает `llm.model` из конфига (с учётом тега `:latest`), а дальше не
+    /// перетирает ручной выбор пользователя, пока та модель есть в Ollama.
+    nonisolated static func resolveModelAfterRefresh(
+        current: String,
+        installed: [String],
+        configuredMain: String?,
+        preferConfigured: Bool
+    ) -> String {
+        guard !installed.isEmpty else { return current }
+        let mainTrimmed = configuredMain?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if preferConfigured, !mainTrimmed.isEmpty,
+           let matchedMain = SetupReadinessPolicy.matchedModel(mainTrimmed, in: installed) {
+            return matchedMain
+        }
+        if let matchedCurrent = SetupReadinessPolicy.matchedModel(current, in: installed) {
+            return matchedCurrent
+        }
+        if !mainTrimmed.isEmpty,
+           let matchedMain = SetupReadinessPolicy.matchedModel(mainTrimmed, in: installed) {
+            return matchedMain
+        }
+        return installed[0]
     }
 
     private var task: Task<Void, Never>?
@@ -194,6 +242,45 @@ final class LocalChatService: ObservableObject {
         }
     }
 
+    /// Выбор эффективной модели чата: во время активной встречи тяжёлая модель
+    /// занята очередью Ollama, поэтому чат временно уходит на `small_model` (№1171).
+    /// Переключение разрешено только на подтверждённую лёгкую модель (если
+    /// `/api/tags` уже получен), чтобы никогда не отправлять запрос в 404.
+    nonisolated static func effectiveModel(
+        selected: String,
+        meetingRunning: Bool,
+        configuredMain: String?,
+        configuredSmall: String?,
+        availableModels: [String]? = nil
+    ) -> (model: String, switchedToLight: Bool) {
+        guard meetingRunning, let installed = availableModels else { return (selected, false) }
+        let mainTrimmed = configuredMain?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let smallTrimmed = configuredSmall?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let legacyHeavy: Set<String> = ["qwen3.6:35b-mlx", "qwen3.6:35b-a3b"]
+        let heavyKnown = ModelPresetPolicy.heavyModels.union(legacyHeavy)
+        let selectedIsKnownHeavy = heavyKnown.contains { SetupReadinessPolicy.modelsMatch(selected, $0) }
+        // Используем то же правило untagged-совпадения, что и в refreshModels:
+        // configuredMain="custom-main" совпадает с выбранной "custom-main:35b".
+        let selectedIsConfiguredMain = !mainTrimmed.isEmpty
+            && SetupReadinessPolicy.matchedModel(mainTrimmed, in: [selected]) != nil
+        guard selectedIsConfiguredMain || selectedIsKnownHeavy else { return (selected, false) }
+
+        let candidateLight: String
+        if !smallTrimmed.isEmpty {
+            candidateLight = smallTrimmed
+        } else if selectedIsKnownHeavy {
+            candidateLight = ModelPresetPolicy.all[0].smallModel
+        } else {
+            return (selected, false)
+        }
+        guard !SetupReadinessPolicy.modelsMatch(selected, candidateLight),
+              let matchedLight = SetupReadinessPolicy.matchedModel(candidateLight, in: installed),
+              !SetupReadinessPolicy.modelsMatch(selected, matchedLight) else {
+            return (selected, false)
+        }
+        return (matchedLight, true)
+    }
+
     /// Строка статуса — из вердикта поиска, тем же решением, что и правило
     /// честности в промпте: «пусто» не пишется там, где поиск был неполным
     /// или графа нет (№634).
@@ -263,10 +350,18 @@ final class LocalChatService: ObservableObject {
         // Встреча держит большую модель в очереди Ollama (запросы к одной модели
         // сериализуются) — вопрос в чате «висел без реакции» минутами. На время
         // встречи отвечает лёгкая модель: свой слот, мгновенный первый токен.
-        var effModel = model
-        if SuflerService.shared.isRunning, model == "qwen3.6:35b-a3b" {
-            effModel = "qwen3.5:4b"
-            status = L.t("встреча идёт — отвечает лёгкая модель (qwen3.5:4b)", "meeting in progress — the light model answers (qwen3.5:4b)", "会议进行中——由轻量模型回答（qwen3.5:4b）")
+        let routed = Self.effectiveModel(
+            selected: model,
+            meetingRunning: SuflerService.shared.isRunning,
+            configuredMain: AppSettings.configValue("model"),
+            configuredSmall: AppSettings.configValue("small_model"),
+            availableModels: installedModelsFromServer
+        )
+        let effModel = routed.model
+        if routed.switchedToLight {
+            status = L.t("встреча идёт — отвечает лёгкая модель (\(effModel))",
+                         "meeting in progress — the light model answers (\(effModel))",
+                         "会议进行中——由轻量模型回答（\(effModel)）")
         }
 
         guard let url = URL(string: inferenceBase + "/api/chat") else { return }
