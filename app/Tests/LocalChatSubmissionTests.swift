@@ -164,11 +164,11 @@ final class LocalChatSubmissionTests: XCTestCase {
             XCTAssertTrue(live.switchedToLight, heavy)
         }
 
-        // 3. Пользовательская основная и лёгкая модели уважаются, включая нормализацию :latest
+        // 3. Пользовательская основная и лёгкая модели уважаются, включая untagged → tagged и :latest
         let custom = LocalChatService.effectiveModel(
-            selected: "custom-main:latest", meetingRunning: true,
+            selected: "custom-main:35b", meetingRunning: true,
             configuredMain: "custom-main", configuredSmall: "custom-small",
-            availableModels: ["custom-main:latest", "custom-small:latest"])
+            availableModels: ["custom-main:35b", "custom-small:latest"])
         XCTAssertEqual(custom.model, "custom-small:latest")
         XCTAssertTrue(custom.switchedToLight)
 
@@ -180,13 +180,20 @@ final class LocalChatSubmissionTests: XCTestCase {
         XCTAssertEqual(alreadyLight.model, "qwen3.5:4b")
         XCTAssertFalse(alreadyLight.switchedToLight)
 
-        // 5. Отсутствие small_model в Ollama НЕ уводит запрос в 404
+        // 5. Отсутствие small_model в Ollama (или пустой /api/tags) НЕ уводит запрос в 404
         let missingSmall = LocalChatService.effectiveModel(
             selected: "qwen4:35b-a3b", meetingRunning: true,
             configuredMain: "qwen4:35b-a3b", configuredSmall: "qwen3.5:4b",
             availableModels: ["qwen4:35b-a3b"])
         XCTAssertEqual(missingSmall.model, "qwen4:35b-a3b")
         XCTAssertFalse(missingSmall.switchedToLight)
+
+        let emptyTags = LocalChatService.effectiveModel(
+            selected: "qwen4:35b-a3b", meetingRunning: true,
+            configuredMain: "qwen4:35b-a3b", configuredSmall: "qwen3.5:4b",
+            availableModels: [])
+        XCTAssertEqual(emptyTags.model, "qwen4:35b-a3b")
+        XCTAssertFalse(emptyTags.switchedToLight)
 
         // 6. Пустой small_model при кастомной модели не подменяет на зашитую qwen3.5:4b
         let customNoSmall = LocalChatService.effectiveModel(
@@ -196,10 +203,10 @@ final class LocalChatSubmissionTests: XCTestCase {
         XCTAssertEqual(customNoSmall.model, "custom:4b")
         XCTAssertFalse(customNoSmall.switchedToLight)
 
-        // 7. Пустой small_model до ответа /api/tags не гадает о наличии qwen3.5:4b
+        // 7. До ответа /api/tags (availableModels == nil) не переключаем вслепую даже с small_model
         let unknownTags = LocalChatService.effectiveModel(
             selected: "qwen4:35b-a3b", meetingRunning: true,
-            configuredMain: "qwen4:35b-a3b", configuredSmall: nil,
+            configuredMain: "qwen4:35b-a3b", configuredSmall: "qwen3.5:4b",
             availableModels: nil)
         XCTAssertEqual(unknownTags.model, "qwen4:35b-a3b")
         XCTAssertFalse(unknownTags.switchedToLight)

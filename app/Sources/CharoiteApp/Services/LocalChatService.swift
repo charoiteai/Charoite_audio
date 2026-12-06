@@ -97,6 +97,10 @@ final class LocalChatService: ObservableObject {
     // живой список из Ollama /api/tags: у пользователя свои модели, хардкод
     // из трёх имён превращал пикер в лотерею «есть ли такая». Фолбэк — пресеты.
     @Published var models: [String] = ModelPresetPolicy.defaultChatModels
+    /// Фактический список моделей из последнего успешного `/api/tags` (включая пустой).
+    /// Хранится отдельно от пикерного `models`, чтобы маршрутизация во время встречи
+    /// никогда не принимала фолбэк-список или устаревший список за подтверждённый.
+    private var installedModelsFromServer: [String]?
     private var hasSyncedModelsFromServer = false
 
     /// nil — ещё не спрашивали; true/false — Ollama ответила/нет. Питает
@@ -129,6 +133,7 @@ final class LocalChatService: ObservableObject {
         let names = list.compactMap { $0["name"] as? String }
             .filter { !$0.contains("bge") && !$0.contains("embed") }
             .sorted()
+        installedModelsFromServer = names
         guard !names.isEmpty else { return }
         models = names
         let preferConfigured = !hasSyncedModelsFromServer
@@ -248,34 +253,32 @@ final class LocalChatService: ObservableObject {
         configuredSmall: String?,
         availableModels: [String]? = nil
     ) -> (model: String, switchedToLight: Bool) {
-        guard meetingRunning else { return (selected, false) }
+        guard meetingRunning, let installed = availableModels else { return (selected, false) }
         let mainTrimmed = configuredMain?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let smallTrimmed = configuredSmall?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let legacyHeavy: Set<String> = ["qwen3.6:35b-mlx", "qwen3.6:35b-a3b"]
         let heavyKnown = ModelPresetPolicy.heavyModels.union(legacyHeavy)
         let selectedIsKnownHeavy = heavyKnown.contains { SetupReadinessPolicy.modelsMatch(selected, $0) }
+        // Используем то же правило untagged-совпадения, что и в refreshModels:
+        // configuredMain="custom-main" совпадает с выбранной "custom-main:35b".
         let selectedIsConfiguredMain = !mainTrimmed.isEmpty
-            && SetupReadinessPolicy.modelsMatch(selected, mainTrimmed)
+            && SetupReadinessPolicy.matchedModel(mainTrimmed, in: [selected]) != nil
         guard selectedIsConfiguredMain || selectedIsKnownHeavy else { return (selected, false) }
 
         let candidateLight: String
         if !smallTrimmed.isEmpty {
             candidateLight = smallTrimmed
-        } else if selectedIsKnownHeavy, availableModels != nil {
+        } else if selectedIsKnownHeavy {
             candidateLight = ModelPresetPolicy.all[0].smallModel
         } else {
             return (selected, false)
         }
-        guard !SetupReadinessPolicy.modelsMatch(selected, candidateLight) else {
+        guard !SetupReadinessPolicy.modelsMatch(selected, candidateLight),
+              let matchedLight = SetupReadinessPolicy.matchedModel(candidateLight, in: installed),
+              !SetupReadinessPolicy.modelsMatch(selected, matchedLight) else {
             return (selected, false)
         }
-        if let installed = availableModels {
-            guard let matchedLight = SetupReadinessPolicy.matchedModel(candidateLight, in: installed) else {
-                return (selected, false)
-            }
-            return (matchedLight, true)
-        }
-        return (candidateLight, true)
+        return (matchedLight, true)
     }
 
     /// Строка статуса — из вердикта поиска, тем же решением, что и правило
@@ -352,7 +355,7 @@ final class LocalChatService: ObservableObject {
             meetingRunning: SuflerService.shared.isRunning,
             configuredMain: AppSettings.configValue("model"),
             configuredSmall: AppSettings.configValue("small_model"),
-            availableModels: ollamaAlive == true ? models : nil
+            availableModels: installedModelsFromServer
         )
         let effModel = routed.model
         if routed.switchedToLight {
