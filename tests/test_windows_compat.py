@@ -219,8 +219,10 @@ def test_flush_file_win32_branches(tmp_path, monkeypatch):
     assert charoite_paths.flush_file(target) is True
 
 
-def test_win_fcntl_lockfileex_contract():
+def test_win_fcntl_lockfileex_contract(monkeypatch):
     """Проверяет WinAPI-шим file_locks._make_win_fcntl на любой ОС."""
+    import ctypes
+
     calls: list[tuple[str, tuple]] = []
     state = {"lock_ok": True, "unlock_ok": True, "err": 0}
 
@@ -234,7 +236,12 @@ def test_win_fcntl_lockfileex_contract():
 
     fake_k32 = type("_K32", (), {"LockFileEx": _Fn("lock"), "UnlockFileEx": _Fn("unlock")})()
     fake_msvcrt = type("_MS", (), {"get_osfhandle": staticmethod(lambda fd: fd + 100)})()
-    wf = file_locks._make_win_fcntl(fake_k32, fake_msvcrt, lambda: state["err"])
+    dll_calls: list[tuple] = []
+    monkeypatch.setattr(
+        ctypes, "WinDLL", lambda name, **kw: (dll_calls.append((name, kw)) or fake_k32), raising=False
+    )
+    wf = file_locks._make_win_fcntl(None, fake_msvcrt, lambda: state["err"])
+    assert dll_calls == [("kernel32", {"use_last_error": True})]
     assert (wf.LOCK_SH, wf.LOCK_EX, wf.LOCK_NB, wf.LOCK_UN) == (1, 2, 4, 8)
 
     wf.flock(5, wf.LOCK_EX | wf.LOCK_NB)
@@ -254,10 +261,53 @@ def test_win_fcntl_lockfileex_contract():
 
     state["unlock_ok"], state["err"] = False, 158
     wf.flock(5, wf.LOCK_UN)  # ERROR_NOT_LOCKED не бросает
+    assert calls[-1][0] == "unlock" and calls[-1][1][1:4] == (0, 1, 0)
 
     state["unlock_ok"], state["err"] = False, 6
     with pytest.raises(OSError):
         wf.flock(5, wf.LOCK_UN)
+
+
+def test_model_lease_platform_specific_ops(tmp_path, monkeypatch):
+    """Убивает мутанты platform-веток в _drop, _sweep_orphans и _read_held."""
+    # 1. Порядок close/unlink в _drop на win32 vs POSIX
+    for plat, expected in (("win32", ["close", "unlink"]), ("linux", ["unlink", "close"])):
+        events: list[str] = []
+        monkeypatch.setattr(model_lease.sys, "platform", plat)
+        lease = model_lease.Lease(tmp_path, server="http://127.0.0.1:11434", engine="ollama", kind="t")
+        lease._f = type("_F", (), {"close": lambda _s: events.append("close")})()
+        lease.path = type("_P", (), {"unlink": lambda _s: events.append("unlink")})()
+        lease._drop()
+        assert events == expected
+
+    # 2. Режим пробы в _read_held (LOCK_SH на win32, LOCK_EX на POSIX)
+    p = tmp_path / "lease.json"
+    p.write_text("{}", encoding="utf-8")
+    for plat, want_op in (("win32", model_lease.fcntl.LOCK_SH), ("linux", model_lease.fcntl.LOCK_EX)):
+        ops: list[int] = []
+        monkeypatch.setattr(model_lease.sys, "platform", plat)
+        monkeypatch.setattr(model_lease.fcntl, "flock", lambda _f, op: ops.append(op))
+        assert model_lease._read_held(p) is None
+        assert ops == [want_op | model_lease.fcntl.LOCK_NB, model_lease.fcntl.LOCK_UN]
+
+    # 3. Режим пробы и LOCK_UN до unlink в _sweep_orphans
+    old = time.time() - model_lease.ORPHAN_GRACE_S - 60
+    plats = [("win32", [model_lease.fcntl.LOCK_SH | model_lease.fcntl.LOCK_NB, model_lease.fcntl.LOCK_UN])]
+    if os.name != "nt":
+        plats.append(("linux", [model_lease.fcntl.LOCK_EX | model_lease.fcntl.LOCK_NB]))
+    for plat, expected_ops in plats:
+        d = tmp_path / f"sweep_{plat}"
+        d.mkdir()
+        orphan = d / "orphan.json"
+        orphan.write_text("{}", encoding="utf-8")
+        os.utime(orphan, (old, old))
+        ops = []
+        monkeypatch.setattr(model_lease.sys, "platform", plat)
+        monkeypatch.setattr(model_lease.fcntl, "flock", lambda _f, op: ops.append(op))
+        model_lease._last_sweep = 0.0
+        model_lease.Lease._sweep_orphans(d)
+        assert not orphan.exists()
+        assert ops == expected_ops
 
 
 def test_physical_graph_win32_contract_and_guards(tmp_path, monkeypatch):
@@ -268,9 +318,18 @@ def test_physical_graph_win32_contract_and_guards(tmp_path, monkeypatch):
     plain.write_text("x", encoding="utf-8")
 
     monkeypatch.setattr(charoite_paths.sys, "platform", "win32")
+    strict_flags: list[bool] = []
+    real_realpath = os.path.realpath
+
+    def spy_realpath(path, *, strict=False):
+        strict_flags.append(bool(strict))
+        return real_realpath(path, strict=strict)
+
+    monkeypatch.setattr(charoite_paths.os.path, "realpath", spy_realpath)
     rep, ident = charoite_paths.physical_graph(graph)
     st = graph.stat()
-    assert rep == pathlib.Path(os.path.realpath(graph, strict=True))
+    assert strict_flags == [True]
+    assert rep == pathlib.Path(real_realpath(graph, strict=True))
     assert ident == (st.st_dev, st.st_ino)
 
     with pytest.raises(NotADirectoryError):
@@ -311,11 +370,20 @@ def test_secret_permission_warning_skipped_on_win32_and_emitted_on_posix(tmp_pat
     if os.name != "nt":
         monkeypatch.setattr(cloud.sys, "platform", "linux")
         monkeypatch.setattr(llm.sys, "platform", "linux")
+        printed_flush: list[bool] = []
+        orig_print = print
+
+        def spy_print(*args, **kwargs):
+            printed_flush.append(bool(kwargs.get("flush")))
+            return orig_print(*args, **kwargs)
+
+        monkeypatch.setattr("builtins.print", spy_print)
         assert cloud.read_secret(key_file) == "secret-token-value"
         assert llm.cloud_key({"llm": {"cloud_key_file": str(key_file)}}) == "secret-token-value"
         err = capsys.readouterr().err
         assert "cloud:" in err and "chmod 600" in err
         assert "llm:" in err
+        assert printed_flush == [True, True]
 
 
 # --- charoite_paths: background_popen_args, replace_file, flush_file --------
