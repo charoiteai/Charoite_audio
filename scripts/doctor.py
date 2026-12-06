@@ -479,6 +479,10 @@ def tinfoil_pins(pyproject: pathlib.Path | None = None) -> dict[str, str]:
     if not isinstance(specs, list) or not specs:
         raise ValueError("в pyproject.toml нет [project.optional-dependencies].tinfoil")
     name_rx = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
+    # Строгий allowlist PEP 440 (без wildcard `.*` и мусорных строк вроде «нет»)
+    ver_rx = re.compile(
+        r"^(?:\d+!)?\d+(?:\.\d+)*(?:(?:a|b|rc)\d+)?(?:\.post\d+)?(?:\.dev\d+)?(?:\+[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*)?$"
+    )
     pins: dict[str, str] = {}
     for raw in specs:
         if not isinstance(raw, str):
@@ -487,8 +491,7 @@ def tinfoil_pins(pyproject: pathlib.Path | None = None) -> dict[str, str]:
             raise ValueError(f"маркеры среды в extra tinfoil не поддерживаются: {raw!r}")
         name_raw, sep, version = raw.strip().partition("==")
         name_raw, version = name_raw.strip(), version.strip()
-        if (not sep or not name_rx.match(name_raw) or not version
-                or any(c in ",<>!=~*" or c.isspace() for c in version)):
+        if not sep or not name_rx.match(name_raw) or not ver_rx.match(version):
             raise ValueError(f"extra tinfoil требует точного ==: {raw!r}")
         name = re.sub(r"[-_.]+", "-", name_raw).lower()
         if name in pins:
@@ -544,7 +547,8 @@ def check_night_provider(cfg: dict) -> None:
         try:
             have = metadata.version(pkg)
         except metadata.PackageNotFoundError:
-            have = "нет"
+            wrong.append(f"{pkg} нет (нужно {want})")
+            continue
         if have != want:
             wrong.append(f"{pkg} {have} (нужно {want})")
     if wrong:

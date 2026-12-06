@@ -1533,6 +1533,8 @@ def test_doctor_tinfoil_pins_rejects_unpinned_or_malformed(tmp_path, monkeypatch
         ("range.toml", '[project.optional-dependencies]\ntinfoil = ["sigstore>=4.6.0"]\n', "точного =="),
         ("compound.toml", '[project.optional-dependencies]\ntinfoil = ["sigstore>=4.5,==4.6.0"]\n', "точного =="),
         ("wildcard.toml", '[project.optional-dependencies]\ntinfoil = ["tinfoil==0.15.*"]\n', "точного =="),
+        ("garbage.toml", '[project.optional-dependencies]\ntinfoil = ["tinfoil==garbage"]\n', "точного =="),
+        ("sentinel.toml", '[project.optional-dependencies]\ntinfoil = ["tinfoil==нет"]\n', "точного =="),
         ("extras.toml", '[project.optional-dependencies]\ntinfoil = ["tinfoil[cli]==0.15.0"]\n', "точного =="),
         ("marker.toml", '[project.optional-dependencies]\ntinfoil = ["tinfoil==0.15.0; python_version>=\'3.11\'"]\n', "маркеры"),
         ("dup.toml", '[project.optional-dependencies]\ntinfoil = ["tinfoil_ehbp==0.7.0", "tinfoil-ehbp==0.7.0"]\n', "дубль"),
