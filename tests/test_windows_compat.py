@@ -205,6 +205,7 @@ def test_model_lease_win32_progress_keeps_same_locked_handle(tmp_path, monkeypat
         lease_path = lease.path
         data = json.loads(lease_path.read_text(encoding="utf-8"))
         assert data["deadline"] > first_deadline
+    assert first_handle.closed
     assert not lease_path.exists()
 
 
@@ -238,8 +239,9 @@ def test_win_fcntl_lockfileex_contract():
 
     wf.flock(5, wf.LOCK_EX | wf.LOCK_NB)
     assert calls[-1][0] == "lock" and calls[-1][1][0] == 105 and calls[-1][1][1] == 3
+    assert calls[-1][1][2:5] == (0, 1, 0)
     wf.flock(5, wf.LOCK_SH)
-    assert calls[-1][1][1] == 0
+    assert calls[-1][1][1] == 0 and calls[-1][1][2:5] == (0, 1, 0)
 
     for code in (33, 997):
         state["lock_ok"], state["err"] = False, code
@@ -291,12 +293,12 @@ def test_physical_graph_win32_contract_and_guards(tmp_path, monkeypatch):
         def __call__(self, handle, buf, size, flags):
             idx = len(final_calls)
             final_calls.append(size)
+            val = cfg["paths"][min(idx, len(cfg["paths"]) - 1)]
+            buf.value = val
             if idx == 0 and cfg["first_n"] is not None:
                 return cfg["first_n"]
             if idx >= 1 and cfg["second_n"] is not None:
                 return cfg["second_n"]
-            val = cfg["paths"][min(idx, len(cfg["paths"]) - 1)]
-            buf.value = val
             return len(val)
 
     class _Close:
@@ -354,13 +356,14 @@ def test_physical_graph_win32_contract_and_guards(tmp_path, monkeypatch):
             graph, _kernel32=fake_k32, _msvcrt=fake_msvcrt, _get_last_error=lambda: 5)
     cfg["st_mode"] = real_st.st_mode
 
-    # 6. Отказ GetFinalPathNameByHandleW (n == 0 и повторное переполнение n >= len(buf))
+    # 6. Отказ GetFinalPathNameByHandleW (n == 0 и повторное переполнение n == len(buf))
     for f_n, s_n in ((0, None), (4096, 4097)):
         final_calls.clear()
         cfg["first_n"], cfg["second_n"] = f_n, s_n
-        with pytest.raises(OSError):
+        with pytest.raises(OSError) as exc:
             charoite_paths._physical_graph_win32(
                 graph, _kernel32=fake_k32, _msvcrt=fake_msvcrt, _get_last_error=lambda: 5)
+        assert getattr(exc.value, "winerror", None) == 5 or exc.value.errno == 5
     cfg["first_n"], cfg["second_n"] = None, None
 
     # 7. Префикс \\?\UNC\ → \\... и неабсолютный путь → OSError
@@ -371,12 +374,14 @@ def test_physical_graph_win32_contract_and_guards(tmp_path, monkeypatch):
 
     cfg["paths"] = [f"\\\\?\\UNC\\{str(graph).lstrip('/')}"]
     orig_stat = pathlib.Path.stat
+    orig_is_abs = pathlib.Path.is_absolute
     monkeypatch.setattr(pathlib.Path, "stat", lambda self, *a, **kw: fake_fstat(0))
     monkeypatch.setattr(pathlib.Path, "is_absolute", lambda self: str(self).startswith("\\\\") or str(self).startswith("/"))
     rep_unc, _ = charoite_paths._physical_graph_win32(
         graph, _kernel32=fake_k32, _msvcrt=fake_msvcrt, _get_last_error=lambda: 5)
     assert str(rep_unc).startswith("\\\\") and "UNC" not in str(rep_unc)
     monkeypatch.setattr(pathlib.Path, "stat", orig_stat)
+    monkeypatch.setattr(pathlib.Path, "is_absolute", orig_is_abs)
 
     # 8. Расхождение identity → OSError
     cfg["paths"] = [f"\\\\?\\{graph}"]
