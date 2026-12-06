@@ -529,70 +529,20 @@ def _graph_backups_resolved(graph: pathlib.Path, kind: str = "cloud_backup",
     return base / kind
 
 
-def _physical_graph_win32(graph: pathlib.Path, *, _kernel32=None, _msvcrt=None,
-                          _get_last_error=None) -> tuple[pathlib.Path, tuple[int, int]]:
-    """Windows-ветка physical_graph: хэндл каталога, финальный путь и (st_dev, st_ino)."""
-    import ctypes
+def _physical_graph_win32(graph: pathlib.Path) -> tuple[pathlib.Path, tuple[int, int]]:
+    """Windows-ветка physical_graph: stdlib realpath(strict=True) + проверка (st_dev, st_ino)."""
     import stat
 
-    if _msvcrt is None:
-        import msvcrt as _msvcrt  # type: ignore[no-redef]
-    kernel32 = _kernel32 or ctypes.WinDLL("kernel32", use_last_error=True)
-    get_last_error = _get_last_error or ctypes.get_last_error
-    win_error = getattr(ctypes, "WinError", lambda code: OSError(code, f"WinError {code}"))
-
-    create_file = kernel32.CreateFileW
-    create_file.argtypes = [
-        ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
-        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
-    ]
-    create_file.restype = ctypes.c_void_p
-    get_final = kernel32.GetFinalPathNameByHandleW
-    get_final.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32]
-    get_final.restype = ctypes.c_uint32
-    close_handle = kernel32.CloseHandle
-    close_handle.argtypes = [ctypes.c_void_p]
-    close_handle.restype = ctypes.c_int
-
-    invalid = ctypes.c_void_p(-1).value
-    handle = create_file(str(graph), 0, 7, None, 3, 0x02000000, None)
-    if not handle or handle == invalid:
-        raise win_error(get_last_error())
-    fd: int | None = None
-    try:
-        # open_osfhandle передаёт владение handle в CRT fd; os.fstat(fd) использует
-        # тот же WinAPI FileIdInfo, что и pathlib.Path.stat() в CPython 3.12+.
-        fd = _msvcrt.open_osfhandle(handle, os.O_RDONLY)
-        seen = os.fstat(fd)
-        if not stat.S_ISDIR(seen.st_mode):
-            raise NotADirectoryError(errno.ENOTDIR, "Not a directory", str(graph))
-        buf = ctypes.create_unicode_buffer(4096)
-        n = get_final(handle, buf, len(buf), 0)
-        if n >= len(buf):
-            buf = ctypes.create_unicode_buffer(n + 1)
-            n = get_final(handle, buf, len(buf), 0)
-        if n == 0 or n >= len(buf):
-            raise win_error(get_last_error())
-        raw_path = buf.value
-        if raw_path.startswith("\\\\?\\UNC\\"):
-            raw_path = "\\\\" + raw_path[8:]
-        elif raw_path.startswith("\\\\?\\"):
-            raw_path = raw_path[4:]
-        representative = pathlib.Path(raw_path)
-        estale = getattr(errno, "ESTALE", errno.EINVAL)
-        if not representative.is_absolute():
-            raise OSError(estale, "physical graph path is not absolute", str(graph))
-        identity = (seen.st_dev, seen.st_ino)
-        for candidate in (graph, representative):
-            current = candidate.stat()
-            if (current.st_dev, current.st_ino) != identity:
-                raise OSError(estale, "graph identity changed", str(graph))
-        return representative, identity
-    finally:
-        if fd is not None:
-            os.close(fd)
-        else:
-            close_handle(handle)
+    seen = graph.stat()
+    if not stat.S_ISDIR(seen.st_mode):
+        raise NotADirectoryError(errno.ENOTDIR, "Not a directory", str(graph))
+    representative = pathlib.Path(os.path.realpath(graph, strict=True))
+    identity = (seen.st_dev, seen.st_ino)
+    for candidate in (graph, representative):
+        current = candidate.stat()
+        if (current.st_dev, current.st_ino) != identity:
+            raise OSError(getattr(errno, "ESTALE", errno.EINVAL), "graph identity changed", str(graph))
+    return representative, identity
 
 
 def physical_graph(graph: pathlib.Path) -> tuple[pathlib.Path, tuple[int, int]]:

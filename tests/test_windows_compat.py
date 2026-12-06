@@ -261,146 +261,38 @@ def test_win_fcntl_lockfileex_contract():
 
 
 def test_physical_graph_win32_contract_and_guards(tmp_path, monkeypatch):
-    """Покрывает все ветки _physical_graph_win32 (CreateFileW, буфер, UNC/\\?\\, identity)."""
-    import ctypes
-    import stat as stat_mod
-
+    """Покрывает все ветки _physical_graph_win32 на любой ОС."""
     graph = tmp_path / "g"
     graph.mkdir()
-    real_st = graph.stat()
-
-    created_args: list[tuple] = []
-    closed_handles: list[int] = []
-    closed_fds: list[int] = []
-    cfg = {
-        "handle": 42,
-        "err": 5,
-        "st_mode": real_st.st_mode,
-        "st_dev": real_st.st_dev,
-        "st_ino": real_st.st_ino,
-        "paths": [f"\\\\?\\{graph}"],
-        "first_n": None,
-        "second_n": None,
-    }
-    final_calls: list[int] = []
-
-    class _Create:
-        def __call__(self, *args):
-            created_args.append(args)
-            return cfg["handle"]
-
-    class _GetFinal:
-        def __call__(self, handle, buf, size, flags):
-            idx = len(final_calls)
-            final_calls.append(size)
-            val = cfg["paths"][min(idx, len(cfg["paths"]) - 1)]
-            buf.value = val
-            if idx == 0 and cfg["first_n"] is not None:
-                return cfg["first_n"]
-            if idx >= 1 and cfg["second_n"] is not None:
-                return cfg["second_n"]
-            return len(val)
-
-    class _Close:
-        def __call__(self, h):
-            closed_handles.append(h)
-            return 1
-
-    fake_k32 = type("_K", (), {
-        "CreateFileW": _Create(),
-        "GetFinalPathNameByHandleW": _GetFinal(),
-        "CloseHandle": _Close(),
-    })()
-    fake_msvcrt = type("_M", (), {"open_osfhandle": staticmethod(lambda h, fl: 777)})()
-
-    def fake_fstat(fd):
-        return type("_St", (), {"st_mode": cfg["st_mode"], "st_dev": cfg["st_dev"], "st_ino": cfg["st_ino"]})()
-
-    monkeypatch.setattr(charoite_paths.os, "fstat", fake_fstat)
-    monkeypatch.setattr(charoite_paths.os, "close", closed_fds.append)
-
-    # 1. Штатный случай \\?\<path> + сверка аргументов CreateFileW и os.close(fd)
-    rep, ident = charoite_paths._physical_graph_win32(
-        graph, _kernel32=fake_k32, _msvcrt=fake_msvcrt, _get_last_error=lambda: cfg["err"])
-    assert rep == graph and ident == (real_st.st_dev, real_st.st_ino)
-    assert created_args[-1] == (str(graph), 0, 7, None, 3, 0x02000000, None)
-    assert final_calls == [4096] and closed_fds == [777] and closed_handles == []
-
-    # 2. Перевыделение буфера при n == 4096 → 4097
-    final_calls.clear()
-    cfg["first_n"] = 4096
-    rep2, _ = charoite_paths._physical_graph_win32(
-        graph, _kernel32=fake_k32, _msvcrt=fake_msvcrt, _get_last_error=lambda: cfg["err"])
-    assert rep2 == graph and final_calls == [4096, 4097]
-    cfg["first_n"] = None
-
-    # 3. Отказ при handle == 0 и handle == INVALID_HANDLE_VALUE
-    for bad_h in (0, ctypes.c_void_p(-1).value):
-        cfg["handle"] = bad_h
-        with pytest.raises(OSError):
-            charoite_paths._physical_graph_win32(
-                graph, _kernel32=fake_k32, _msvcrt=fake_msvcrt, _get_last_error=lambda: 5)
-    cfg["handle"] = 42
-
-    # 4. Отказ open_osfhandle закрывает raw handle через CloseHandle
-    bad_msvcrt = type("_BM", (), {"open_osfhandle": staticmethod(lambda h, fl: (_ for _ in ()).throw(OSError("bad")))})()
-    with pytest.raises(OSError):
-        charoite_paths._physical_graph_win32(
-            graph, _kernel32=fake_k32, _msvcrt=bad_msvcrt, _get_last_error=lambda: 5)
-    assert closed_handles == [42]
-
-    # 5. Не каталог → NotADirectoryError
-    cfg["st_mode"] = stat_mod.S_IFREG | 0o600
-    with pytest.raises(NotADirectoryError):
-        charoite_paths._physical_graph_win32(
-            graph, _kernel32=fake_k32, _msvcrt=fake_msvcrt, _get_last_error=lambda: 5)
-    cfg["st_mode"] = real_st.st_mode
-
-    # 6. Отказ GetFinalPathNameByHandleW (n == 0 и повторное переполнение n == len(buf))
-    for f_n, s_n in ((0, None), (4096, 4097)):
-        final_calls.clear()
-        cfg["first_n"], cfg["second_n"] = f_n, s_n
-        with pytest.raises(OSError) as exc:
-            charoite_paths._physical_graph_win32(
-                graph, _kernel32=fake_k32, _msvcrt=fake_msvcrt, _get_last_error=lambda: 5)
-        assert getattr(exc.value, "winerror", None) == 5 or exc.value.errno == 5
-    cfg["first_n"], cfg["second_n"] = None, None
-
-    # 7. Префикс \\?\UNC\ → \\... и неабсолютный путь → OSError
-    cfg["paths"] = ["relative/path"]
-    with pytest.raises(OSError, match="not absolute"):
-        charoite_paths._physical_graph_win32(
-            graph, _kernel32=fake_k32, _msvcrt=fake_msvcrt, _get_last_error=lambda: 5)
-
-    cfg["paths"] = [f"\\\\?\\UNC\\{str(graph).lstrip('/')}"]
-    orig_stat = pathlib.Path.stat
-    orig_is_abs = pathlib.Path.is_absolute
-    monkeypatch.setattr(pathlib.Path, "stat", lambda self, *a, **kw: fake_fstat(0))
-    monkeypatch.setattr(pathlib.Path, "is_absolute", lambda self: str(self).startswith("\\\\") or str(self).startswith("/"))
-    rep_unc, _ = charoite_paths._physical_graph_win32(
-        graph, _kernel32=fake_k32, _msvcrt=fake_msvcrt, _get_last_error=lambda: 5)
-    assert str(rep_unc).startswith("\\\\") and "UNC" not in str(rep_unc)
-    monkeypatch.setattr(pathlib.Path, "stat", orig_stat)
-    monkeypatch.setattr(pathlib.Path, "is_absolute", orig_is_abs)
-
-    # 8. Расхождение identity → OSError
-    cfg["paths"] = [f"\\\\?\\{graph}"]
-    cfg["st_ino"] = real_st.st_ino + 1
-    with pytest.raises(OSError, match="identity changed"):
-        charoite_paths._physical_graph_win32(
-            graph, _kernel32=fake_k32, _msvcrt=fake_msvcrt, _get_last_error=lambda: 5)
-
-    # 9. Проверка use_last_error=True при дефолтном WinDLL и возврата из physical_graph на win32
-    cfg["st_ino"] = real_st.st_ino
-    dll_calls: list[tuple] = []
-    monkeypatch.setattr(ctypes, "WinDLL", lambda name, **kw: (dll_calls.append((name, kw)) or fake_k32), raising=False)
-    rep_def, _ = charoite_paths._physical_graph_win32(
-        graph, _msvcrt=fake_msvcrt, _get_last_error=lambda: 5)
-    assert rep_def == graph and dll_calls == [("kernel32", {"use_last_error": True})]
+    plain = tmp_path / "f.txt"
+    plain.write_text("x", encoding="utf-8")
 
     monkeypatch.setattr(charoite_paths.sys, "platform", "win32")
-    monkeypatch.setattr(charoite_paths, "_physical_graph_win32", lambda g: (g, (11, 22)))
-    assert charoite_paths.physical_graph(graph) == (graph, (11, 22))
+    rep, ident = charoite_paths.physical_graph(graph)
+    st = graph.stat()
+    assert rep == pathlib.Path(os.path.realpath(graph, strict=True))
+    assert ident == (st.st_dev, st.st_ino)
+
+    with pytest.raises(NotADirectoryError):
+        charoite_paths.physical_graph(plain)
+
+    with pytest.raises(FileNotFoundError):
+        charoite_paths.physical_graph(tmp_path / "missing")
+
+    # Имитация подмены каталога между первым stat и проверкой кандидатов
+    real_stat = pathlib.Path.stat
+    calls = {"n": 0}
+
+    def drifting_stat(self, *a, **kw):
+        res = real_stat(self, *a, **kw)
+        calls["n"] += 1
+        if calls["n"] >= 2 and self == rep:
+            return type("_S", (), {"st_mode": res.st_mode, "st_dev": res.st_dev, "st_ino": res.st_ino + 1})()
+        return res
+
+    monkeypatch.setattr(pathlib.Path, "stat", drifting_stat)
+    with pytest.raises(OSError, match="identity changed"):
+        charoite_paths.physical_graph(graph)
 
 
 # --- cloud.read_secret и llm.cloud_key: без ложного chmod 600 на win32 ------
