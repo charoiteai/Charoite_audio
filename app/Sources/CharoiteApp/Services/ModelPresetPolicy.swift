@@ -23,9 +23,9 @@ struct ModelPreset: Identifiable, Equatable {
     let smallModel: String
     /// С какого объёма памяти этот набор рекомендуется, ГБ.
     ///
-    /// Это порог выбора, а не вес связки: «Полный» просит 24 ГБ моделями
-    /// (20.4 + 3.2) и формально влезает в 48, но рекомендуется с 64 —
-    /// с запасом на STT, эмбеддер, систему и браузер.
+    /// Это порог выбора, а не вес связки: «Полный» просит ~28 ГБ моделями в
+    /// памяти (24 ГБ GPU + 4 ГБ лёгкая, 35 ГБ на диске) и формально влезает в
+    /// 48, но рекомендуется с 64 — с запасом на STT, эмбеддер, систему и браузер.
     let needsGB: Int
     /// Собирать ли граф знаний после встречи.
     ///
@@ -85,7 +85,8 @@ enum ModelPresetPolicy {
 
     /// Все варианты, от тяжёлого к лёгкому.
     ///
-    /// Цифры памяти — из манифестов Ollama (19.08), а не на глаз:
+    /// Цифры памяти — из манифестов Ollama и замеров (19.08; qwen4 — 04.12):
+    /// qwen4:35b-a3b ~24 ГБ GPU (35 ГБ диск, MLX nvfp4, Ollama 0.40.21+),
     /// qwen3.6:35b-mlx 20.4 ГБ, qwen3.8:27b-mlx 16.9, gemma4:12b 7.0,
     /// gemma4:latest (он же e4b) 8.9, qwen3.5:4b 3.2, qwen3.5:2b 2.6.
     /// К связке добавлен запас на систему, STT (~1 ГБ), диаризацию (~0.5) и
@@ -110,15 +111,15 @@ enum ModelPresetPolicy {
         ModelPreset(
             id: "full",
             title: L.t("Полный", "Full", "完整"),
-            model: "qwen3.6:35b-mlx",
+            model: "qwen4:35b-a3b",
             smallModel: "qwen3.5:4b",
             needsGB: 64,
             graph: true, dejaVu: true,
-            // Умолчание второго прохода живёт в демоне (`install_profile.graph_second_pass_enabled`,
-            // №822): пресет ключ не пишет, заметка только называет цену.
-            note: L.t("Наш рабочий набор: 42 решения и 39 ядер на встречу, медиана разбора 57 с. На русских встречах с этой моделью на Ollama по умолчанию идёт второй проход разбора, если он не выключен в config.yaml: больше решений, +2–2,5 мин на встречу.",
-                      "Our working set: 42 decisions and 39 cores per meeting, 57 s median. On Russian-language meetings this model on Ollama runs a second extraction pass by default unless it is turned off in config.yaml: more decisions, +2–2.5 min per meeting.",
-                      "我们的日常配置：每场会议 42 条决定、39 个核心，解析中位数 57 秒。俄语会议上该模型（Ollama）默认进行第二轮解析（除非在 config.yaml 中关闭）：决定更多，每场会议多 2–2.5 分钟。")),
+            // На qwen4 второй проход не нужен и выключен по умолчанию
+            // (`install_profile.graph_second_pass_enabled` включает его только для qwen3.6:35b-mlx).
+            note: L.t("Наш рабочий набор (Ollama 0.40.21+): MLX nvfp4 (~24 ГБ GPU, 35 ГБ диск), +19% решений и 100% проверяемых цитат против qwen3.6 без второго прохода.",
+                      "Our working set (Ollama 0.40.21+): MLX nvfp4 (~24 GB GPU, 35 GB disk), +19% decisions and 100% verifiable quotes vs qwen3.6 in a single pass.",
+                      "我们的日常配置（Ollama 0.40.21+）：MLX nvfp4（约 24 GB 显存、35 GB 磁盘），单轮解析比 qwen3.6 多 19% 决定且引文 100% 可核验。")),
         ModelPreset(
             id: "precise",
             title: L.t("Точный", "Precise", "精确"),
@@ -164,6 +165,25 @@ enum ModelPresetPolicy {
                       "空间紧张：一个模型兼顾两种角色，图谱可用，语义记忆关闭。")),
     ]
 
+    /// Уникальные модели текущих пресетов в порядке от тяжёлых к лёгким —
+    /// единый источник для фолбэк-списка пикера чата до ответа `/api/tags`.
+    static var defaultChatModels: [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for preset in all {
+            for name in preset.models where seen.insert(name).inserted {
+                result.append(name)
+            }
+        }
+        return result
+    }
+
+    /// Тяжёлые основные модели пресетов (32 ГБ+): во время встречи чат уводит
+    /// с них на `small_model`, чтобы не вставать в очередь Ollama.
+    static var heavyModels: Set<String> {
+        Set(all.filter { $0.needsGB >= 32 }.map(\.model))
+    }
+
     /// Память машины в гигабайтах.
     static var machineMemoryGB: Int {
         Int(ProcessInfo.processInfo.physicalMemory / 1_073_741_824)
@@ -176,7 +196,7 @@ enum ModelPresetPolicy {
     /// браузером и созвоном он уйдёт в своп, и человек решит, что продукт
     /// медленный, а не что модель не по машине.
     static func recommended(forGB memory: Int) -> ModelPreset {
-        if memory >= 64 { return all[0] }   // «Полный»: 35B просит ~21 ГБ весов
+        if memory >= 64 { return all[0] }   // «Полный»: qwen4:35b-a3b просит ~24 ГБ в GPU (35 ГБ на диске)
         if memory >= 32 { return all[1] }   // «Точный»: 27B, ~17 ГБ
         if memory >= 16 { return all[2] }   // «Сбалансированный»: та же 4B + семантическая память
         return all[3]                        // «Лёгкий»: одна 4B на обе роли

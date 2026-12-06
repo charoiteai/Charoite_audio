@@ -72,7 +72,7 @@ Semantic search adds `bge-m3` (~1.2 GB) — recommended at 16 GB+.
 | **8 GB** | `qwen3.5:4b` (3.2 GB) | same | yes | One model for both roles; core revision off — it pulls in `bge-m3`, which does not fit alongside |
 | **16 GB** | `qwen3.5:4b` (3.2 GB) | same | yes | The same model as on 8 GB plus semantic core revision (`bge-m3` fits) |
 | **32 GB** | `qwen3.8:27b-mlx` (16.9 GB) | `qwen3.5:4b` | yes | More accurate quotes (96%); extraction is three times slower, and it runs in the background |
-| **64 GB+** | `qwen3.6:35b-mlx` (20.4 GB) | `qwen3.5:4b` | yes | The working set: 42 decisions and 39 cores per meeting, 57 s median |
+| **64 GB+** | `qwen4:35b-a3b` (24 GB GPU / 35 GB disk) | `qwen3.5:4b` | yes | Working set (Ollama 0.40.21+): MLX nvfp4, +19% decisions and 100% verifiable quotes vs `qwen3.6:35b-mlx` in one pass |
 
 The numbers come from local benchmarks on three real meetings
 (`scripts/bench_extract.py`). `qwen3.5:4b` parsed all three meetings

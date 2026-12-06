@@ -31,7 +31,13 @@ a Russian ASR model by [Sber](https://github.com/salute-developers/GigaAM), MIT.
 Config alternatives (`stt.backend`): `whisper` (mlx, 100+ languages),
 `parakeet` (English, extremely fast) and `sensevoice` (Chinese, see below).
 
-## Main LLM: qwen3.6:35b-mlx (same MoE, MLX engine)
+## Main LLM: qwen4:35b-a3b (64 GB+ profile; predecessor: qwen3.6:35b-mlx)
+
+On 64 GB+ machines the Full profile uses `qwen4:35b-a3b` (Ollama 0.40.21+,
+MLX nvfp4, ~24 GB GPU / 35 GB disk; +19% decisions and 100% verifiable quotes
+vs `qwen3.6:35b-mlx` in a single pass, rollback tag: `qwen3.6:35b-mlx`).
+Historical single-pass and engine benchmarks below were run on its predecessor
+`qwen3.6:35b-mlx`:
 
 MoE: ~35B total, ~3B active parameters — 30B-class quality at small-model
 speed.
@@ -411,7 +417,7 @@ blow up RAM; only graph extraction after the meeting asks for 16384).
 | **8 GB** | `qwen3.5:4b` (3.2 GB) | same model | GigaAM | Transcript, theses, draft minutes, basic suggestions. One model serves both roles; no parallel Claude layer. The graph works — see the 19.08 benchmark below — but déjà vu and the core revision are off: both pull in `bge-m3`, another 1.2 GB next to the system. |
 | **16 GB** | `qwen3.5:4b` (3.2 GB) | same model | GigaAM | Full live loop: suggestions + theses + minutes in parallel, plus semantic memory (déjà vu and core revision: `bge-m3`, +1.2 GB). Same model as on 8 GB — in the benchmark it finds more than `gemma4:12b`, while 12b together with the embedder would hit 17–19 GB on a 16 GB machine. Recommended entry point. |
 | **32 GB** | `qwen3.8:27b-mlx` (16.9 GB) | `qwen3.5:4b` | GigaAM | More accurate quotes (96%) at the price of a three-times-slower extraction — which is background work and now yields to a live meeting. 35B is not here on purpose: 20.4 GB of weights plus STT, the embedder and the system is 27–30 GB out of 32, i.e. swap on the first long extraction. |
-| **64 GB+** | `qwen3.6:35b-mlx` (20.4 GB) | `qwen3.5:4b` | GigaAM | The working set: 42 decisions and 39 cores per meeting, 57 s median. Headroom for the optional cloud Claude layer, longer meetings, and offline transcript rebuild without eviction. |
+| **64 GB+** | `qwen4:35b-a3b` (24 GB GPU / 35 GB disk) | `qwen3.5:4b` | GigaAM | Working set (Ollama 0.40.21+): MLX nvfp4, +19% decisions and 100% verifiable quotes vs `qwen3.6:35b-mlx` in a single pass (second pass not needed). Headroom for longer meetings and offline rebuild without eviction; rollback: `qwen3.6:35b-mlx`. |
 
 Rules of thumb: below 8 GB, keep only STT locally. The `small_model` always
 runs next to the main one, so budget for both at once.

@@ -16,7 +16,7 @@ ollama pull qwen3.5:4b   # the set of the shipped config (8–16 GB)
 ```
 
 On 32 GB the main model becomes `qwen3.8:27b-mlx`, on 64 GB+
-`qwen3.6:35b-mlx` (`qwen3.5:4b` stays the light one) — the first-run wizard
+`qwen4:35b-a3b` (requires Ollama 0.40.21+, rollback: `qwen3.6:35b-mlx`; `qwen3.5:4b` stays the light one) — the first-run wizard
 picks the set for your memory and downloads it itself, see below.
 
 **Install one of the two: brew or Ollama.app — never both.** The app starts its

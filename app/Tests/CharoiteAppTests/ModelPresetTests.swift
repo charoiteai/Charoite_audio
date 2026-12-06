@@ -33,6 +33,8 @@ final class ModelPresetTests: XCTestCase {
     func testНа32ГбНеСамаяТяжёлаяМодель() {
         let preset = ModelPresetPolicy.recommended(forGB: 32)
         XCTAssertEqual(preset.id, "precise")
+        XCTAssertFalse(preset.models.contains("qwen4:35b-a3b"),
+                       "35B на 32 ГБ уходит в своп вместе с системой и STT")
         XCTAssertFalse(preset.models.contains("qwen3.6:35b-mlx"),
                        "35B на 32 ГБ уходит в своп вместе с системой и STT")
     }
@@ -78,7 +80,7 @@ final class ModelPresetTests: XCTestCase {
         // README, раздел «Какие модели под вашу RAM» — единственный источник
         // правды для этих пар; расхождение здесь человек увидит как тормоза.
         let expected = [
-            (64, "qwen3.6:35b-mlx", "qwen3.5:4b"),
+            (64, "qwen4:35b-a3b", "qwen3.5:4b"),
             (32, "qwen3.8:27b-mlx", "qwen3.5:4b"),
             (16, "qwen3.5:4b", "qwen3.5:4b"),
             (8, "qwen3.5:4b", "qwen3.5:4b"),   // «Light LLM: same model»
@@ -122,7 +124,7 @@ final class ModelPresetTests: XCTestCase {
             XCTAssertEqual(preset.thinkModel, preset.smallModel, preset.id)
         }
         XCTAssertEqual(ModelPresetPolicy.recommended(forGB: 64).thinkModel,
-                       "qwen3.6:35b-mlx", "на 64 ГБ тезисы могут идти на большой")
+                       "qwen4:35b-a3b", "на 64 ГБ тезисы могут идти на большой")
     }
 
     /// Эмбеддер bge-m3 поднимают два контура: живое дежавю и ночная ревизия
