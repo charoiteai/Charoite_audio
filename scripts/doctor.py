@@ -454,9 +454,50 @@ def check_deps() -> None:
         line(OK, "python-зависимости")
 
 
-#: Пакеты ночного провайдера Tinfoil и их версии — те, что закреплены в
-#: pyproject (extra `tinfoil`): аттестацию проверяет код SDK (№792).
-TINFOIL_PINS = {"tinfoil": "0.15.0", "sigstore": "4.5.1", "tinfoil-ehbp": "0.4.1"}
+def tinfoil_pins(pyproject: pathlib.Path | None = None) -> dict[str, str]:
+    """Закреплённые версии extra `tinfoil` из `pyproject.toml`.
+
+    Единственный источник истины — `pyproject.toml`: ручной словарь здесь
+    расходился с манифестом при обновлениях зависимостей (№1170).
+    Аттестацию проверяет код SDK (№792), поэтому допускается только точный `==`
+    без маркеров среды, extras и wildcard-версий.
+    """
+    import re
+    try:
+        import tomllib
+    except ModuleNotFoundError as e:
+        raise ValueError("нужен Python 3.11+ (модуль tomllib)") from e
+    path = pyproject if pyproject is not None else CODE / "pyproject.toml"
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    project = data.get("project")
+    if not isinstance(project, dict):
+        raise ValueError("в pyproject.toml некорректная таблица [project]")
+    opt = project.get("optional-dependencies")
+    if not isinstance(opt, dict):
+        raise ValueError("в pyproject.toml некорректная таблица [project.optional-dependencies]")
+    specs = opt.get("tinfoil")
+    if not isinstance(specs, list) or not specs:
+        raise ValueError("в pyproject.toml нет [project.optional-dependencies].tinfoil")
+    name_rx = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
+    # Строгий allowlist PEP 440 (без wildcard `.*` и мусорных строк вроде «нет»)
+    ver_rx = re.compile(
+        r"^(?:\d+!)?\d+(?:\.\d+)*(?:(?:a|b|rc)\d+)?(?:\.post\d+)?(?:\.dev\d+)?(?:\+[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*)?$"
+    )
+    pins: dict[str, str] = {}
+    for raw in specs:
+        if not isinstance(raw, str):
+            raise ValueError(f"некорректная запись в extra tinfoil: {raw!r}")
+        if ";" in raw:
+            raise ValueError(f"маркеры среды в extra tinfoil не поддерживаются: {raw!r}")
+        name_raw, sep, version = raw.strip().partition("==")
+        name_raw, version = name_raw.strip(), version.strip()
+        if not sep or not name_rx.match(name_raw) or not ver_rx.match(version):
+            raise ValueError(f"extra tinfoil требует точного ==: {raw!r}")
+        name = re.sub(r"[-_.]+", "-", name_raw).lower()
+        if name in pins:
+            raise ValueError(f"дубль пакета в extra tinfoil: {name}")
+        pins[name] = version
+    return pins
 
 
 def check_night_provider(cfg: dict) -> None:
@@ -495,12 +536,19 @@ def check_night_provider(cfg: dict) -> None:
             line(WARN, f"есть ключ Tinfoil ({key}), а ночной провайдер — {provider}",
                  "нужен Tinfoil — sufler.cloud_night_provider: tinfoil (проверьте имя ключа)")
         return
+    try:
+        pins = tinfoil_pins()
+    except (OSError, ValueError) as e:
+        line(FAIL, f"ночной провайдер tinfoil: не прочитаны версии из pyproject.toml ({e})",
+             "проверьте [project.optional-dependencies].tinfoil в pyproject.toml")
+        return
     wrong = []
-    for pkg, want in TINFOIL_PINS.items():
+    for pkg, want in pins.items():
         try:
             have = metadata.version(pkg)
         except metadata.PackageNotFoundError:
-            have = "нет"
+            wrong.append(f"{pkg} нет (нужно {want})")
+            continue
         if have != want:
             wrong.append(f"{pkg} {have} (нужно {want})")
     if wrong:
