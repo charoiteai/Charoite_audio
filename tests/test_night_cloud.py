@@ -1506,6 +1506,91 @@ def test_doctor_warns_about_a_key_without_the_provider(tmp_path, monkeypatch, ca
     assert "есть ключ Tinfoil" in out and "незнакомые" not in out
 
 
+def test_doctor_tinfoil_pins_match_pyproject(monkeypatch):
+    """Версии tinfoil в doctor.py читаются прямо из pyproject.toml без ручного дубля."""
+    import re
+    import tomllib
+    from packaging.requirements import Requirement
+    doctor = _doctor(monkeypatch)
+    pyproject = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
+    expected = {}
+    for raw in pyproject["project"]["optional-dependencies"]["tinfoil"]:
+        req = Requirement(raw)
+        specs = list(req.specifier)
+        assert len(specs) == 1 and specs[0].operator == "==" and req.marker is None and not req.extras
+        expected[re.sub(r"[-_.]+", "-", req.name).lower()] = specs[0].version
+    pins = doctor.tinfoil_pins()
+    assert pins == expected
+    assert {"tinfoil", "sigstore", "tinfoil-ehbp"} <= set(pins)
+
+
+def test_doctor_tinfoil_pins_rejects_unpinned_or_malformed(tmp_path, monkeypatch):
+    doctor = _doctor(monkeypatch)
+    with pytest.raises(OSError):
+        doctor.tinfoil_pins(tmp_path / "missing.toml")
+
+    bad_cases = [
+        ("range.toml", '[project.optional-dependencies]\ntinfoil = ["sigstore>=4.6.0"]\n', "точного =="),
+        ("compound.toml", '[project.optional-dependencies]\ntinfoil = ["sigstore>=4.5,==4.6.0"]\n', "точного =="),
+        ("wildcard.toml", '[project.optional-dependencies]\ntinfoil = ["tinfoil==0.15.*"]\n', "точного =="),
+        ("extras.toml", '[project.optional-dependencies]\ntinfoil = ["tinfoil[cli]==0.15.0"]\n', "точного =="),
+        ("marker.toml", '[project.optional-dependencies]\ntinfoil = ["tinfoil==0.15.0; python_version>=\'3.11\'"]\n', "маркеры"),
+        ("dup.toml", '[project.optional-dependencies]\ntinfoil = ["tinfoil_ehbp==0.7.0", "tinfoil-ehbp==0.7.0"]\n', "дубль"),
+        ("bad_table.toml", '[project]\noptional-dependencies = ["tinfoil==0.15.0"]\n', "некорректная таблица"),
+    ]
+    for filename, content, pattern in bad_cases:
+        p = tmp_path / filename
+        p.write_text(content, encoding="utf-8")
+        with pytest.raises(ValueError, match=pattern):
+            doctor.tinfoil_pins(p)
+
+
+def test_doctor_night_provider_checks_pins_from_pyproject_and_fails_closed(tmp_path, monkeypatch, capsys):
+    from importlib import metadata
+    doctor = _doctor(monkeypatch)
+    key = tmp_path / "tinfoil_key"
+    key.write_text("secret-key", encoding="utf-8")
+    cfg = {"sufler": {"cloud_night_provider": "tinfoil", "cloud_night_tinfoil_key_path": str(key)}}
+
+    # 1. Совпадение всех версий из pyproject.toml -> OK
+    pins = doctor.tinfoil_pins()
+    monkeypatch.setattr(metadata, "version", lambda pkg: pins[pkg])
+    doctor.check_night_provider(cfg)
+    out = capsys.readouterr().out
+    assert "пакеты и ключ на месте" in out and doctor.issues == 0
+
+    # 2. Несовпадение одной версии -> FAIL с точным именем и версиями
+    monkeypatch.setattr(metadata, "version", lambda pkg: "0.0.1" if pkg == "sigstore" else pins[pkg])
+    doctor.check_night_provider(cfg)
+    out = capsys.readouterr().out
+    assert f"sigstore 0.0.1 (нужно {pins['sigstore']})" in out and doctor.issues == 1
+
+    # 3. Отсутствующий пакет (PackageNotFoundError) -> FAIL «нет (нужно ...)»
+    def _missing_sigstore(pkg):
+        if pkg == "sigstore":
+            raise metadata.PackageNotFoundError(pkg)
+        return pins[pkg]
+    monkeypatch.setattr(doctor, "issues", 0)
+    monkeypatch.setattr(metadata, "version", _missing_sigstore)
+    doctor.check_night_provider(cfg)
+    out = capsys.readouterr().out
+    assert f"sigstore нет (нужно {pins['sigstore']})" in out and doctor.issues == 1
+
+    # 4. Отсутствующий pyproject.toml (OSError) -> fail-closed
+    monkeypatch.setattr(doctor, "issues", 0)
+    monkeypatch.setattr(doctor, "CODE", tmp_path)
+    doctor.check_night_provider(cfg)
+    out = capsys.readouterr().out
+    assert "не прочитаны версии из pyproject.toml" in out and doctor.issues == 1
+
+    # 5. Битый/не-словарный pyproject.toml (ValueError) -> fail-closed без AttributeError
+    (tmp_path / "pyproject.toml").write_text('[project]\noptional-dependencies = ["tinfoil==0.15.0"]\n', encoding="utf-8")
+    monkeypatch.setattr(doctor, "issues", 0)
+    doctor.check_night_provider(cfg)
+    out = capsys.readouterr().out
+    assert "не прочитаны версии из pyproject.toml" in out and doctor.issues == 1
+
+
 # ── мутанты CI #857: границы, запись состояния, ветка anthropic шага ядер ──
 
 class _Log:
