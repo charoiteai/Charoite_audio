@@ -117,6 +117,8 @@ New-Item -ItemType Directory -Force -Path $CodeDir | Out-Null
 Copy-Item -Recurse -Force (Join-Path $RepoRoot "src") (Join-Path $CodeDir "src")
 Copy-Item -Recurse -Force (Join-Path $RepoRoot "scripts") (Join-Path $CodeDir "scripts")
 Copy-Item -Recurse -Force (Join-Path $RepoRoot "config") (Join-Path $CodeDir "config")
+# Never stage private local config.yaml or config.yaml.* backups into the distributable bundle.
+Get-ChildItem -Path (Join-Path $CodeDir "config") -File -Filter "config.yaml*" -ErrorAction SilentlyContinue | Remove-Item -Force
 Copy-Item -Force (Join-Path $RepoRoot "pyproject.toml") (Join-Path $CodeDir "pyproject.toml")
 Copy-Item -Force $LockFile (Join-Path $CodeDir "requirements-runtime-windows.lock")
 # Strip any __pycache__ directories from staged code

@@ -13,11 +13,11 @@
       <h1>Charoite</h1>
       <span class="badge" id="state-label">Ожидание</span>
     </div>
-    <nav class="tabs" role="tablist">
-      <button class="tab active" data-tab="live">Запись</button>
-      <button class="tab" data-tab="meetings">Встречи и протокол</button>
-      <button class="tab" data-tab="search">Поиск по памяти</button>
-      <button class="tab" data-tab="settings">Настройки</button>
+    <nav class="tabs" role="tablist" aria-label="Разделы Charoite">
+      <button class="tab active" id="tabbtn-live" role="tab" aria-selected="true" aria-controls="tab-live" tabindex="0" data-tab="live">Запись</button>
+      <button class="tab" id="tabbtn-meetings" role="tab" aria-selected="false" aria-controls="tab-meetings" tabindex="-1" data-tab="meetings">Встречи и протокол</button>
+      <button class="tab" id="tabbtn-search" role="tab" aria-selected="false" aria-controls="tab-search" tabindex="-1" data-tab="search">Поиск по памяти</button>
+      <button class="tab" id="tabbtn-settings" role="tab" aria-selected="false" aria-controls="tab-settings" tabindex="-1" data-tab="settings">Настройки</button>
     </nav>
     <div class="actions">
       <button id="btn-start" class="primary">Начать запись</button>
@@ -27,7 +27,7 @@
 
   <main>
     <!-- Вкладка 1: Живая запись и транскрипт -->
-    <section class="tab-panel active" id="tab-live">
+    <section class="tab-panel active" id="tab-live" role="tabpanel" aria-labelledby="tabbtn-live">
       <div class="card">
         <div class="row-between">
           <h2>Живой транскрипт и подсказки</h2>
@@ -47,7 +47,7 @@
     </section>
 
     <!-- Вкладка 2: Встречи и протокол -->
-    <section class="tab-panel" id="tab-meetings">
+    <section class="tab-panel" id="tab-meetings" role="tabpanel" aria-labelledby="tabbtn-meetings">
       <div class="split">
         <div class="card sidebar-list">
           <div class="row-between">
@@ -74,7 +74,7 @@
     </section>
 
     <!-- Вкладка 3: Поиск по памяти -->
-    <section class="tab-panel" id="tab-search">
+    <section class="tab-panel" id="tab-search" role="tabpanel" aria-labelledby="tabbtn-search">
       <div class="card">
         <h2>Поиск по графу и стенограммам</h2>
         <div class="search-bar">
@@ -87,7 +87,7 @@
     </section>
 
     <!-- Вкладка 4: Настройки (LLM: Облако с маской / Ollama, пути, диагностика) -->
-    <section class="tab-panel" id="tab-settings">
+    <section class="tab-panel" id="tab-settings" role="tabpanel" aria-labelledby="tabbtn-settings">
       <div class="card">
         <h2>Модель и приватность (config.yaml)</h2>
         <p class="muted" id="cfg-path-label"></p>

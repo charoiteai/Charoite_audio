@@ -139,6 +139,9 @@ pub fn list_meetings(data_root: &Path, graph_dir: Option<&Path>) -> Vec<MeetingI
                 continue;
             }
             let (base, kind) = classify_transcript_stem(&stem);
+            if kind == "aux" {
+                continue;
+            }
             let item = grouped.entry(base.clone()).or_insert_with(|| MeetingItem {
                 id: base.clone(),
                 title: base.clone(),
@@ -211,6 +214,7 @@ fn extract_date_prefix(s: &str) -> String {
     String::new()
 }
 
+/// Classify transcript directory stems matching `src/meeting_stamp.py::AUX_SUFFIXES`.
 fn classify_transcript_stem(stem: &str) -> (String, &'static str) {
     for suffix in ["_minutes", "_минутки"] {
         if let Some(base) = stem.strip_suffix(suffix) {
@@ -220,6 +224,18 @@ fn classify_transcript_stem(stem: &str) -> (String, &'static str) {
     for suffix in ["_summary", "_саммари", "_разбор"] {
         if let Some(base) = stem.strip_suffix(suffix) {
             return (base.to_string(), "summary");
+        }
+    }
+    for suffix in [
+        "_hints",
+        "_live",
+        "_debrief",
+        "_ревизия_claude",
+        "_спикеры",
+        "_после_звонка",
+    ] {
+        if let Some(base) = stem.strip_suffix(suffix) {
+            return (base.to_string(), "aux");
         }
     }
     (stem.to_string(), "transcript")
@@ -607,6 +623,7 @@ mod tests {
         fs::write(tr.join("2026-12-07_09-00.md"), "Текст встречи\n").unwrap();
         fs::write(tr.join("2026-12-07_09-00.txt"), "Старый txt\n").unwrap();
         fs::write(tr.join("2026-12-07_09-00_minutes.md"), "## Решили\n- Да\n").unwrap();
+        fs::write(tr.join("2026-12-07_09-00_hints.md"), "Служебная подсказка\n").unwrap();
         // Multi-byte UTF-8 at byte index 9..11 must never panic extract_date_prefix.
         fs::write(tr.join("2026-01-1я.md"), "Кириллица в имени\n").unwrap();
 

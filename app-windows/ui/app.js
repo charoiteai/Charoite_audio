@@ -58,6 +58,7 @@ const btnDevices = document.getElementById("btn-devices");
 let selectedMeeting = null;
 let docReqSeq = 0;
 let searchReqSeq = 0;
+let settingsReqSeq = 0;
 
 function resetMeetingSelection() {
   selectedMeeting = null;
@@ -70,7 +71,10 @@ function resetMeetingSelection() {
 
 function switchTab(name, opts) {
   document.querySelectorAll(".tab").forEach((b) => {
-    b.classList.toggle("active", b.dataset.tab === name);
+    const active = b.dataset.tab === name;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-selected", active ? "true" : "false");
+    b.setAttribute("tabindex", active ? "0" : "-1");
   });
   document.querySelectorAll(".tab-panel").forEach((p) => {
     p.classList.toggle("active", p.id === `tab-${name}`);
@@ -79,8 +83,16 @@ function switchTab(name, opts) {
   if (name === "settings") loadSettings();
 }
 
-document.querySelectorAll(".tab").forEach((btn) => {
+const tabButtons = Array.from(document.querySelectorAll(".tab"));
+tabButtons.forEach((btn, idx) => {
   btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+  btn.addEventListener("keydown", (e) => {
+    if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+    e.preventDefault();
+    const nextIdx = (idx + (e.key === "ArrowRight" ? 1 : -1) + tabButtons.length) % tabButtons.length;
+    tabButtons[nextIdx].focus();
+    switchTab(tabButtons[nextIdx].dataset.tab);
+  });
 });
 
 function appendEvent(ev) {
@@ -326,12 +338,15 @@ function applySettingsToForm(cfg) {
 
 async function loadSettings() {
   if (!invoke) return false;
+  const seq = ++settingsReqSeq;
   try {
     const cfg = await invoke("load_settings");
+    if (seq !== settingsReqSeq) return false;
     applySettingsToForm(cfg);
     elSettingsMsg.textContent = "";
     return true;
   } catch (err) {
+    if (seq !== settingsReqSeq) return false;
     elSettingsMsg.textContent = String(err);
     return false;
   }
@@ -339,6 +354,7 @@ async function loadSettings() {
 
 btnSaveSettings.addEventListener("click", async () => {
   btnSaveSettings.disabled = true;
+  const seq = ++settingsReqSeq;
   elSettingsMsg.textContent = "Сохраняю...";
   try {
     const keyVal = inpCloudKey.value.trim();
@@ -357,9 +373,11 @@ btnSaveSettings.addEventListener("click", async () => {
         language: selLanguage.value,
       },
     });
+    if (seq !== settingsReqSeq) return;
     applySettingsToForm(saved);
     elSettingsMsg.textContent = "Настройки сохранены в config.yaml";
   } catch (err) {
+    if (seq !== settingsReqSeq) return;
     elSettingsMsg.textContent = String(err);
   } finally {
     btnSaveSettings.disabled = false;
@@ -368,6 +386,7 @@ btnSaveSettings.addEventListener("click", async () => {
 
 btnSavePaths.addEventListener("click", async () => {
   btnSavePaths.disabled = true;
+  ++settingsReqSeq;
   try {
     await invoke("save_paths", {
       paths: {

@@ -23,7 +23,7 @@ static CONFIG_IO_LOCK: Mutex<()> = Mutex::new(());
 
 const FORBIDDEN_KEY_EXTS: &[&str] = &[
     "py", "ps1", "bat", "cmd", "sh", "exe", "dll", "yaml", "yml", "json", "rs", "js", "html",
-    "toml", "lock",
+    "toml", "lock", "md", "txt", "log",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -249,8 +249,20 @@ fn read_yaml_root(data_root: &Path, code_root: &Path) -> io::Result<Value> {
         }
     }
 
-    // Minimal valid fallback matching src/llm.py required keys (`sufler.role`, `llm.model`).
+    // Minimal valid fallback matching src/daemon.py and src/llm.py required keys.
     let mut root = Mapping::new();
+    let mut audio = Mapping::new();
+    audio.insert(
+        Value::String("samplerate".to_string()),
+        Value::Number(16000.into()),
+    );
+    root.insert(Value::String("audio".to_string()), Value::Mapping(audio));
+
+    let mut stt = Mapping::new();
+    set_str(&mut stt, "backend", "gigaam");
+    set_str(&mut stt, "language", "ru");
+    root.insert(Value::String("stt".to_string()), Value::Mapping(stt));
+
     let mut llm = Mapping::new();
     set_str(&mut llm, "base_url", "http://localhost:11434");
     set_str(&mut llm, "model", "qwen3.5:4b");
@@ -266,6 +278,11 @@ fn read_yaml_root(data_root: &Path, code_root: &Path) -> io::Result<Value> {
     );
     set_str(&mut sufler, "language", "ru");
     root.insert(Value::String("sufler".to_string()), Value::Mapping(sufler));
+
+    let mut log = Mapping::new();
+    set_str(&mut log, "transcripts_dir", "transcripts");
+    set_str(&mut log, "recordings_dir", "recordings");
+    root.insert(Value::String("log".to_string()), Value::Mapping(log));
     Ok(Value::Mapping(root))
 }
 
@@ -314,7 +331,8 @@ pub fn load_config_settings(data_root: &Path, code_root: &Path) -> io::Result<Ap
     let engine = llm
         .and_then(|m| yaml_str(m, "engine"))
         .unwrap_or("ollama")
-        .trim();
+        .trim()
+        .to_ascii_lowercase();
     let sufler_cloud = sufler
         .and_then(|m| yaml_bool(m, "cloud_engine"))
         .unwrap_or(false);
@@ -458,7 +476,14 @@ pub fn save_config_settings(
     {
         let sufler = ensure_submap(root_map, "sufler");
         // Two-key cloud gate: both llm.engine == "cloud" and sufler.cloud_engine == true.
-        set_bool(sufler, "cloud_engine", mode == "cloud");
+        let is_cloud = mode == "cloud";
+        set_bool(sufler, "cloud_engine", is_cloud);
+        if !is_cloud {
+            // Advertised offline Ollama mode must also disable independent cloud gates.
+            set_bool(sufler, "cloud_live", false);
+            set_bool(sufler, "cloud_hints", false);
+            set_bool(sufler, "cloud_enrich", false);
+        }
         if !new_model.is_empty() {
             sync_companion_model(sufler, "think_model", prev_model.as_deref(), new_model);
             sync_companion_model(sufler, "markup_model", prev_model.as_deref(), new_model);
@@ -645,23 +670,45 @@ fn write_secret_file(path: &Path, secret: &str) -> io::Result<()> {
         tmp.as_file()
             .set_permissions(fs::Permissions::from_mode(0o600))?;
     }
+    #[cfg(windows)]
+    {
+        restrict_windows_acl(tmp.path())?;
+    }
     tmp.write_all(secret.as_bytes())?;
     tmp.write_all(b"\n")?;
     tmp.flush()?;
     persist_atomic(tmp, path)?;
-    #[cfg(windows)]
-    {
-        // Restrict ACL to current user when key lives outside %LOCALAPPDATA%.
-        if let Ok(user) = std::env::var("USERNAME") {
-            if !user.trim().is_empty() {
-                let grant = format!("{user}:(R,W)");
-                let mut cmd = std::process::Command::new("icacls");
-                cmd.arg(path)
-                    .args(["/inheritance:r", "/grant:r", &grant])
-                    .creation_flags(CREATE_NO_WINDOW);
-                let _ = cmd.output();
-            }
-        }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn restrict_windows_acl(path: &Path) -> io::Result<()> {
+    let user = std::env::var("USERNAME")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "USERNAME is unset; cannot restrict key file ACL",
+            )
+        })?;
+    let principal = match std::env::var("USERDOMAIN") {
+        Ok(dom) if !dom.trim().is_empty() => format!("{dom}\\{user}"),
+        _ => user,
+    };
+    let grant = format!("{principal}:(R,W)");
+    let mut cmd = std::process::Command::new("icacls");
+    cmd.arg(path)
+        .args(["/inheritance:r", "/grant:r", &grant])
+        .creation_flags(CREATE_NO_WINDOW);
+    let out = cmd.output()?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("icacls failed: {} {}", stderr.trim(), stdout.trim()),
+        ));
     }
     Ok(())
 }
@@ -780,6 +827,8 @@ mod tests {
         assert!(validate_secret_key_path(&data, "../escape").is_err());
         assert!(validate_secret_key_path(&data, "config/config.yaml").is_err());
         assert!(validate_secret_key_path(&data, "evil.py").is_err());
+        assert!(validate_secret_key_path(&data, "transcripts/llm_key.txt").is_err());
+        assert!(validate_secret_key_path(&data, "llm_key.md").is_err());
         assert!(validate_secret_key_path(&data, "llm_key").is_ok());
     }
 

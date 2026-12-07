@@ -117,6 +117,14 @@ fn snapshot_paths(shared: &Arc<Mutex<InnerState>>) -> RuntimePaths {
 
 fn current_graph_dir(paths: &RuntimePaths) -> Option<PathBuf> {
     let data = PathBuf::from(&paths.data_root);
+    // Match src/graphs.py precedence: CHAROITE_GRAPH_DIR -> SUFLER_GRAPH_DIR -> config.yaml.
+    for var in ["CHAROITE_GRAPH_DIR", "SUFLER_GRAPH_DIR"] {
+        if let Ok(val) = std::env::var(var) {
+            if let Some(resolved) = resolve_graph_dir(&data, &val) {
+                return Some(resolved);
+            }
+        }
+    }
     let code = PathBuf::from(&paths.code_root);
     let cfg = load_config_settings(&data, &code).ok()?;
     resolve_graph_dir(&data, &cfg.graph_dir)
@@ -176,13 +184,27 @@ async fn save_settings(
 ) -> Result<AppSettings, String> {
     let shared = Arc::clone(&state.0);
     tauri::async_runtime::spawn_blocking(move || {
-        let paths = snapshot_paths(&shared);
-        save_config_settings(
-            PathBuf::from(&paths.data_root).as_path(),
-            PathBuf::from(&paths.code_root).as_path(),
-            &update,
-        )
-        .map_err(|e| format!("Failed to save config.yaml: {e}"))
+        let (paths, active_recording) = {
+            let mut inner = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let active = inner.starting
+                || inner.capture.is_some()
+                || inner.daemon.as_mut().map(|d| d.is_running()).unwrap_or(false);
+            (inner.paths.clone(), active)
+        };
+        let data_p = PathBuf::from(&paths.data_root);
+        let code_p = PathBuf::from(&paths.code_root);
+        if active_recording {
+            if let Ok(cur) = load_config_settings(data_p.as_path(), code_p.as_path()) {
+                if cur.llm_mode != update.llm_mode.trim() {
+                    return Err(
+                        "Остановите текущую запись перед сменой режима LLM (локально/облако)"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        save_config_settings(data_p.as_path(), code_p.as_path(), &update)
+            .map_err(|e| format!("Failed to save config.yaml: {e}"))
     })
     .await
     .map_err(|e| format!("save_settings join error: {e}"))?
