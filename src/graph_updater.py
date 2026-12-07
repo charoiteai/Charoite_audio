@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import contextlib
-import fcntl
+from file_locks import fcntl
 import hashlib
 import json
 import os

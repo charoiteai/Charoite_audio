@@ -17,7 +17,6 @@
 """
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import live_sidecar
 import json
@@ -34,7 +33,7 @@ import time
 import typing
 import wave
 
-from charoite_paths import code_root, durable_replace, harden_umask, log_path, meeting_log, resolve_root
+from charoite_paths import background_popen_args, code_root, durable_replace, harden_umask, log_path, meeting_log, resolve_root
 
 
 def _root() -> pathlib.Path:
@@ -60,6 +59,7 @@ import privacy  # noqa: E402
 import owner_voice as owner_voice_rules  # noqa: E402
 import speech_gate  # noqa: E402
 import live_gate  # noqa: E402
+from file_locks import fcntl  # noqa: E402
 import file_locks  # noqa: E402
 import meeting_stamp  # noqa: E402
 import meeting_tail  # noqa: E402
@@ -2657,9 +2657,13 @@ def _spawn_retry(target: pathlib.Path) -> None:
         log(f"журнал повтора {name} не открылся ({type(e).__name__}: {e}) — повтор без журнала")
         out = subprocess.DEVNULL
     try:
+        cmd, popen_kw = background_popen_args(
+            [sys.executable, str(CODE / "src" / "rebuild_transcript.py"), str(target)]
+        )
         subprocess.Popen(
-            ["nice", "-n", "10", sys.executable, str(CODE / "src" / "rebuild_transcript.py"), str(target)],
-            start_new_session=True, env=env, stdout=out, stderr=subprocess.STDOUT,
+            cmd,
+            env=env, stdout=out, stderr=subprocess.STDOUT,
+            **popen_kw,
         )
     finally:
         if out is not subprocess.DEVNULL:

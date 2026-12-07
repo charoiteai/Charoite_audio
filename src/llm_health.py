@@ -423,7 +423,7 @@ def _restart_mlx(cfg: dict, log: Callable[[str], None], *, force: bool = False) 
             os.kill(pid, signal.SIGTERM)
             time.sleep(3)
             os.kill(pid, 0)          # ещё жив?
-            os.kill(pid, signal.SIGKILL)
+            os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
         except (OSError, ProcessLookupError):
             pass                     # умер сам — то, чего и добивались
     model = str((cfg.get("llm") or {}).get("mlx_model") or DEFAULT_MLX_MODEL)

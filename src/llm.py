@@ -538,15 +538,16 @@ def cloud_key(cfg: dict) -> str:
         key = path.read_text(encoding="utf-8").strip()
     except OSError:
         return ""
-    try:
-        mode = path.stat().st_mode & 0o077
-    except OSError:
-        mode = 0
-    if mode:
-        # Не отказ: ключ уже лежит на диске, и молчаливо не работать хуже.
-        # Но сказать вслух обязаны — доки обещают 600 (круг-1 DS, Minor).
-        print(f"llm: {path} доступен не только владельцу (chmod 600 рекомендуется)",
-              file=sys.stderr, flush=True)
+    if sys.platform != "win32":
+        try:
+            mode = path.stat().st_mode & 0o077
+        except OSError:
+            mode = 0
+        if mode:
+            # Не отказ: ключ уже лежит на диске, и молчаливо не работать хуже.
+            # Но сказать вслух обязаны — доки обещают 600 (круг-1 DS, Minor).
+            print(f"llm: {path} доступен не только владельцу (chmod 600 рекомендуется)",
+                  file=sys.stderr, flush=True)
     return key
 
 

@@ -399,7 +399,7 @@ def test_release_app_can_be_pointed_at_a_tag_by_hand():
 #: попытки (DeepSeek по PR #637). `mutation-verdict` цикла не имеет, но его потолок —
 #: тоже сумма шагов: без неё обрыв job прятал бы вердикт шардов (№441).
 #: `tests-macos` — тот же полный набор на macOS со своим циклом brew (№832).
-CEILED_JOBS = ("tests", "tests-macos", "mutation", "mutation-verdict")
+CEILED_JOBS = ("tests", "tests-macos", "tests-windows", "mutation", "mutation-verdict")
 
 
 def _retry_worst_s(run: str) -> int:

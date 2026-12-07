@@ -4,7 +4,7 @@ flock различает open file descriptions, поэтому конфликт
 воспроизводится двумя open() одного файла в одном процессе.
 """
 import errno
-import fcntl
+from file_locks import fcntl
 import pathlib
 import sys
 

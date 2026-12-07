@@ -80,6 +80,8 @@ import meeting_stamp  # noqa: E402
 from charoite_paths import (
     LOG_KINDS,
     MODELS_DIR,
+    background_cmd,
+    background_popen_kwargs,
     code_root,
     log_path,
     meeting_log,
@@ -839,12 +841,14 @@ def _rebuild_orphans_sequentially(lives: list[pathlib.Path]) -> None:
                 rlog = subprocess.DEVNULL
             try:
                 subprocess.run(
-                    ["nice", "-n", "10", sys.executable,
-                     str(CODE / "src" / "rebuild_transcript.py"), str(live)],
-                    start_new_session=True,
+                    background_cmd([
+                        sys.executable,
+                        str(CODE / "src" / "rebuild_transcript.py"), str(live),
+                    ]),
                     stdin=subprocess.DEVNULL,   # командный пайп приложения — не его дело
                     stdout=rlog, stderr=subprocess.STDOUT,
                     check=False,
+                    **background_popen_kwargs(),
                 )
             finally:
                 if rlog is not subprocess.DEVNULL:
@@ -4114,11 +4118,13 @@ def main():
             except Exception:  # noqa: BLE001 — статус вспомогателен; встречу всё равно обрабатываем
                 pass
             subprocess.Popen(
-                ["nice", "-n", "10", sys.executable,
-                 str(CODE / "src" / "rebuild_transcript.py"), str(tr.path)]
-                + debrief_args,
-                start_new_session=True, stdin=subprocess.DEVNULL,
+                background_cmd(
+                    [sys.executable, str(CODE / "src" / "rebuild_transcript.py"), str(tr.path)]
+                    + debrief_args
+                ),
+                stdin=subprocess.DEVNULL,
                 stdout=glog, stderr=subprocess.STDOUT,
+                **background_popen_kwargs(),
             )
             # Не константа «2-4 мин»: живые встречи считаются и по пять минут,
             # и по двадцать — обещание расходилось с правдой в разы, и человек
