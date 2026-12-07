@@ -7,9 +7,12 @@ use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+#[cfg(windows)]
+use std::time::Instant;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioDeviceInfo {
@@ -57,14 +60,49 @@ pub struct CaptureHandle {
     pub mode: String,
 }
 
+/// Compute how many zero bytes of mono `s16le` silence correspond to `elapsed`,
+/// clamped to `[0, max_ms]` to avoid huge spikes after sleep/suspend.
+pub fn silence_bytes_for_elapsed(sample_rate: u32, elapsed: Duration, max_ms: u64) -> usize {
+    let ms = (elapsed.as_millis() as u64).min(max_ms);
+    let samples = ((sample_rate as u64) * ms / 1000) as usize;
+    samples * 2
+}
+
 impl CaptureHandle {
-    /// Start a synthetic dual-channel stream (works on every OS for E2E tests).
-    pub fn start_synthetic(data_root: PathBuf, sample_rate: u32) -> io::Result<Self> {
+    /// Common worker spawner with guaranteed stop + join cleanup if startup
+    /// fails or times out (prevents detached threads and late manifest writes).
+    fn spawn_worker<F>(mode: &str, startup_timeout: Duration, body: F) -> io::Result<Self>
+    where
+        F: FnOnce(Arc<AtomicBool>, Sender<io::Result<StreamManifest>>) + Send + 'static,
+    {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop_flag);
         let (tx, rx) = std::sync::mpsc::channel::<io::Result<StreamManifest>>();
+        let worker = thread::spawn(move || body(stop_bg, tx));
 
-        let worker = thread::spawn(move || {
+        match rx.recv_timeout(startup_timeout) {
+            Ok(Ok(manifest)) => Ok(Self {
+                stop_flag,
+                worker: Some(worker),
+                manifest: Some(manifest),
+                mode: mode.to_string(),
+            }),
+            Ok(Err(err)) => {
+                stop_flag.store(true, Ordering::Relaxed);
+                let _ = worker.join();
+                Err(err)
+            }
+            Err(err) => {
+                stop_flag.store(true, Ordering::Relaxed);
+                let _ = worker.join();
+                Err(io::Error::new(io::ErrorKind::TimedOut, err.to_string()))
+            }
+        }
+    }
+
+    /// Start a synthetic dual-channel stream (works on every OS for E2E tests).
+    pub fn start_synthetic(data_root: PathBuf, sample_rate: u32) -> io::Result<Self> {
+        Self::spawn_worker("synthetic", Duration::from_secs(5), move |stop_bg, tx| {
             let mut session = match StreamSession::start(&data_root, sample_rate, Some(sample_rate))
             {
                 Ok(s) => s,
@@ -93,7 +131,7 @@ impl CaptureHandle {
                 if let Some(m) = session.mic.as_mut() {
                     let _ = m.write_pcm(&m_buf);
                 }
-                if !sent {
+                if !sent && !stop_bg.load(Ordering::Relaxed) {
                     let res = session.publish_manifest();
                     let ok = res.is_ok();
                     let _ = tx.send(res);
@@ -108,16 +146,6 @@ impl CaptureHandle {
             if let Some(m) = session.mic.as_mut() {
                 let _ = m.flush();
             }
-        });
-
-        let manifest = rx
-            .recv_timeout(Duration::from_secs(5))
-            .map_err(|e| io::Error::new(io::ErrorKind::TimedOut, e.to_string()))??;
-        Ok(Self {
-            stop_flag,
-            worker: Some(worker),
-            manifest: Some(manifest),
-            mode: "synthetic".to_string(),
         })
     }
 
@@ -253,6 +281,36 @@ struct OpenedWasapiStream {
 }
 
 #[cfg(windows)]
+impl OpenedWasapiStream {
+    /// Drain all queued WASAPI packets from the ring buffer so we never drop
+    /// frames under Windows default timer granularity (~15.6 ms). Propagates
+    /// real device errors (e.g. `AUDCLNT_E_DEVICE_INVALIDATED`) instead of
+    /// silently writing silence.
+    fn drain_mono(&self, q: &mut std::collections::VecDeque<u8>) -> io::Result<Option<Vec<u8>>> {
+        q.clear();
+        for _ in 0..64 {
+            let next_frames = self
+                .capture
+                .get_next_packet_size()
+                .map_err(|e| io::Error::other(format!("WASAPI get_next_packet_size: {e}")))?;
+            match next_frames {
+                Some(0) | None => break,
+                Some(_) => {
+                    self.capture
+                        .read_from_device_to_deque(q)
+                        .map_err(|e| io::Error::other(format!("WASAPI read packet: {e}")))?;
+                }
+            }
+        }
+        if q.is_empty() {
+            return Ok(None);
+        }
+        let raw: Vec<u8> = q.drain(..).collect();
+        Ok(Some(self.conversion.to_mono_s16le(&raw)))
+    }
+}
+
+#[cfg(windows)]
 fn open_wasapi_capture(
     dev: &wasapi::Device,
     target_rate: u32,
@@ -264,7 +322,8 @@ fn open_wasapi_capture(
         .get_iaudioclient()
         .map_err(|e| io::Error::other(format!("WASAPI audio client: {e}")))?;
     let (def_time, _) = client.get_device_period().unwrap_or((100_000, 100_000));
-    let buf_hns = def_time.max(200_000);
+    // 200 ms ring buffer (in 100 ns units) safely absorbs Windows timer jitter.
+    let buf_hns = def_time.max(2_000_000);
     let desired = WaveFormat::new(16, 16, SampleType::Int, target_rate as usize, 1, None);
     let auto_mode = StreamMode::PollingShared {
         autoconvert: true,
@@ -332,11 +391,7 @@ fn start_wasapi_win(data_root: PathBuf, sample_rate: u32) -> io::Result<CaptureH
     use std::collections::VecDeque;
     use wasapi::{initialize_mta, DeviceEnumerator, Direction};
 
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    let stop_bg = Arc::clone(&stop_flag);
-    let (tx, rx) = std::sync::mpsc::channel::<io::Result<StreamManifest>>();
-
-    let worker = thread::spawn(move || {
+    CaptureHandle::spawn_worker("wasapi", Duration::from_secs(5), move |stop_bg, tx| {
         let _ = initialize_mta();
         let enumerator = match DeviceEnumerator::new() {
             Ok(e) => e,
@@ -389,41 +444,81 @@ fn start_wasapi_win(data_root: PathBuf, sample_rate: u32) -> io::Result<CaptureH
 
         let mut sys_q: VecDeque<u8> = VecDeque::with_capacity(65536);
         let mut mic_q: VecDeque<u8> = VecDeque::with_capacity(65536);
-        // 20 ms of silence keeps TapStreamCapture alive when loopback is silent.
-        let sys_silence = vec![0u8; ((sys_stream.sample_rate as usize) * 20 / 1000).max(160) * 2];
-        let mic_silence = mic_stream
-            .as_ref()
-            .map(|m| vec![0u8; ((m.sample_rate as usize) * 20 / 1000).max(160) * 2]);
+        let mut last_sys_tick = Instant::now();
+        let mut last_mic_tick = Instant::now();
         let mut published = false;
 
         while !stop_bg.load(Ordering::Relaxed) {
-            let _ = sys_stream.capture.read_from_device_to_deque(&mut sys_q);
-            if sys_q.is_empty() {
-                if session.system.write_pcm(&sys_silence).is_err() {
-                    break;
+            let now = Instant::now();
+            match sys_stream.drain_mono(&mut sys_q) {
+                Ok(Some(pcm)) => {
+                    last_sys_tick = now;
+                    if session.system.write_pcm(&pcm).is_err() {
+                        break;
+                    }
                 }
-            } else {
-                let raw: Vec<u8> = sys_q.drain(..).collect();
-                let pcm = sys_stream.conversion.to_mono_s16le(&raw);
-                if session.system.write_pcm(&pcm).is_err() {
+                Ok(None) => {
+                    // Pad real-time silence proportional to wall-clock elapsed time
+                    // so TapStreamCapture's growth watchdog stays alive without axis drift.
+                    let nbytes = silence_bytes_for_elapsed(
+                        sys_stream.sample_rate,
+                        now.saturating_duration_since(last_sys_tick),
+                        200,
+                    );
+                    if nbytes > 0 {
+                        last_sys_tick = now;
+                        let zeros = vec![0u8; nbytes];
+                        if session.system.write_pcm(&zeros).is_err() {
+                            break;
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[wasapi] system loopback error: {e}");
+                    if !published {
+                        let _ = tx.send(Err(e));
+                    }
                     break;
                 }
             }
 
-            if let (Some(ref mic), Some(ref mut mic_sink), Some(ref m_sil)) =
-                (&mic_stream, session.mic.as_mut(), &mic_silence)
+            let mut drop_mic = false;
+            if let (Some(ref mic), Some(ref mut mic_sink)) = (&mic_stream, session.mic.as_mut()) {
+                match mic.drain_mono(&mut mic_q) {
+                    Ok(Some(pcm)) => {
+                        last_mic_tick = now;
+                        if mic_sink.write_pcm(&pcm).is_err() {
+                            drop_mic = true;
+                        }
+                    }
+                    Ok(None) => {
+                        let nbytes = silence_bytes_for_elapsed(
+                            mic.sample_rate,
+                            now.saturating_duration_since(last_mic_tick),
+                            200,
+                        );
+                        if nbytes > 0 {
+                            last_mic_tick = now;
+                            let zeros = vec![0u8; nbytes];
+                            if mic_sink.write_pcm(&zeros).is_err() {
+                                drop_mic = true;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[wasapi] mic capture error (degrading to system-only): {e}");
+                        drop_mic = true;
+                    }
+                }
+            }
+            if drop_mic {
+                if let Some(m) = mic_stream.take() {
+                    let _ = m.client.stop_stream();
+                }
+            }
+
+            if !published && session.system.bytes_written() > 0 && !stop_bg.load(Ordering::Relaxed)
             {
-                let _ = mic.capture.read_from_device_to_deque(&mut mic_q);
-                if mic_q.is_empty() {
-                    let _ = mic_sink.write_pcm(m_sil);
-                } else {
-                    let raw: Vec<u8> = mic_q.drain(..).collect();
-                    let pcm = mic.conversion.to_mono_s16le(&raw);
-                    let _ = mic_sink.write_pcm(&pcm);
-                }
-            }
-
-            if !published && session.system.bytes_written() > 0 {
                 let res = session.publish_manifest();
                 let ok = res.is_ok();
                 let _ = tx.send(res);
@@ -432,7 +527,7 @@ fn start_wasapi_win(data_root: PathBuf, sample_rate: u32) -> io::Result<CaptureH
                 }
                 published = true;
             }
-            thread::sleep(Duration::from_millis(20));
+            thread::sleep(Duration::from_millis(10));
         }
 
         let _ = sys_stream.client.stop_stream();
@@ -443,16 +538,6 @@ fn start_wasapi_win(data_root: PathBuf, sample_rate: u32) -> io::Result<CaptureH
         if let Some(m) = session.mic.as_mut() {
             let _ = m.flush();
         }
-    });
-
-    let manifest = rx
-        .recv_timeout(Duration::from_secs(5))
-        .map_err(|e| io::Error::new(io::ErrorKind::TimedOut, e.to_string()))??;
-    Ok(CaptureHandle {
-        stop_flag,
-        worker: Some(worker),
-        manifest: Some(manifest),
-        mode: "wasapi".to_string(),
     })
 }
 
@@ -469,6 +554,29 @@ mod tests {
         } else {
             assert!(!inv.wasapi_supported);
         }
+    }
+
+    #[test]
+    fn spawn_worker_stops_and_joins_on_startup_timeout() {
+        let exited = Arc::new(AtomicBool::new(false));
+        let exited_bg = Arc::clone(&exited);
+        let res = CaptureHandle::spawn_worker("test", Duration::from_millis(40), move |stop, _tx| {
+            while !stop.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            exited_bg.store(true, Ordering::SeqCst);
+        });
+        assert!(res.is_err());
+        assert!(
+            exited.load(Ordering::SeqCst),
+            "worker thread must be stopped and joined before returning timeout error"
+        );
+    }
+
+    #[test]
+    fn silence_bytes_scales_with_elapsed_and_clamps() {
+        assert_eq!(silence_bytes_for_elapsed(16000, Duration::from_millis(25), 200), 800);
+        assert_eq!(silence_bytes_for_elapsed(16000, Duration::from_secs(5), 200), 6400);
     }
 
     #[test]

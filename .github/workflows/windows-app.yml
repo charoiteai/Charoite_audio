@@ -47,4 +47,4 @@ jobs:
         shell: bash
         timeout-minutes: 2
         run: |
-          python app-windows/scripts/verify_pcm_bridge.py app-windows/src-tauri/target/debug/charoite-win-diag.exe
+          python app-windows/tools/verify_pcm_bridge.py app-windows/src-tauri/target/debug/charoite-win-diag.exe

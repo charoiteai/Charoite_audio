@@ -94,6 +94,14 @@ impl DaemonBridge {
     where
         F: Fn(&DaemonEvent) + Send + Sync + 'static,
     {
+        Self::spawn_with_exit(cfg, on_event, || {})
+    }
+
+    pub fn spawn_with_exit<F, E>(cfg: &DaemonConfig, on_event: F, on_exit: E) -> io::Result<Self>
+    where
+        F: Fn(&DaemonEvent) + Send + Sync + 'static,
+        E: FnOnce() + Send + 'static,
+    {
         let script = cfg.code_root.join("src").join("daemon.py");
         let mut cmd = Command::new(&cfg.python_exe);
         if cfg.extra_args.is_empty() {
@@ -111,12 +119,24 @@ impl DaemonBridge {
         {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        Self::spawn_command(cmd, on_event)
+        Self::spawn_command_with_exit(cmd, on_event, on_exit)
     }
 
-    pub fn spawn_command<F>(mut cmd: Command, on_event: F) -> io::Result<Self>
+    pub fn spawn_command<F>(cmd: Command, on_event: F) -> io::Result<Self>
     where
         F: Fn(&DaemonEvent) + Send + Sync + 'static,
+    {
+        Self::spawn_command_with_exit(cmd, on_event, || {})
+    }
+
+    pub fn spawn_command_with_exit<F, E>(
+        mut cmd: Command,
+        on_event: F,
+        on_exit: E,
+    ) -> io::Result<Self>
+    where
+        F: Fn(&DaemonEvent) + Send + Sync + 'static,
+        E: FnOnce() + Send + 'static,
     {
         let mut child = cmd.spawn()?;
         let stdin = child.stdin.take();
@@ -145,6 +165,7 @@ impl DaemonBridge {
                     }
                     cb(&ev);
                 }
+                on_exit();
             })
         });
 
@@ -253,7 +274,9 @@ impl DaemonBridge {
 
 impl Drop for DaemonBridge {
     fn drop(&mut self) {
-        let _ = self.stop_graceful(Duration::from_secs(2));
+        // Allow daemon.py to finish STT_PRODUCER_CUTOFF_S (5s) + post-meeting
+        // transcript handoff before force-killing.
+        let _ = self.stop_graceful(Duration::from_secs(10));
     }
 }
 
@@ -317,5 +340,34 @@ for raw in sys.stdin:
             .stderr_tail
             .iter()
             .any(|l| l.contains("stderr diagnostic")));
+    }
+
+    #[test]
+    fn bridge_invokes_on_exit_when_process_crashes_or_exits() {
+        use std::sync::atomic::AtomicBool;
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let mut cmd = Command::new(python);
+        cmd.args(["-c", "import sys; sys.exit(1)"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let exited = Arc::new(AtomicBool::new(false));
+        let exited_cb = Arc::clone(&exited);
+        let mut bridge = DaemonBridge::spawn_command_with_exit(
+            cmd,
+            |_| {},
+            move || {
+                exited_cb.store(true, Ordering::SeqCst);
+            },
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !exited.load(Ordering::SeqCst) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(exited.load(Ordering::SeqCst), "on_exit callback must fire on process exit");
+        bridge.stop_graceful(Duration::from_secs(2)).unwrap();
     }
 }

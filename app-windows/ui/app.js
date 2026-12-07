@@ -105,7 +105,12 @@ btnDevices.addEventListener("click", async () => {
 });
 
 if (listen) {
-  listen("daemon-event", (e) => appendEvent(e.payload));
+  listen("daemon-event", (e) => {
+    appendEvent(e.payload);
+    if (e.payload && e.payload.kind === "autostop") {
+      refresh();
+    }
+  });
   listen("recording-state", () => refresh());
 }
 refresh();

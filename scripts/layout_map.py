@@ -117,6 +117,7 @@ KINDS: tuple[tuple[str, str, str, str], ...] = (
     ("app/Tests/", "out", "git", "Swift-тесты приложения: те же выдуманные пути"),
     ("app-ios/", "out", "git", "телефон python и shell не запускает — пути там только в тексте"),
     ("app-android/", "out", "git", "телефон python и shell не запускает — пути там только в тексте"),
+    ("app-windows/", "out", "git", "Windows-оболочка на Tauri/Rust и её E2E-скрипт — отдельный клиентский таргет"),
     ("devlog/_posts/", "history", "git", "датированные посты — снимок своего дня"),
     ("CHANGELOG.md", "history", "git", "релизные заметки — снимок своего дня, записи о вышедших версиях не правятся"),
     ("app/build/", "out", "walk", "сборка"),

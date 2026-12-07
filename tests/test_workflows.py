@@ -251,6 +251,9 @@ def test_docs_guard_release_list_matches_release_please_extra_files():
     (["src/example.py"], "skip-docs", 0),
     (["src/example.py"], "do-not-skip-docs", 1),
     (["app-android/gradlew"], "", 0),
+    (["app-windows/src-tauri/Cargo.lock", "app-windows/src-tauri/Cargo.toml"], "", 0),
+    (["app-windows/src-tauri/src/lib.rs"], "", 1),
+    (["app-windows/src-tauri/src/lib.rs", "app-windows/README.md"], "", 0),
     (["CHANGELOG.md", ".github/.release-please-manifest.json", "app-ios/project.yml"], "", 0),
     (["CHANGELOG.md", ".github/.release-please-manifest.json", "app-ios/project.yml", "pyproject.toml"], "", 0),
 ])

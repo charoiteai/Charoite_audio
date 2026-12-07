@@ -9,7 +9,10 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
@@ -25,6 +28,7 @@ const FLUSH_EVERY_BYTES: usize = 800;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StreamManifest {
     pub engine: String,
+    pub session: String,
     pub samplerate: u32,
     pub system: String,
     pub system_rate: u32,
@@ -108,6 +112,7 @@ impl PcmSink {
 
 /// Manages one capture session's PCM files and `data/sck_stream.json`.
 pub struct StreamSession {
+    session_id: String,
     manifest_path: PathBuf,
     session_dir: PathBuf,
     pub system: PcmSink,
@@ -118,14 +123,18 @@ pub struct StreamSession {
 impl StreamSession {
     pub fn start(data_root: &Path, system_rate: u32, mic_rate: Option<u32>) -> io::Result<Self> {
         let data_dir = data_root.join("data");
+        let manifest_path = data_dir.join("sck_stream.json");
+        // Remove any stale manifest left by a previously crashed session.
+        let _ = fs::remove_file(&manifest_path);
+
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
         let pid = std::process::id();
-        let session_dir = data_dir
-            .join("audio_sessions")
-            .join(format!("win_{ts}_{pid}"));
+        let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+        let session_id = format!("win_{ts}_{pid}_{seq}");
+        let session_dir = data_dir.join("audio_sessions").join(&session_id);
         fs::create_dir_all(&session_dir)?;
 
         let system = PcmSink::create(session_dir.join("system.pcm"), system_rate)?;
@@ -134,12 +143,17 @@ impl StreamSession {
             None => None,
         };
         Ok(Self {
-            manifest_path: data_dir.join("sck_stream.json"),
+            session_id,
+            manifest_path,
             session_dir,
             system,
             mic,
             published: false,
         })
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
     }
 
     pub fn manifest_path(&self) -> &Path {
@@ -163,6 +177,7 @@ impl StreamSession {
         }
         let manifest = StreamManifest {
             engine: "wasapi".to_string(),
+            session: self.session_id.clone(),
             samplerate: self.system.rate(),
             system: self.system.path().to_string_lossy().into_owned(),
             system_rate: self.system.rate(),
@@ -181,10 +196,16 @@ impl StreamSession {
         Ok(manifest)
     }
 
-    /// Remove `sck_stream.json` on clean stop so the next session cannot pick
-    /// up a stale manifest, while keeping the `.pcm` files for post-processing.
+    /// Remove `sck_stream.json` only if it still belongs to this session, so a
+    /// delayed drop can never clobber a newer capture session's manifest.
     pub fn clear_manifest(&mut self) {
-        let _ = fs::remove_file(&self.manifest_path);
+        if let Ok(raw) = fs::read_to_string(&self.manifest_path) {
+            if let Ok(parsed) = serde_json::from_str::<StreamManifest>(&raw) {
+                if parsed.session == self.session_id {
+                    let _ = fs::remove_file(&self.manifest_path);
+                }
+            }
+        }
         self.published = false;
     }
 }
@@ -209,13 +230,12 @@ fn write_manifest_atomic(path: &Path, manifest: &StreamManifest) -> io::Result<(
         f.write_all(&payload)?;
         f.flush()?;
     }
-    // On Windows fs::rename fails if target exists; retry brief sharing races.
+    // Rust's std::fs::rename uses MoveFileExW(MOVEFILE_REPLACE_EXISTING) on
+    // Windows, so we never pre-delete the target (no missing-manifest window).
+    // Retry briefly if an antivirus or reader momentarily holds the target.
     #[cfg(windows)]
     {
         for attempt in 0..8 {
-            if path.exists() {
-                let _ = fs::remove_file(path);
-            }
             match fs::rename(&tmp, path) {
                 Ok(()) => return Ok(()),
                 Err(_) if attempt < 7 => std::thread::sleep(Duration::from_millis(20)),
@@ -385,6 +405,32 @@ mod tests {
             assert_eq!(parsed, m);
         }
         assert!(!manifest_path.exists(), "manifest must be cleared on drop");
+    }
+
+    #[test]
+    fn old_session_drop_does_not_clobber_newer_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s1 = StreamSession::start(tmp.path(), 16000, None).unwrap();
+        s1.system.write_pcm(&[1, 2, 3, 4]).unwrap();
+        let m1 = s1.publish_manifest().unwrap();
+
+        let mut s2 = StreamSession::start(tmp.path(), 16000, None).unwrap();
+        assert!(
+            !s2.manifest_path().exists(),
+            "start() must clear previous stale manifest"
+        );
+        s2.system.write_pcm(&[5, 6, 7, 8]).unwrap();
+        let m2 = s2.publish_manifest().unwrap();
+        assert_ne!(m1.session, m2.session);
+
+        drop(s1);
+        assert!(
+            s2.manifest_path().exists(),
+            "dropping older session must not delete newer session's manifest"
+        );
+        let parsed: StreamManifest =
+            serde_json::from_str(&fs::read_to_string(s2.manifest_path()).unwrap()).unwrap();
+        assert_eq!(parsed.session, m2.session);
     }
 
     #[test]

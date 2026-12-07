@@ -602,6 +602,7 @@ APPROVED_KINDS = (
     ("app/Tests/", "out", "git"),
     ("app-ios/", "out", "git"),
     ("app-android/", "out", "git"),
+    ("app-windows/", "out", "git"),
     ("devlog/_posts/", "history", "git"),
     ("CHANGELOG.md", "history", "git"),
     ("app/build/", "out", "walk"),
