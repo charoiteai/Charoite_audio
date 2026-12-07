@@ -69,7 +69,7 @@ jobs:
 
           # Кодом считается весь код, а не только Python: приложение на 4400
           # строк Swift раньше можно было переписать целиком, и страж молчал.
-          touches_code="$(echo "$changed" | grep -E '^(src/|app/|app-ios/|app-android/|scripts/|packages/)' || true)"
+          touches_code="$(echo "$changed" | grep -E '^(src/|app/|app-ios/|app-android/|app-windows/|scripts/|packages/)' || true)"
           # Поднятая версия зависимости — не изменение поведения, и требовать
           # под неё абзац в README значит либо плодить пустые абзацы, либо
           # держать вечно красным каждый PR бота. Сам код при этом под стражем.
@@ -91,7 +91,7 @@ jobs:
           # CHANGELOG убран тоже — docs/RELEASING.md запрещает править его руками.
           # MAINTENANCE.md и MANIFESTO.md — правила работы и позиция проекта,
           # а не описание поведения кода: правка в них гейт не закрывает.
-          touches_docs="$(echo "$changed" | grep -E '^(docs/|(app|app-ios|app-android|scripts)/README\.md$|README\.md$|PRIVACY\.md$|SECURITY\.md$|ROADMAP\.md$|CONTRIBUTING\.md$)' | grep -vE '^docs/(ru|zh)/' || true)"
+          touches_docs="$(echo "$changed" | grep -E '^(docs/|(app|app-ios|app-android|scripts)/README\.md$|app-windows/README\.md$|README\.md$|PRIVACY\.md$|SECURITY\.md$|ROADMAP\.md$|CONTRIBUTING\.md$)' | grep -vE '^docs/(ru|zh)/' || true)"
 
           # README пакета закрывает только код своего packages/<имя>/, а не
           # соседнего пакета и не src/. Имена файлов здесь — данные (grep -F).
