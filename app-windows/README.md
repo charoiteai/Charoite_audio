@@ -17,8 +17,10 @@ Thin Tauri v2 desktop client for Charoite on Windows x86_64 (pilot MVP).
 - **Settings & portable bundle (`src-tauri/src/settings.rs`):**
   Auto-detects bundled `python/python.exe` and `code/src/daemon.py` next to `charoite-windows.exe`,
   persists custom paths to `shell.json`, and edits `config/config.yaml` atomically with the
-  two-key cloud gate (`llm.engine: cloud` + `sufler.cloud_engine: true` + `sufler.cloud_mask: true`,
-  API key stored exclusively in `llm.cloud_key_file`, never inside `config.yaml`) or local Ollama.
+  two-key cloud gate (`llm.engine: cloud` + `sufler.cloud_engine: true`; live chat is sent
+  unmasked to the configured OpenAI-compatible gateway, while API keys are stored exclusively
+  inside a validated `llm.cloud_key_file` under `data_root` or `~/.config/charoite`, never inside
+  `config.yaml`) or local Ollama.
 - **Workspace & protocol (`src-tauri/src/workspace.rs`):**
   Provides meeting library (`Встречи-архив` + `transcripts/`), safe document viewer (path traversal
   blocked), canonical protocol export via `scripts/protocol.py`, case-insensitive local graph/transcript

@@ -115,9 +115,10 @@ pub fn list_meetings(data_root: &Path, graph_dir: Option<&Path>) -> Vec<MeetingI
 
     let transcripts_dir = data_root.join("transcripts");
     if let Ok(entries) = fs::read_dir(&transcripts_dir) {
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
         let mut grouped: BTreeMap<String, MeetingItem> = BTreeMap::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
+        for path in paths {
             if !path.is_file() {
                 continue;
             }
@@ -149,10 +150,23 @@ pub fn list_meetings(data_root: &Path, graph_dir: Option<&Path>) -> Vec<MeetingI
                 archive_dir: None,
             });
             let path_s = path.to_string_lossy().into_owned();
+            // Deterministic preference: `.md` wins over `.txt` regardless of FS order.
             match kind {
-                "minutes" => item.minutes_path = Some(path_s),
-                "summary" => item.summary_path = Some(path_s),
-                _ => item.transcript_path = Some(path_s),
+                "minutes" => {
+                    if ext == "md" || item.minutes_path.is_none() {
+                        item.minutes_path = Some(path_s);
+                    }
+                }
+                "summary" => {
+                    if ext == "md" || item.summary_path.is_none() {
+                        item.summary_path = Some(path_s);
+                    }
+                }
+                _ => {
+                    if ext == "md" || item.transcript_path.is_none() {
+                        item.transcript_path = Some(path_s);
+                    }
+                }
             }
         }
         for (k, v) in grouped {
@@ -183,11 +197,16 @@ fn split_archive_name(name: &str) -> (String, String) {
 }
 
 fn extract_date_prefix(s: &str) -> String {
-    if s.len() >= 10 {
-        let b = s.as_bytes();
-        if b[4] == b'-' && b[7] == b'-' {
-            return s[..10].to_string();
-        }
+    let b = s.as_bytes();
+    if b.len() >= 10
+        && s.is_char_boundary(10)
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return s[..10].to_string();
     }
     String::new()
 }
@@ -586,15 +605,19 @@ mod tests {
         let tr = data.join("transcripts");
         fs::create_dir_all(&tr).unwrap();
         fs::write(tr.join("2026-12-07_09-00.md"), "Текст встречи\n").unwrap();
+        fs::write(tr.join("2026-12-07_09-00.txt"), "Старый txt\n").unwrap();
         fs::write(tr.join("2026-12-07_09-00_minutes.md"), "## Решили\n- Да\n").unwrap();
+        // Multi-byte UTF-8 at byte index 9..11 must never panic extract_date_prefix.
+        fs::write(tr.join("2026-01-1я.md"), "Кириллица в имени\n").unwrap();
 
         let list = list_meetings(&data, Some(&graph));
-        assert_eq!(list.len(), 2);
+        assert_eq!(list.len(), 3);
         assert_eq!(list[0].date, "2026-12-07");
-        assert!(list[0].transcript_path.is_some());
+        assert!(list[0].transcript_path.as_deref().unwrap().ends_with(".md"));
         assert!(list[0].minutes_path.is_some());
         assert_eq!(list[1].title, "Платформа");
         assert!(list[1].archive_dir.is_some());
+        assert_eq!(list[2].date, "");
     }
 
     #[test]

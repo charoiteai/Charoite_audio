@@ -201,6 +201,15 @@ input, select {
 .env-fail { color: var(--danger); font-weight: 600; }
 
 .muted { color: var(--muted); font-size: 12px; margin: 4px 0; }
+.warn-note {
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid #6b4e16;
+  background: #271f0e;
+  color: #f3d285;
+  font-size: 12.5px;
+}
 
 .code {
   margin: 8px 0 0;

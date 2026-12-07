@@ -44,7 +44,6 @@ const inpCloudModel = document.getElementById("inp-cloud-model");
 const inpCloudKeyFile = document.getElementById("inp-cloud-key-file");
 const inpCloudKey = document.getElementById("inp-cloud-key");
 const elCloudKeyBadge = document.getElementById("cloud-key-badge");
-const chkCloudMask = document.getElementById("chk-cloud-mask");
 const chkCloudFallback = document.getElementById("chk-cloud-fallback");
 const btnSaveSettings = document.getElementById("btn-save-settings");
 const elSettingsMsg = document.getElementById("settings-msg");
@@ -57,15 +56,26 @@ const btnCheckEnv = document.getElementById("btn-check-env");
 const btnDevices = document.getElementById("btn-devices");
 
 let selectedMeeting = null;
+let docReqSeq = 0;
+let searchReqSeq = 0;
 
-function switchTab(name) {
+function resetMeetingSelection() {
+  selectedMeeting = null;
+  elMeetingsList.querySelectorAll(".list-item").forEach((el) => el.classList.remove("selected"));
+  btnDocMinutes.disabled = true;
+  btnDocSummary.disabled = true;
+  btnDocTranscript.disabled = true;
+  btnGenProtocol.disabled = true;
+}
+
+function switchTab(name, opts) {
   document.querySelectorAll(".tab").forEach((b) => {
     b.classList.toggle("active", b.dataset.tab === name);
   });
   document.querySelectorAll(".tab-panel").forEach((p) => {
     p.classList.toggle("active", p.id === `tab-${name}`);
   });
-  if (name === "meetings") loadMeetings();
+  if (name === "meetings" && !(opts && opts.skipReload)) loadMeetings();
   if (name === "settings") loadSettings();
 }
 
@@ -165,12 +175,16 @@ function selectMeeting(m, buttonEl) {
 
 async function openDocument(path, titleOverride) {
   if (!invoke) return;
+  const seq = ++docReqSeq;
+  btnCopyDoc.disabled = true;
   try {
     const text = await invoke("read_document", { path });
+    if (seq !== docReqSeq) return;
     if (titleOverride) elViewerTitle.textContent = titleOverride;
     elDocViewer.textContent = text;
     btnCopyDoc.disabled = !text;
   } catch (err) {
+    if (seq !== docReqSeq) return;
     elDocViewer.textContent = String(err);
     btnCopyDoc.disabled = true;
   }
@@ -219,13 +233,18 @@ btnDocTranscript.addEventListener("click", () => selectedMeeting && selectedMeet
 
 btnGenProtocol.addEventListener("click", async () => {
   if (!selectedMeeting) return;
+  const seq = ++docReqSeq;
+  btnCopyDoc.disabled = true;
   elDocViewer.textContent = "Собираю протокол...";
   try {
     const text = await invoke("build_protocol", { target: selectedMeeting.id, style: "plain" });
+    if (seq !== docReqSeq) return;
     elDocViewer.textContent = text;
     btnCopyDoc.disabled = !text;
   } catch (err) {
+    if (seq !== docReqSeq) return;
     elDocViewer.textContent = String(err);
+    btnCopyDoc.disabled = true;
   }
 });
 
@@ -242,10 +261,12 @@ async function runSearch() {
   if (!invoke) return;
   const q = inpSearch.value.trim();
   if (!q) return;
+  const seq = ++searchReqSeq;
   elSearchStatus.textContent = "Поиск...";
   elSearchResults.textContent = "";
   try {
     const hits = await invoke("search_memory", { query: q, limit: 40 });
+    if (seq !== searchReqSeq) return;
     elSearchStatus.textContent = `Найдено: ${hits.length}`;
     hits.forEach((h) => {
       const btn = document.createElement("button");
@@ -259,12 +280,14 @@ async function runSearch() {
       s.textContent = h.snippet;
       btn.append(t, s);
       btn.addEventListener("click", () => {
-        switchTab("meetings");
+        resetMeetingSelection();
+        switchTab("meetings", { skipReload: true });
         openDocument(h.path, h.title);
       });
       elSearchResults.appendChild(btn);
     });
   } catch (err) {
+    if (seq !== searchReqSeq) return;
     elSearchStatus.textContent = String(err);
   }
 }
@@ -284,31 +307,38 @@ function syncLlmVisibility() {
 selLlmMode.addEventListener("change", syncLlmVisibility);
 chkCloudFallback.addEventListener("change", syncLlmVisibility);
 
+function applySettingsToForm(cfg) {
+  elCfgPath.textContent = `Файл: ${cfg.config_path}`;
+  selLlmMode.value = cfg.llm_mode === "cloud" ? "cloud" : "ollama";
+  selLanguage.value = cfg.language === "en" ? "en" : "ru";
+  inpUserName.value = cfg.user_name || "";
+  inpGraphDir.value = cfg.graph_dir || "";
+  inpOllamaUrl.value = cfg.ollama_url || "";
+  inpOllamaModel.value = cfg.ollama_model || "";
+  inpCloudUrl.value = cfg.cloud_base_url || "";
+  inpCloudModel.value = cfg.cloud_model || "";
+  inpCloudKeyFile.value = cfg.cloud_key_file || "";
+  inpCloudKey.value = "";
+  elCloudKeyBadge.textContent = cfg.cloud_key_present ? "ключ сохранён" : "не задан";
+  chkCloudFallback.checked = Boolean(cfg.cloud_fallback_local);
+  syncLlmVisibility();
+}
+
 async function loadSettings() {
-  if (!invoke) return;
+  if (!invoke) return false;
   try {
     const cfg = await invoke("load_settings");
-    elCfgPath.textContent = `Файл: ${cfg.config_path}`;
-    selLlmMode.value = cfg.llm_mode === "cloud" ? "cloud" : "ollama";
-    selLanguage.value = cfg.language === "en" ? "en" : "ru";
-    inpUserName.value = cfg.user_name || "";
-    inpGraphDir.value = cfg.graph_dir || "";
-    inpOllamaUrl.value = cfg.ollama_url || "";
-    inpOllamaModel.value = cfg.ollama_model || "";
-    inpCloudUrl.value = cfg.cloud_base_url || "";
-    inpCloudModel.value = cfg.cloud_model || "";
-    inpCloudKeyFile.value = cfg.cloud_key_file || "";
-    inpCloudKey.value = "";
-    elCloudKeyBadge.textContent = cfg.cloud_key_present ? "ключ сохранён" : "не задан";
-    chkCloudMask.checked = Boolean(cfg.cloud_mask);
-    chkCloudFallback.checked = Boolean(cfg.cloud_fallback_local);
-    syncLlmVisibility();
+    applySettingsToForm(cfg);
+    elSettingsMsg.textContent = "";
+    return true;
   } catch (err) {
     elSettingsMsg.textContent = String(err);
+    return false;
   }
 }
 
 btnSaveSettings.addEventListener("click", async () => {
+  btnSaveSettings.disabled = true;
   elSettingsMsg.textContent = "Сохраняю...";
   try {
     const keyVal = inpCloudKey.value.trim();
@@ -322,21 +352,22 @@ btnSaveSettings.addEventListener("click", async () => {
         cloud_key_file: inpCloudKeyFile.value.trim(),
         cloud_api_key: keyVal ? keyVal : null,
         cloud_fallback_local: chkCloudFallback.checked,
-        cloud_mask: chkCloudMask.checked,
         user_name: inpUserName.value.trim(),
         graph_dir: inpGraphDir.value.trim(),
         language: selLanguage.value,
       },
     });
-    inpCloudKey.value = "";
-    elCloudKeyBadge.textContent = saved.cloud_key_present ? "ключ сохранён" : "не задан";
+    applySettingsToForm(saved);
     elSettingsMsg.textContent = "Настройки сохранены в config.yaml";
   } catch (err) {
     elSettingsMsg.textContent = String(err);
+  } finally {
+    btnSaveSettings.disabled = false;
   }
 });
 
 btnSavePaths.addEventListener("click", async () => {
+  btnSavePaths.disabled = true;
   try {
     await invoke("save_paths", {
       paths: {
@@ -345,9 +376,13 @@ btnSavePaths.addEventListener("click", async () => {
         data_root: inpData.value.trim(),
       },
     });
-    elSettingsMsg.textContent = "Пути сохранены в shell.json";
+    if (await loadSettings()) {
+      elSettingsMsg.textContent = "Пути сохранены в shell.json";
+    }
   } catch (err) {
     elSettingsMsg.textContent = String(err);
+  } finally {
+    btnSavePaths.disabled = false;
   }
 });
 

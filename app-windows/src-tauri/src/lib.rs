@@ -118,7 +118,7 @@ fn snapshot_paths(shared: &Arc<Mutex<InnerState>>) -> RuntimePaths {
 fn current_graph_dir(paths: &RuntimePaths) -> Option<PathBuf> {
     let data = PathBuf::from(&paths.data_root);
     let code = PathBuf::from(&paths.code_root);
-    let cfg = load_config_settings(&data, &code);
+    let cfg = load_config_settings(&data, &code).ok()?;
     resolve_graph_dir(&data, &cfg.graph_dir)
 }
 
@@ -159,10 +159,14 @@ async fn load_settings(state: State<'_, AppState>) -> Result<AppSettings, String
     let shared = Arc::clone(&state.0);
     tauri::async_runtime::spawn_blocking(move || {
         let paths = snapshot_paths(&shared);
-        load_config_settings(PathBuf::from(&paths.data_root).as_path(), PathBuf::from(&paths.code_root).as_path())
+        load_config_settings(
+            PathBuf::from(&paths.data_root).as_path(),
+            PathBuf::from(&paths.code_root).as_path(),
+        )
+        .map_err(|e| format!("Failed to load config.yaml: {e}"))
     })
     .await
-    .map_err(|e| format!("load_settings join error: {e}"))
+    .map_err(|e| format!("load_settings join error: {e}"))?
 }
 
 #[tauri::command]

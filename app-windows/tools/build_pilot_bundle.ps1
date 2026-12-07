@@ -38,12 +38,17 @@ if (-not (Test-Path $ArchivePath)) {
     Write-Host "Downloading CPython $PyVersion ($Arch)..."
     Write-Host "  $AssetUrl"
     $PartPath = "$ArchivePath.part"
-    Invoke-WebRequest -Uri $AssetUrl -OutFile $PartPath -UseBasicParsing
+    Invoke-WebRequest -Uri $AssetUrl -OutFile $PartPath
     Move-Item -Force $PartPath $ArchivePath
 }
 
 Write-Host "Verifying SHA256 against official SHA256SUMS..."
-$SumsText = (Invoke-WebRequest -Uri $SumsUrl -UseBasicParsing).Content
+$SumsResp = Invoke-WebRequest -Uri $SumsUrl
+if ($SumsResp.Content -is [byte[]]) {
+    $SumsText = [System.Text.Encoding]::UTF8.GetString($SumsResp.Content)
+} else {
+    $SumsText = [string]$SumsResp.Content
+}
 $ExpectedHash = $null
 foreach ($line in ($SumsText -split "`r?`n")) {
     $parts = $line.Trim() -split "\s+"
@@ -127,7 +132,7 @@ Charoite Windows Pilot (x86_64)
 1. Распакуйте архив в папку без прав администратора, например: C:\Charoite
 2. Запустите charoite-windows.exe (пути python\python.exe и code\ подхватятся автоматически).
 3. Откройте вкладку «Настройки»:
-   - Выберите режим LLM: «Локальная Ollama» или «Облачный шлюз за маской ПДн».
+   - Выберите режим LLM: «Локальная Ollama» (без сети) или «Облачный шлюз OpenAI» (живой чат отправляется на шлюз без маски ПДн).
    - Задайте ваше имя и при необходимости папку графа, нажмите «Сохранить настройки».
    - Нажмите «Проверить окружение» и «Проверить аудио (WASAPI)».
 4. Перед первой записью скачайте локальные аудио-модели (GigaAM + диаризация):
@@ -139,7 +144,8 @@ Charoite Windows Pilot (x86_64)
 [System.IO.File]::WriteAllText((Join-Path $StageRoot "README-PILOT.txt"), $ReadmeText, [System.Text.UTF8Encoding]::new($false))
 
 Write-Host "Running embedded Python smoke test..."
-& $PyExe -c "import sys; sys.path.insert(0, r'$CodeDir\src'); import numpy, yaml, requests, sounddevice, soundfile, onnxruntime, onnx_asr, sherpa_onnx, natasha, pymorphy3, audio, charoite_paths, config_loader; print('PILOT PYTHON SMOKE OK:', sys.version.split()[0], 'onnxruntime', onnxruntime.__version__)"
+$SmokeCode = "import sys; sys.path.insert(0, sys.argv[1]); import numpy, yaml, requests, sounddevice, soundfile, onnxruntime, onnx_asr, sherpa_onnx, natasha, pymorphy3, audio, charoite_paths, config_loader; print('PILOT PYTHON SMOKE OK:', sys.version.split()[0], 'onnxruntime', onnxruntime.__version__)"
+& $PyExe -c $SmokeCode (Join-Path $CodeDir "src")
 if ($LASTEXITCODE -ne 0) {
     throw "Embedded Python smoke test failed with exit code $LASTEXITCODE"
 }

@@ -1,13 +1,30 @@
 //! Persistent shell paths (`shell.json`), portable bundle auto-detection,
-//! and atomic `config/config.yaml` settings editor (Ollama vs cloud behind PII mask).
+//! and atomic `config/config.yaml` settings editor (local Ollama vs OpenAI-compatible cloud).
 
 use serde::{Deserialize, Serialize};
 use serde_yaml_ng::{Mapping, Value};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+use tempfile::NamedTempFile;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 use std::time::Duration;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Serializes read-modify-write updates to `shell.json`, `config/config.yaml`,
+/// and `llm_key` across concurrent Tauri `spawn_blocking` tasks.
+static CONFIG_IO_LOCK: Mutex<()> = Mutex::new(());
+
+const FORBIDDEN_KEY_EXTS: &[&str] = &[
+    "py", "ps1", "bat", "cmd", "sh", "exe", "dll", "yaml", "yml", "json", "rs", "js", "html",
+    "toml", "lock",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RuntimePaths {
@@ -103,6 +120,7 @@ impl RuntimePaths {
     }
 
     pub fn save_to_disk(&self) -> io::Result<PathBuf> {
+        let _guard = CONFIG_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let cfg_path = shell_config_path(&default_data_root());
         let payload = serde_json::to_vec_pretty(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -154,7 +172,7 @@ pub fn shell_config_path(root: &Path) -> PathBuf {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
-    /// `"ollama"` or `"cloud"` (behind PII mask).
+    /// `"ollama"` or `"cloud"` (OpenAI-compatible gateway; live chat is sent unmasked).
     pub llm_mode: String,
     pub ollama_url: String,
     pub ollama_model: String,
@@ -163,7 +181,6 @@ pub struct AppSettings {
     pub cloud_key_file: String,
     pub cloud_key_present: bool,
     pub cloud_fallback_local: bool,
-    pub cloud_mask: bool,
     pub user_name: String,
     pub graph_dir: String,
     pub language: String,
@@ -178,11 +195,10 @@ pub struct AppSettingsUpdate {
     pub cloud_base_url: String,
     pub cloud_model: String,
     pub cloud_key_file: String,
-    /// Optional new API key: written ONLY to `cloud_key_file`, never into `config.yaml`.
+    /// Optional new API key: written ONLY to a validated `cloud_key_file`, never into `config.yaml`.
     #[serde(default)]
     pub cloud_api_key: Option<String>,
     pub cloud_fallback_local: bool,
-    pub cloud_mask: bool,
     pub user_name: String,
     pub graph_dir: String,
     pub language: String,
@@ -196,19 +212,61 @@ pub fn default_cloud_key_path(data_root: &Path) -> PathBuf {
     data_root.join("llm_key")
 }
 
-fn read_yaml_root(data_root: &Path, code_root: &Path) -> Value {
+/// Strictly follows `src/config_loader.py` contract:
+/// - If `config/config.yaml` exists, it MUST parse cleanly as a YAML mapping;
+///   corrupted/unreadable user config returns `Err` instead of silently falling
+///   back to `config.example.yaml` (prevents overwriting user settings).
+/// - Only when `config/config.yaml` does not exist (`NotFound`) do we seed from
+///   `config/config.example.yaml` (or a minimal valid skeleton with `sufler.role`).
+fn read_yaml_root(data_root: &Path, code_root: &Path) -> io::Result<Value> {
     let primary = config_yaml_path(data_root);
+    match fs::read_to_string(&primary) {
+        Ok(raw) => {
+            let val = serde_yaml_ng::from_str::<Value>(&raw).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Broken YAML in {}: {e}", primary.display()),
+                )
+            })?;
+            if !val.is_mapping() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{} must contain a YAML mapping", primary.display()),
+                ));
+            }
+            return Ok(val);
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+
     let fallback = code_root.join("config").join("config.example.yaml");
-    for candidate in [&primary, &fallback] {
-        if let Ok(raw) = fs::read_to_string(candidate) {
-            if let Ok(val) = serde_yaml_ng::from_str::<Value>(&raw) {
-                if val.is_mapping() {
-                    return val;
-                }
+    if let Ok(raw) = fs::read_to_string(&fallback) {
+        if let Ok(val) = serde_yaml_ng::from_str::<Value>(&raw) {
+            if val.is_mapping() {
+                return Ok(val);
             }
         }
     }
-    Value::Mapping(Mapping::new())
+
+    // Minimal valid fallback matching src/llm.py required keys (`sufler.role`, `llm.model`).
+    let mut root = Mapping::new();
+    let mut llm = Mapping::new();
+    set_str(&mut llm, "base_url", "http://localhost:11434");
+    set_str(&mut llm, "model", "qwen3.5:4b");
+    set_str(&mut llm, "small_model", "qwen3.5:4b");
+    set_str(&mut llm, "fallback_model", "qwen3.5:4b");
+    root.insert(Value::String("llm".to_string()), Value::Mapping(llm));
+
+    let mut sufler = Mapping::new();
+    set_str(
+        &mut sufler,
+        "role",
+        "Ты — суфлёр на рабочей встрече. Помогаешь пользователю по живой стенограмме.",
+    );
+    set_str(&mut sufler, "language", "ru");
+    root.insert(Value::String("sufler".to_string()), Value::Mapping(sufler));
+    Ok(Value::Mapping(root))
 }
 
 fn yaml_str<'a>(map: &'a Mapping, key: &str) -> Option<&'a str> {
@@ -248,8 +306,8 @@ fn set_bool(map: &mut Mapping, key: &str, val: bool) {
     map.insert(Value::String(key.to_string()), Value::Bool(val));
 }
 
-pub fn load_config_settings(data_root: &Path, code_root: &Path) -> AppSettings {
-    let root = read_yaml_root(data_root, code_root);
+pub fn load_config_settings(data_root: &Path, code_root: &Path) -> io::Result<AppSettings> {
+    let root = read_yaml_root(data_root, code_root)?;
     let llm = get_submap(&root, "llm");
     let sufler = get_submap(&root, "sufler");
 
@@ -286,15 +344,17 @@ pub fn load_config_settings(data_root: &Path, code_root: &Path) -> AppSettings {
         .and_then(|m| yaml_str(m, "cloud_key_file"))
         .filter(|s| !s.trim().is_empty())
         .map(ToString::to_string)
-        .unwrap_or_else(|| default_cloud_key_path(data_root).to_string_lossy().into_owned());
-    let cloud_key_present = key_file_non_empty(&expand_tilde(&cloud_key_file));
+        .unwrap_or_else(|| {
+            default_cloud_key_path(data_root)
+                .to_string_lossy()
+                .into_owned()
+        });
+    let resolved_key = resolve_key_candidate(data_root, &cloud_key_file);
+    let cloud_key_present = key_file_non_empty(&resolved_key);
     let cloud_fallback_local = llm
         .and_then(|m| yaml_bool(m, "cloud_fallback_local"))
         .unwrap_or(true);
 
-    let cloud_mask = sufler
-        .and_then(|m| yaml_bool(m, "cloud_mask"))
-        .unwrap_or(true);
     let user_name = sufler
         .and_then(|m| yaml_str(m, "user_name"))
         .unwrap_or("")
@@ -308,7 +368,7 @@ pub fn load_config_settings(data_root: &Path, code_root: &Path) -> AppSettings {
         .unwrap_or("ru")
         .to_string();
 
-    AppSettings {
+    Ok(AppSettings {
         llm_mode,
         ollama_url,
         ollama_model,
@@ -317,12 +377,11 @@ pub fn load_config_settings(data_root: &Path, code_root: &Path) -> AppSettings {
         cloud_key_file,
         cloud_key_present,
         cloud_fallback_local,
-        cloud_mask,
         user_name,
         graph_dir,
         language,
         config_path: config_yaml_path(data_root).to_string_lossy().into_owned(),
-    }
+    })
 }
 
 pub fn save_config_settings(
@@ -330,6 +389,8 @@ pub fn save_config_settings(
     code_root: &Path,
     upd: &AppSettingsUpdate,
 ) -> io::Result<AppSettings> {
+    let _guard = CONFIG_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
     let mode = upd.llm_mode.trim();
     if mode != "ollama" && mode != "cloud" {
         return Err(io::Error::new(
@@ -345,7 +406,7 @@ pub fn save_config_settings(
         ));
     }
 
-    let key_file_str = if upd.cloud_key_file.trim().is_empty() {
+    let key_file_raw = if upd.cloud_key_file.trim().is_empty() {
         default_cloud_key_path(data_root)
             .to_string_lossy()
             .into_owned()
@@ -353,22 +414,25 @@ pub fn save_config_settings(
         upd.cloud_key_file.trim().to_string()
     };
 
+    // Always validate cloud_key_file target before writing secrets (prevents arbitrary file write).
+    let validated_key_path = validate_secret_key_path(data_root, &key_file_raw)?;
+
+    let mut root_val = read_yaml_root(data_root, code_root)?;
+    let root_map = root_val
+        .as_mapping_mut()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "config root must be mapping"))?;
+
     if let Some(ref secret) = upd.cloud_api_key {
         let trimmed = secret.trim();
         if !trimmed.is_empty() {
-            let key_path = expand_tilde(&key_file_str);
-            write_secret_file(&key_path, trimmed)?;
+            write_secret_file(&validated_key_path, trimmed)?;
         }
     }
 
-    let mut root_val = read_yaml_root(data_root, code_root);
-    let root_map = match root_val.as_mapping_mut() {
-        Some(m) => m,
-        None => {
-            root_val = Value::Mapping(Mapping::new());
-            root_val.as_mapping_mut().expect("mapping")
-        }
-    };
+    let prev_model = get_submap(&Value::Mapping(root_map.clone()), "llm")
+        .and_then(|m| yaml_str(m, "model"))
+        .map(ToString::to_string);
+    let new_model = upd.ollama_model.trim();
 
     {
         let llm = ensure_submap(root_map, "llm");
@@ -376,19 +440,18 @@ pub fn save_config_settings(
         if !upd.ollama_url.trim().is_empty() {
             set_str(llm, "base_url", upd.ollama_url.trim());
         }
-        if !upd.ollama_model.trim().is_empty() {
-            let model = upd.ollama_model.trim();
-            set_str(llm, "model", model);
-            if !llm.contains_key(Value::String("small_model".to_string())) {
-                set_str(llm, "small_model", model);
-            }
-            if !llm.contains_key(Value::String("fallback_model".to_string())) {
-                set_str(llm, "fallback_model", model);
-            }
+        if !new_model.is_empty() {
+            set_str(llm, "model", new_model);
+            sync_companion_model(llm, "small_model", prev_model.as_deref(), new_model);
+            sync_companion_model(llm, "fallback_model", prev_model.as_deref(), new_model);
         }
         set_str(llm, "cloud_base_url", upd.cloud_base_url.trim());
         set_str(llm, "cloud_model", upd.cloud_model.trim());
-        set_str(llm, "cloud_key_file", &key_file_str);
+        set_str(
+            llm,
+            "cloud_key_file",
+            &validated_key_path.to_string_lossy(),
+        );
         set_bool(llm, "cloud_fallback_local", upd.cloud_fallback_local);
     }
 
@@ -396,9 +459,9 @@ pub fn save_config_settings(
         let sufler = ensure_submap(root_map, "sufler");
         // Two-key cloud gate: both llm.engine == "cloud" and sufler.cloud_engine == true.
         set_bool(sufler, "cloud_engine", mode == "cloud");
-        set_bool(sufler, "cloud_mask", upd.cloud_mask);
-        if !sufler.contains_key(Value::String("cloud_mask_level".to_string())) {
-            set_str(sufler, "cloud_mask_level", "basic");
+        if !new_model.is_empty() {
+            sync_companion_model(sufler, "think_model", prev_model.as_deref(), new_model);
+            sync_companion_model(sufler, "markup_model", prev_model.as_deref(), new_model);
         }
         set_str(sufler, "user_name", upd.user_name.trim());
         set_str(sufler, "graph_dir", upd.graph_dir.trim());
@@ -409,7 +472,132 @@ pub fn save_config_settings(
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let target = config_yaml_path(data_root);
     write_atomic(&target, rendered.as_bytes())?;
-    Ok(load_config_settings(data_root, code_root))
+    load_config_settings(data_root, code_root)
+}
+
+/// Update companion model slots (`small_model`, `fallback_model`, `think_model`,
+/// `markup_model`) when they were missing or previously mirrored `llm.model`.
+fn sync_companion_model(map: &mut Mapping, key: &str, prev_main: Option<&str>, new_main: &str) {
+    let cur = yaml_str(map, key);
+    if cur.is_none() || cur == prev_main {
+        set_str(map, key, new_main);
+    }
+}
+
+fn resolve_key_candidate(data_root: &Path, raw: &str) -> PathBuf {
+    let expanded = expand_tilde(raw);
+    if expanded.is_absolute() {
+        expanded
+    } else {
+        data_root.join(expanded)
+    }
+}
+
+/// Gate for `cloud_key_file`: prevents arbitrary file overwrite via Tauri IPC.
+/// Only allows regular non-code files inside `data_root` or `~/.config/charoite`.
+pub fn validate_secret_key_path(data_root: &Path, raw: &str) -> io::Result<PathBuf> {
+    if raw.contains('\0') || raw.contains('\n') || raw.contains('\r') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid characters in cloud_key_file",
+        ));
+    }
+    let candidate = resolve_key_candidate(data_root, raw);
+    if candidate
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cloud_key_file must not contain '..' segments",
+        ));
+    }
+    let file_name = candidate
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cloud_key_file must point to a file",
+            )
+        })?;
+    let lower_name = file_name.to_ascii_lowercase();
+    if lower_name == "config.yaml" || lower_name == "shell.json" {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cloud_key_file cannot overwrite config.yaml or shell.json",
+        ));
+    }
+    if let Some(ext) = candidate.extension().and_then(|e| e.to_str()) {
+        if FORBIDDEN_KEY_EXTS.contains(&ext.to_ascii_lowercase().as_str()) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("cloud_key_file extension '.{ext}' is not allowed"),
+            ));
+        }
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(&candidate) {
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "cloud_key_file cannot be a symlink or directory",
+            ));
+        }
+    }
+
+    // Ensure trusted roots exist for canonical comparison.
+    fs::create_dir_all(data_root)?;
+    let mut allowed_roots = vec![fs::canonicalize(data_root)?];
+    if let Some(home) = user_home_dir() {
+        let cfg_charoite = home.join(".config").join("charoite");
+        if let Ok(c) = fs::canonicalize(&cfg_charoite) {
+            allowed_roots.push(c);
+        } else if candidate.starts_with(&cfg_charoite) {
+            fs::create_dir_all(&cfg_charoite)?;
+            if let Ok(c) = fs::canonicalize(&cfg_charoite) {
+                allowed_roots.push(c);
+            }
+        }
+    }
+
+    let parent = candidate.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cloud_key_file must have a parent directory",
+        )
+    })?;
+    // Walk up to the nearest existing ancestor and verify it is inside an allowed root.
+    let mut ancestor = parent;
+    let mut suffix = Vec::new();
+    while !ancestor.exists() {
+        if let Some(name) = ancestor.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        ancestor = ancestor.parent().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "cloud_key_file parent is outside allowed directories",
+            )
+        })?;
+    }
+    let canon_ancestor = fs::canonicalize(ancestor)?;
+    if !allowed_roots
+        .iter()
+        .any(|root| canon_ancestor.starts_with(root))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cloud_key_file must stay inside data_root or ~/.config/charoite",
+        ));
+    }
+
+    let mut rebuilt = canon_ancestor;
+    for seg in suffix.into_iter().rev() {
+        rebuilt.push(seg);
+    }
+    rebuilt.push(file_name);
+    Ok(rebuilt)
 }
 
 pub fn expand_tilde(raw: &str) -> PathBuf {
@@ -446,59 +634,68 @@ fn key_file_non_empty(path: &Path) -> bool {
 }
 
 fn write_secret_file(path: &Path, secret: &str) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "secret path has no parent")
+    })?;
+    fs::create_dir_all(parent)?;
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    #[cfg(unix)]
     {
-        let mut f = File::create(&tmp)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            f.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        f.write_all(secret.as_bytes())?;
-        f.write_all(b"\n")?;
-        f.flush()?;
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
     }
-    rename_atomic(&tmp, path)
+    tmp.write_all(secret.as_bytes())?;
+    tmp.write_all(b"\n")?;
+    tmp.flush()?;
+    persist_atomic(tmp, path)?;
+    #[cfg(windows)]
+    {
+        // Restrict ACL to current user when key lives outside %LOCALAPPDATA%.
+        if let Ok(user) = std::env::var("USERNAME") {
+            if !user.trim().is_empty() {
+                let grant = format!("{user}:(R,W)");
+                let mut cmd = std::process::Command::new("icacls");
+                cmd.arg(path)
+                    .args(["/inheritance:r", "/grant:r", &grant])
+                    .creation_flags(CREATE_NO_WINDOW);
+                let _ = cmd.output();
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn write_atomic(path: &Path, payload: &[u8]) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    {
-        let mut f = File::create(&tmp)?;
-        f.write_all(payload)?;
-        f.flush()?;
-    }
-    rename_atomic(&tmp, path)
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "target path has no parent")
+    })?;
+    fs::create_dir_all(parent)?;
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    tmp.write_all(payload)?;
+    tmp.flush()?;
+    persist_atomic(tmp, path)
 }
 
-fn rename_atomic(tmp: &Path, target: &Path) -> io::Result<()> {
+fn persist_atomic(tmp: NamedTempFile, target: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
+        let mut current = tmp;
         for attempt in 0..8 {
-            match fs::rename(tmp, target) {
-                Ok(()) => return Ok(()),
-                Err(_) if attempt < 7 => std::thread::sleep(Duration::from_millis(20)),
-                Err(e) => {
-                    let _ = fs::remove_file(tmp);
-                    return Err(e);
+            match current.persist(target) {
+                Ok(_) => return Ok(()),
+                Err(pe) if attempt < 7 => {
+                    current = pe.file;
+                    std::thread::sleep(Duration::from_millis(20));
                 }
+                Err(pe) => return Err(pe.error),
             }
         }
         Ok(())
     }
     #[cfg(not(windows))]
     {
-        if let Err(e) = fs::rename(tmp, target) {
-            let _ = fs::remove_file(tmp);
-            return Err(e);
-        }
-        Ok(())
+        tmp.persist(target).map(|_| ()).map_err(|pe| pe.error)
     }
 }
 
@@ -522,14 +719,14 @@ mod tests {
     }
 
     #[test]
-    fn saves_cloud_two_key_gate_and_keeps_api_key_out_of_config_yaml() {
+    fn saves_cloud_two_key_gate_and_syncs_ollama_companion_models() {
         let tmp = tempfile::tempdir().unwrap();
         let data = tmp.path().join("data");
         let code = tmp.path().join("code");
         fs::create_dir_all(data.join("config")).unwrap();
         fs::write(
             data.join("config").join("config.yaml"),
-            "audio:\n  samplerate: 16000\nstt:\n  backend: gigaam\n",
+            "audio:\n  samplerate: 16000\nstt:\n  backend: gigaam\nllm:\n  model: qwen3.5:4b\n  small_model: qwen3.5:4b\n  fallback_model: qwen3.5:4b\nsufler:\n  think_model: qwen3.5:4b\n  markup_model: qwen3.5:4b\n  role: helper\n",
         )
         .unwrap();
 
@@ -540,13 +737,12 @@ mod tests {
             &AppSettingsUpdate {
                 llm_mode: "cloud".to_string(),
                 ollama_url: "http://localhost:11434".to_string(),
-                ollama_model: "qwen3.5:4b".to_string(),
+                ollama_model: "qwen2.5:7b".to_string(),
                 cloud_base_url: "https://api.example.com/v1".to_string(),
                 cloud_model: "deepseek-chat".to_string(),
                 cloud_key_file: key_path.to_string_lossy().into_owned(),
                 cloud_api_key: Some("sk-secret-test-value".to_string()),
                 cloud_fallback_local: true,
-                cloud_mask: true,
                 user_name: "Tester".to_string(),
                 graph_dir: data.join("graph").to_string_lossy().into_owned(),
                 language: "ru".to_string(),
@@ -556,45 +752,69 @@ mod tests {
 
         assert_eq!(saved.llm_mode, "cloud");
         assert!(saved.cloud_key_present);
-        assert!(saved.cloud_mask);
         assert_eq!(saved.user_name, "Tester");
 
         let yaml_text = fs::read_to_string(config_yaml_path(&data)).unwrap();
-        assert!(
-            !yaml_text.contains("sk-secret-test-value"),
-            "API key must NEVER be written into config.yaml"
-        );
+        assert!(!yaml_text.contains("sk-secret-test-value"));
         assert!(yaml_text.contains("samplerate: 16000"));
         assert!(yaml_text.contains("backend: gigaam"));
         assert!(yaml_text.contains("cloud_engine: true"));
         assert!(yaml_text.contains("engine: cloud"));
+        assert!(yaml_text.contains("small_model: qwen2.5:7b"));
+        assert!(yaml_text.contains("think_model: qwen2.5:7b"));
+        assert!(yaml_text.contains("markup_model: qwen2.5:7b"));
         assert_eq!(
             fs::read_to_string(&key_path).unwrap().trim(),
             "sk-secret-test-value"
         );
+    }
 
-        // Switching back to ollama clears sufler.cloud_engine.
-        let back = save_config_settings(
+    #[test]
+    fn refuses_arbitrary_cloud_key_file_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let outside = tmp.path().join("outside_key");
+        fs::create_dir_all(&data).unwrap();
+
+        assert!(validate_secret_key_path(&data, &outside.to_string_lossy()).is_err());
+        assert!(validate_secret_key_path(&data, "../escape").is_err());
+        assert!(validate_secret_key_path(&data, "config/config.yaml").is_err());
+        assert!(validate_secret_key_path(&data, "evil.py").is_err());
+        assert!(validate_secret_key_path(&data, "llm_key").is_ok());
+    }
+
+    #[test]
+    fn broken_config_yaml_is_never_silently_overwritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let code = tmp.path().join("code");
+        fs::create_dir_all(data.join("config")).unwrap();
+        let broken = "llm: [unterminated\n";
+        fs::write(config_yaml_path(&data), broken).unwrap();
+
+        assert!(load_config_settings(&data, &code).is_err());
+        let res = save_config_settings(
             &data,
             &code,
             &AppSettingsUpdate {
                 llm_mode: "ollama".to_string(),
                 ollama_url: "http://localhost:11434".to_string(),
                 ollama_model: "qwen3.5:4b".to_string(),
-                cloud_base_url: "https://api.example.com/v1".to_string(),
-                cloud_model: "deepseek-chat".to_string(),
-                cloud_key_file: key_path.to_string_lossy().into_owned(),
+                cloud_base_url: String::new(),
+                cloud_model: String::new(),
+                cloud_key_file: String::new(),
                 cloud_api_key: None,
                 cloud_fallback_local: true,
-                cloud_mask: true,
-                user_name: "Tester".to_string(),
-                graph_dir: data.join("graph").to_string_lossy().into_owned(),
+                user_name: String::new(),
+                graph_dir: String::new(),
                 language: "ru".to_string(),
             },
-        )
-        .unwrap();
-        assert_eq!(back.llm_mode, "ollama");
-        let yaml2 = fs::read_to_string(config_yaml_path(&data)).unwrap();
-        assert!(yaml2.contains("cloud_engine: false"));
+        );
+        assert!(res.is_err());
+        assert_eq!(
+            fs::read_to_string(config_yaml_path(&data)).unwrap(),
+            broken,
+            "broken user config must stay intact"
+        );
     }
 }

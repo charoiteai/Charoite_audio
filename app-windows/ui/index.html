@@ -96,7 +96,7 @@
             Режим LLM
             <select id="sel-llm-mode">
               <option value="ollama">Локальная Ollama (без сети)</option>
-              <option value="cloud">Облачный шлюз за маской ПДн</option>
+              <option value="cloud">Облачный шлюз OpenAI (живой чат без маски ПДн)</option>
             </select>
           </label>
           <label>
@@ -126,17 +126,17 @@
 
         <div id="box-cloud" class="subbox">
           <h3>Параметры облачного шлюза (OpenAI-совместимый)</h3>
+          <p class="warn-note">Внимание: режим cloud_engine отправляет живые подсказки и реплики на указанный шлюз без маски ПДн (маска cloud_mask в ядре действует только на поствстречный cloud_enrich). Для полностью локальной работы выберите Ollama.</p>
           <div class="grid">
             <label>Cloud Base URL <input id="inp-cloud-url" type="text" placeholder="https://api.example.com/v1" /></label>
             <label>Cloud Model <input id="inp-cloud-model" type="text" placeholder="deepseek-chat" /></label>
-            <label>Файл ключа (не хранится в config.yaml) <input id="inp-cloud-key-file" type="text" /></label>
+            <label>Файл ключа (внутри data_root или ~/.config/charoite) <input id="inp-cloud-key-file" type="text" /></label>
             <label>
               Новый API-ключ (<span id="cloud-key-badge">не задан</span>)
               <input id="inp-cloud-key" type="password" placeholder="Оставьте пустым, чтобы не менять" />
             </label>
           </div>
           <div class="checks">
-            <label class="check"><input id="chk-cloud-mask" type="checkbox" checked /> Маска ПДн перед отправкой в облако (cloud_mask)</label>
             <label class="check"><input id="chk-cloud-fallback" type="checkbox" checked /> Откат на локальную Ollama при пропадании сети</label>
           </div>
         </div>
