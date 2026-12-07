@@ -310,3 +310,32 @@ def test_runtime_lock_targets_macos_14_and_upgrade_flag_reaches_uv(monkeypatch, 
     assert lrd.compile_lock(target, "/bin/uv", upgrade=True) == 0
     assert "--upgrade" not in seen[0]
     assert "--upgrade" in seen[1]
+
+
+def test_windows_runtime_lock_covers_pyproject_with_hashes():
+    """Windows x86_64 lock имеет хеши на каждый пакет и не отстаёт от pyproject.toml."""
+    import lock_runtime_deps as lrd
+    win_lock = ROOT / "requirements-runtime-windows.lock"
+    assert win_lock.exists(), (
+        "нет requirements-runtime-windows.lock — соберите: "
+        ".venv/bin/python scripts/lock_runtime_deps.py windows")
+    text = win_lock.read_text(encoding="utf-8")
+    assert "x86_64-pc-windows-msvc" in text[:2000]
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if not re.match(r"^[A-Za-z0-9][\w.\-]*==", line):
+            continue
+        end = next((j for j in range(i + 1, len(lines))
+                    if re.match(r"^[A-Za-z0-9][\w.\-]*==", lines[j])), len(lines))
+        pkg = line.split("==")[0]
+        assert "--hash=sha256:" in " ".join(lines[i:end]), f"{pkg} в windows lock без хеша"
+    pins = {lrd.dist_name(m.group(1)): m.group(2)
+            for line in lines
+            if (m := re.match(r"^([A-Za-z0-9][\w.\-]*)==([^\s;\\]+)", line))}
+    missing = _dep_names(lrd.runtime_deps()) - set(pins)
+    assert not missing, f"нет в windows lock: {sorted(missing)}"
+    for spec in lrd.runtime_deps():
+        req = Requirement(spec)
+        ver = pins[lrd.dist_name(req.name)]
+        assert req.specifier.contains(ver, prereleases=True), (
+            f"windows lock: {req.name}=={ver} не удовлетворяет {spec}")

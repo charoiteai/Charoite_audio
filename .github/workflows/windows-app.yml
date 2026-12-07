@@ -1,13 +1,16 @@
 name: Windows app
 
 on:
+  workflow_dispatch:
   push:
     paths:
       - "app-windows/**"
+      - "requirements-runtime-windows.lock"
       - ".github/workflows/windows-app.yml"
   pull_request:
     paths:
       - "app-windows/**"
+      - "requirements-runtime-windows.lock"
       - ".github/workflows/windows-app.yml"
 
 permissions:
@@ -19,7 +22,7 @@ concurrency:
 
 jobs:
   windows-build-and-test:
-    name: cargo test, build & PCM E2E (windows-latest)
+    name: cargo test, clippy, build & PCM E2E (windows-latest)
     runs-on: windows-latest
     timeout-minutes: 35
     steps:
@@ -32,12 +35,13 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - name: Cargo test and build (Tauri v2 + WASAPI)
+      - name: Cargo test, clippy and build (Tauri v2 + WASAPI)
         shell: bash
         timeout-minutes: 22
         run: |
           cd app-windows/src-tauri
           cargo test
+          cargo clippy --all-targets -- -D warnings
           cargo build --bins
       - name: Python runtime deps
         shell: bash
@@ -48,3 +52,46 @@ jobs:
         timeout-minutes: 2
         run: |
           python app-windows/tools/verify_pcm_bridge.py app-windows/src-tauri/target/debug/charoite-win-diag.exe
+
+  windows-pilot-bundle:
+    name: Portable pilot bundle (x86_64 Windows)
+    runs-on: windows-latest
+    needs: [windows-build-and-test]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 2
+        with:
+          persist-credentials: false
+      - name: Cargo release build (Tauri v2 binaries)
+        shell: bash
+        timeout-minutes: 24
+        run: |
+          cd app-windows/src-tauri
+          cargo build --release --bins
+      - name: Assemble portable pilot bundle with locked embedded Python
+        shell: pwsh
+        timeout-minutes: 13
+        run: |
+          ./app-windows/tools/build_pilot_bundle.ps1 -OutDir dist-windows -SkipCargoBuild
+      - name: Verify pilot bundle SHA256 and diagnostic binary
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          $expected = ((Get-Content dist-windows/Charoite-Windows-Pilot-x86_64.zip.sha256) -split "\s+")[0].ToLowerInvariant()
+          $actual = (Get-FileHash dist-windows/Charoite-Windows-Pilot-x86_64.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($expected -ne $actual) { throw "Bundle sha256 mismatch: $expected vs $actual" }
+          $json = & dist-windows/Charoite-Windows-Pilot/charoite-win-diag.exe devices | ConvertFrom-Json
+          if (-not $json.wasapi_supported) { throw "Expected wasapi_supported=true on Windows" }
+          Write-Host "Bundle verified: sha256=$actual, devices=$($json.devices.Count)"
+      - name: Upload portable Windows pilot artifact
+        uses: actions/upload-artifact@v7
+        timeout-minutes: 3
+        with:
+          name: Charoite-Windows-Pilot-x86_64
+          path: |
+            dist-windows/Charoite-Windows-Pilot-x86_64.zip
+            dist-windows/Charoite-Windows-Pilot-x86_64.zip.sha256
+          retention-days: 14
+          overwrite: true
+          if-no-files-found: error
