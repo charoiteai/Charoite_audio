@@ -1,34 +1,46 @@
-# Charoite Windows Shell (`app-windows/`)
+# Charoite Windows Client (`app-windows/`)
 
-Thin Tauri v2 desktop companion for Charoite on Windows x86_64 (pilot stage).
+Thin Tauri v2 desktop client for Charoite on Windows x86_64 (pilot MVP).
 
-## Architecture
+## Architecture & MVP Screens
 
 - **Audio producer (`src-tauri/src/wasapi_capture.rs`, `src-tauri/src/pcm_stream.rs`):**
   Captures Windows system audio via WASAPI loopback (`Direction::Capture` on the default
-  `Render` endpoint in `PollingShared` mode with silence fill) and microphone input,
-  writing growing mono `s16le` `.pcm` files opened with `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`
-  and publishing `data/sck_stream.json` (`engine: "wasapi"`) for `src/audio.py::TapStreamCapture`.
+  `Render` endpoint in `PollingShared` mode with 200 ms ring buffer, full packet draining,
+  native mix-format fallback, and wall-clock silence pacing) plus microphone input. Writes
+  growing mono `s16le` `.pcm` files opened with `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`
+  and publishes atomic `data/sck_stream.json` (`engine: "wasapi"`) for `src/audio.py::TapStreamCapture`.
 - **Daemon bridge (`src-tauri/src/daemon_bridge.rs`):**
   Spawns `python.exe src/daemon.py` with `CHAROITE_ROOT`, `PYTHONUTF8=1`, `PYTHONUNBUFFERED=1`,
-  and `CREATE_NO_WINDOW`, forwarding NDJSON events from stdout to the WebView2 UI and sending
-  single-line commands (`hint`, `summary`, `stop`) to stdin.
-- **UI (`ui/`):**
-  Zero-dependency HTML/CSS/JS frontend (no npm build chain) hosted by Tauri v2 with a system
-  tray icon.
+  and `CREATE_NO_WINDOW`, streaming NDJSON events to the UI, handling `autostop` in Rust, and
+  cleaning up orphaned audio producers on early exit.
+- **Settings & portable bundle (`src-tauri/src/settings.rs`):**
+  Auto-detects bundled `python/python.exe` and `code/src/daemon.py` next to `charoite-windows.exe`,
+  persists custom paths to `shell.json`, and edits `config/config.yaml` atomically with the
+  two-key cloud gate (`llm.engine: cloud` + `sufler.cloud_engine: true` + `sufler.cloud_mask: true`,
+  API key stored exclusively in `llm.cloud_key_file`, never inside `config.yaml`) or local Ollama.
+- **Workspace & protocol (`src-tauri/src/workspace.rs`):**
+  Provides meeting library (`Встречи-архив` + `transcripts/`), safe document viewer (path traversal
+  blocked), canonical protocol export via `scripts/protocol.py`, case-insensitive local graph/transcript
+  search, and runtime/ONNX environment diagnostics.
+- **Zero-npm UI (`ui/`):**
+  Four-tab HTML/CSS/JS interface (Recording & Live Transcript, Meetings & Protocol, Memory Search,
+  Settings & Diagnostics) with minimize-to-tray behavior.
 - **Diagnostics CLI (`charoite-win-diag`):**
-  - `charoite-win-diag devices` — prints JSON inventory of all WASAPI render/capture endpoints.
-  - `charoite-win-diag synthetic-stream <data_root> [duration_ms] [sample_rate]` — writes a live
-    dual-channel synthetic PCM stream + `data/sck_stream.json` for end-to-end Rust → Python
-    `TapStreamCapture` verification in CI without physical audio hardware.
+  - `charoite-win-diag devices` — prints JSON inventory of WASAPI render/capture endpoints.
+  - `charoite-win-diag synthetic-stream <data_root> [duration_ms] [sample_rate]` — live dual-channel
+    synthetic PCM stream for CI verification.
 
-## Local & CI commands
+## Portable Pilot Bundle
 
-```bash
-cd app-windows/src-tauri
-cargo test
-cargo build --bin charoite-win-diag
+Build a self-contained ZIP (`Charoite-Windows-Pilot-x86_64.zip` + `.sha256`) on Windows x86_64:
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File app-windows/tools/build_pilot_bundle.ps1 -OutDir dist-windows
 ```
 
-Windows builds (`windows-latest`) run automatically in `.github/workflows/windows-app.yml`,
-including the live Rust → Python `TapStreamCapture` interprocess check.
+The script verifies standalone CPython 3.12 against `SHA256SUMS`, installs all Windows x86_64
+dependencies with `--require-hashes -r requirements-runtime-windows.lock` (regenerated via
+`python scripts/lock_runtime_deps.py windows`), runs an ONNX/PII smoke import check, and bundles
+both Rust release binaries. `.github/workflows/windows-app.yml` builds, verifies, and uploads this
+pilot artifact automatically on `windows-latest`.

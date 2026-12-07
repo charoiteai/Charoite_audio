@@ -115,6 +115,7 @@ class Target:
     #: приложение в app/Package.swift). Строка `min-macos:` уходит в шапку лока,
     #: установщик движка сверяет её с машиной.
     min_macos: str = ""
+    python_platform: str = "macos"
 
 
 TARGETS = {
@@ -126,6 +127,13 @@ TARGETS = {
             "# --require-hashes, иначе в подписанный бандл уезжает то, что\n"
             "# лежало на PyPI в минуту сборки (аудит 16.08).\n",
         min_macos="14.0"),
+    "windows": Target(
+        CODE / "requirements-runtime.in", CODE / "requirements-runtime-windows.lock", runtime_deps,
+        source="# Сгенерировано scripts/lock_runtime_deps.py из pyproject.toml.\n"
+               "# Правьте pyproject, не этот файл.\n",
+        why="# Зачем: сборка встроенного python для Windows ставит зависимости с\n"
+            "# --require-hashes (x86_64-pc-windows-msvc), без плавающих версий с PyPI.\n",
+        python_platform="x86_64-pc-windows-msvc"),
     "nemotron": Target(
         CODE / "requirements-nemotron.in", CODE / "requirements-nemotron.lock", nemotron_deps,
         source="# Сгенерировано scripts/lock_runtime_deps.py nemotron из MLX_AUDIO_VERSION\n"
@@ -149,7 +157,7 @@ def compile_lock(target: Target, uv: str, *, upgrade: bool = False) -> int:
     # репозитории.
     cmd = [uv, "pip", "compile", target.input.name,
            "--generate-hashes", "--python-version", PYTHON_VERSION,
-           "--python-platform", "macos", "-o", target.lock.name]
+           "--python-platform", target.python_platform, "-o", target.lock.name]
     if upgrade:
         cmd.append("--upgrade")
     env = dict(os.environ)

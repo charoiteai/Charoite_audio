@@ -9,45 +9,162 @@
 <body>
   <header class="topbar">
     <div class="brand">
-      <span id="dot" class="dot idle"></span>
+      <span class="dot idle" id="dot"></span>
       <h1>Charoite</h1>
-      <span id="state-label" class="badge">Ожидание</span>
+      <span class="badge" id="state-label">Ожидание</span>
     </div>
-    <div class="controls">
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="live">Запись</button>
+      <button class="tab" data-tab="meetings">Встречи и протокол</button>
+      <button class="tab" data-tab="search">Поиск по памяти</button>
+      <button class="tab" data-tab="settings">Настройки</button>
+    </nav>
+    <div class="actions">
       <button id="btn-start" class="primary">Начать запись</button>
-      <button id="btn-stop" disabled>Остановить</button>
-      <button id="btn-hint" disabled>Подсказка</button>
-      <button id="btn-summary" disabled>Минутки</button>
+      <button id="btn-stop" disabled>Стоп</button>
     </div>
   </header>
 
-  <main class="layout">
-    <section class="panel feed-panel">
-      <h2>Живая стенограмма и события</h2>
-      <div id="feed" class="feed"></div>
+  <main>
+    <!-- Вкладка 1: Живая запись и транскрипт -->
+    <section class="tab-panel active" id="tab-live">
+      <div class="card">
+        <div class="row-between">
+          <h2>Живой транскрипт и подсказки</h2>
+          <div class="inline-actions">
+            <button id="btn-hint" disabled>Подсказка</button>
+            <button id="btn-summary" disabled>Саммари</button>
+            <button id="btn-clear-feed">Очистить</button>
+          </div>
+        </div>
+        <div id="feed" class="feed"></div>
+      </div>
+
+      <details class="card">
+        <summary>Журнал демона (stderr)</summary>
+        <pre id="stderr-out" class="code"></pre>
+      </details>
     </section>
 
-    <aside class="panel side-panel">
-      <h2>Пути контура</h2>
-      <label>Python
-        <input id="inp-python" type="text" placeholder="python.exe" />
-      </label>
-      <label>Код Charoite
-        <input id="inp-code" type="text" placeholder="C:\Charoite" />
-      </label>
-      <label>Папка данных (CHAROITE_ROOT)
-        <input id="inp-data" type="text" placeholder="%LOCALAPPDATA%\Charoite" />
-      </label>
-      <button id="btn-save-paths">Сохранить пути</button>
+    <!-- Вкладка 2: Встречи и протокол -->
+    <section class="tab-panel" id="tab-meetings">
+      <div class="split">
+        <div class="card sidebar-list">
+          <div class="row-between">
+            <h2>Библиотека встреч</h2>
+            <button id="btn-refresh-meetings">Обновить</button>
+          </div>
+          <div id="meetings-list" class="list"></div>
+        </div>
 
-      <h2>Диагностика WASAPI</h2>
-      <button id="btn-devices">Проверить устройства</button>
-      <pre id="devices-out" class="diag">Нажмите «Проверить устройства»</pre>
+        <div class="card viewer-pane">
+          <div class="row-between">
+            <h2 id="viewer-title">Выберите встречу</h2>
+            <div class="inline-actions">
+              <button id="btn-doc-minutes" disabled>Минутки</button>
+              <button id="btn-doc-summary" disabled>Саммари</button>
+              <button id="btn-doc-transcript" disabled>Стенограмма</button>
+              <button id="btn-gen-protocol" class="primary" disabled>Протокол (plain)</button>
+              <button id="btn-copy-doc" disabled>Копировать</button>
+            </div>
+          </div>
+          <pre id="doc-viewer" class="doc-viewer">Выберите встречу слева или откройте документ из поиска.</pre>
+        </div>
+      </div>
+    </section>
 
-      <h2>Журнал демона (stderr)</h2>
-      <pre id="stderr-out" class="diag"></pre>
-    </aside>
+    <!-- Вкладка 3: Поиск по памяти -->
+    <section class="tab-panel" id="tab-search">
+      <div class="card">
+        <h2>Поиск по графу и стенограммам</h2>
+        <div class="search-bar">
+          <input id="inp-search" type="text" placeholder="Введите слова для поиска (например: сроки интеграции)" />
+          <button id="btn-search" class="primary">Найти</button>
+        </div>
+        <div id="search-status" class="muted"></div>
+        <div id="search-results" class="list"></div>
+      </div>
+    </section>
+
+    <!-- Вкладка 4: Настройки (LLM: Облако с маской / Ollama, пути, диагностика) -->
+    <section class="tab-panel" id="tab-settings">
+      <div class="card">
+        <h2>Модель и приватность (config.yaml)</h2>
+        <p class="muted" id="cfg-path-label"></p>
+        <div class="grid">
+          <label>
+            Режим LLM
+            <select id="sel-llm-mode">
+              <option value="ollama">Локальная Ollama (без сети)</option>
+              <option value="cloud">Облачный шлюз за маской ПДн</option>
+            </select>
+          </label>
+          <label>
+            Язык документов
+            <select id="sel-language">
+              <option value="ru">Русский (ru)</option>
+              <option value="en">English (en)</option>
+            </select>
+          </label>
+          <label>
+            Ваше имя (суфлёр и протоколы)
+            <input id="inp-user-name" type="text" placeholder="Например: Алексей" />
+          </label>
+          <label>
+            Папка графа (Obsidian / архив)
+            <input id="inp-graph-dir" type="text" placeholder="Пусто или путь к папке графа" />
+          </label>
+        </div>
+
+        <div id="box-ollama" class="subbox">
+          <h3>Параметры Ollama</h3>
+          <div class="grid">
+            <label>URL Ollama <input id="inp-ollama-url" type="text" /></label>
+            <label>Модель <input id="inp-ollama-model" type="text" /></label>
+          </div>
+        </div>
+
+        <div id="box-cloud" class="subbox">
+          <h3>Параметры облачного шлюза (OpenAI-совместимый)</h3>
+          <div class="grid">
+            <label>Cloud Base URL <input id="inp-cloud-url" type="text" placeholder="https://api.example.com/v1" /></label>
+            <label>Cloud Model <input id="inp-cloud-model" type="text" placeholder="deepseek-chat" /></label>
+            <label>Файл ключа (не хранится в config.yaml) <input id="inp-cloud-key-file" type="text" /></label>
+            <label>
+              Новый API-ключ (<span id="cloud-key-badge">не задан</span>)
+              <input id="inp-cloud-key" type="password" placeholder="Оставьте пустым, чтобы не менять" />
+            </label>
+          </div>
+          <div class="checks">
+            <label class="check"><input id="chk-cloud-mask" type="checkbox" checked /> Маска ПДн перед отправкой в облако (cloud_mask)</label>
+            <label class="check"><input id="chk-cloud-fallback" type="checkbox" checked /> Откат на локальную Ollama при пропадании сети</label>
+          </div>
+        </div>
+
+        <div class="inline-actions">
+          <button id="btn-save-settings" class="primary">Сохранить настройки</button>
+          <span id="settings-msg" class="muted"></span>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Пути рантайма (shell.json)</h2>
+        <div class="grid">
+          <label>Python executable <input id="inp-python" type="text" /></label>
+          <label>Charoite code root <input id="inp-code" type="text" /></label>
+          <label>Data root (CHAROITE_ROOT) <input id="inp-data" type="text" /></label>
+        </div>
+        <div class="inline-actions">
+          <button id="btn-save-paths">Сохранить пути</button>
+          <button id="btn-check-env">Проверить окружение</button>
+          <button id="btn-devices">Проверить аудио (WASAPI)</button>
+        </div>
+        <div id="env-report" class="list"></div>
+        <pre id="devices-out" class="code"></pre>
+      </div>
+    </section>
   </main>
+
   <script src="app.js"></script>
 </body>
 </html>
