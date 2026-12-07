@@ -215,27 +215,25 @@ fn list_wasapi_devices_win() -> AudioInventory {
         (Direction::Capture, "capture", default_capture_id.as_deref()),
     ] {
         if let Ok(coll) = enumerator.get_device_collection(dir) {
-            for item in &coll {
-                if let Ok(dev) = item {
-                    let name = dev
-                        .get_friendlyname()
-                        .unwrap_or_else(|_| "<unknown>".to_string());
-                    let state = dev
-                        .get_state()
-                        .map(|s| format!("{s:?}"))
-                        .unwrap_or_else(|_| "unknown".to_string());
-                    let dev_id = dev.get_id().ok();
-                    let is_default = match (def_id, dev_id.as_deref()) {
-                        (Some(a), Some(b)) => a == b,
-                        _ => false,
-                    };
-                    devices.push(AudioDeviceInfo {
-                        name,
-                        direction: dir_label.to_string(),
-                        state,
-                        is_default,
-                    });
-                }
+            for dev in (&coll).into_iter().flatten() {
+                let name = dev
+                    .get_friendlyname()
+                    .unwrap_or_else(|_| "<unknown>".to_string());
+                let state = dev
+                    .get_state()
+                    .map(|s| format!("{s:?}"))
+                    .unwrap_or_else(|_| "unknown".to_string());
+                let dev_id = dev.get_id().ok();
+                let is_default = match (def_id, dev_id.as_deref()) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => false,
+                };
+                devices.push(AudioDeviceInfo {
+                    name,
+                    direction: dir_label.to_string(),
+                    state,
+                    is_default,
+                });
             }
         }
     }
