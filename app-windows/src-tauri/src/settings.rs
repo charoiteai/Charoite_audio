@@ -478,7 +478,10 @@ pub fn save_config_settings(
         // Two-key cloud gate: both llm.engine == "cloud" and sufler.cloud_engine == true.
         let is_cloud = mode == "cloud";
         set_bool(sufler, "cloud_engine", is_cloud);
-        if !is_cloud {
+        if is_cloud {
+            // LocalLoopbackAuthority in src/daemon.py refuses live_feed with cloud LLM.
+            set_bool(sufler, "live_feed", false);
+        } else {
             // Advertised offline Ollama mode must also disable independent cloud gates.
             set_bool(sufler, "cloud_live", false);
             set_bool(sufler, "cloud_hints", false);
@@ -806,6 +809,7 @@ mod tests {
         assert!(yaml_text.contains("samplerate: 16000"));
         assert!(yaml_text.contains("backend: gigaam"));
         assert!(yaml_text.contains("cloud_engine: true"));
+        assert!(yaml_text.contains("live_feed: false"));
         assert!(yaml_text.contains("engine: cloud"));
         assert!(yaml_text.contains("small_model: qwen2.5:7b"));
         assert!(yaml_text.contains("think_model: qwen2.5:7b"));

@@ -35,6 +35,7 @@ pub struct AppStatus {
 struct InnerState {
     paths: RuntimePaths,
     starting: bool,
+    saving_settings: bool,
     session_gen: u64,
     exited_gen: Option<u64>,
     daemon: Option<DaemonBridge>,
@@ -48,6 +49,7 @@ impl Default for AppState {
         Self(Arc::new(Mutex::new(InnerState {
             paths: RuntimePaths::load_or_default(),
             starting: false,
+            saving_settings: false,
             session_gen: 0,
             exited_gen: None,
             daemon: None,
@@ -184,13 +186,31 @@ async fn save_settings(
 ) -> Result<AppSettings, String> {
     let shared = Arc::clone(&state.0);
     tauri::async_runtime::spawn_blocking(move || {
+        // Atomically reserve saving_settings so start_recording cannot race
+        // with config.yaml updates and launch a session with stale privacy mode.
         let (paths, active_recording) = {
             let mut inner = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.saving_settings {
+                return Err("Settings save is already in progress".to_string());
+            }
             let active = inner.starting
                 || inner.capture.is_some()
                 || inner.daemon.as_mut().map(|d| d.is_running()).unwrap_or(false);
+            inner.saving_settings = true;
             (inner.paths.clone(), active)
         };
+
+        struct SavingGuard(Arc<Mutex<InnerState>>);
+        impl Drop for SavingGuard {
+            fn drop(&mut self) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .saving_settings = false;
+            }
+        }
+        let _guard = SavingGuard(Arc::clone(&shared));
+
         let data_p = PathBuf::from(&paths.data_root);
         let code_p = PathBuf::from(&paths.code_root);
         if active_recording {
@@ -301,6 +321,9 @@ async fn start_recording(
     tauri::async_runtime::spawn_blocking(move || {
         let (paths, gen_id) = {
             let mut inner = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.saving_settings {
+                return Err("Settings save is in progress, try again".to_string());
+            }
             if inner.starting
                 || inner.capture.is_some()
                 || inner.daemon.as_mut().map(|d| d.is_running()).unwrap_or(false)
