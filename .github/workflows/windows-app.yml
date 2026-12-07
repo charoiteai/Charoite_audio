@@ -1,0 +1,50 @@
+name: Windows app
+
+on:
+  push:
+    paths:
+      - "app-windows/**"
+      - ".github/workflows/windows-app.yml"
+  pull_request:
+    paths:
+      - "app-windows/**"
+      - ".github/workflows/windows-app.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  windows-build-and-test:
+    name: cargo test, build & PCM E2E (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        timeout-minutes: 3
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Cargo test and build (Tauri v2 + WASAPI)
+        shell: bash
+        timeout-minutes: 22
+        run: |
+          cd app-windows/src-tauri
+          cargo test
+          cargo build --bins
+      - name: Python runtime deps
+        shell: bash
+        timeout-minutes: 5
+        run: pip -q install .
+      - name: End-to-end Rust -> Python TapStreamCapture & WASAPI diag
+        shell: bash
+        timeout-minutes: 2
+        run: |
+          python app-windows/tools/verify_pcm_bridge.py app-windows/src-tauri/target/debug/charoite-win-diag.exe

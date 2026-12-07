@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Charoite — Windows</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span id="dot" class="dot idle"></span>
+      <h1>Charoite</h1>
+      <span id="state-label" class="badge">Ожидание</span>
+    </div>
+    <div class="controls">
+      <button id="btn-start" class="primary">Начать запись</button>
+      <button id="btn-stop" disabled>Остановить</button>
+      <button id="btn-hint" disabled>Подсказка</button>
+      <button id="btn-summary" disabled>Минутки</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="panel feed-panel">
+      <h2>Живая стенограмма и события</h2>
+      <div id="feed" class="feed"></div>
+    </section>
+
+    <aside class="panel side-panel">
+      <h2>Пути контура</h2>
+      <label>Python
+        <input id="inp-python" type="text" placeholder="python.exe" />
+      </label>
+      <label>Код Charoite
+        <input id="inp-code" type="text" placeholder="C:\Charoite" />
+      </label>
+      <label>Папка данных (CHAROITE_ROOT)
+        <input id="inp-data" type="text" placeholder="%LOCALAPPDATA%\Charoite" />
+      </label>
+      <button id="btn-save-paths">Сохранить пути</button>
+
+      <h2>Диагностика WASAPI</h2>
+      <button id="btn-devices">Проверить устройства</button>
+      <pre id="devices-out" class="diag">Нажмите «Проверить устройства»</pre>
+
+      <h2>Журнал демона (stderr)</h2>
+      <pre id="stderr-out" class="diag"></pre>
+    </aside>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>
