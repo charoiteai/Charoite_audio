@@ -862,6 +862,10 @@ class MeetingStatusStore:
     def _path(self, transcript: pathlib.Path) -> pathlib.Path:
         return self.directory / f"{self._key(transcript)}.json"
 
+    def read_status(self, transcript: pathlib.Path) -> dict[str, Any]:
+        """Прочитать текущий JSON-статус встречи (или пустой словарь, если файла нет)."""
+        return self._read(transcript)
+
     def _read(self, transcript: pathlib.Path) -> dict[str, Any]:
         try:
             data = json.loads(self._path(transcript).read_text(encoding="utf-8"))

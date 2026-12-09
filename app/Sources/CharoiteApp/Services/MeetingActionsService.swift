@@ -292,27 +292,41 @@ final class MeetingCardActionController: ObservableObject {
     @Published var actionMessage = ""
     @Published private(set) var plannedForget: PlannedForget?
     @Published private(set) var showForget = false
+    @Published var speakerInventory: MeetingSpeakerInventory?
+    @Published var speakerInventoryMeetingID: String?
+    @Published var plannedSpeakerRename: PlannedSpeakerRename?
+    @Published var showSpeakersSheet = false
+    @Published var speakerError = ""
 
     private(set) var displayedMeeting: MeetingProcessingSnapshot?
     private var actionID: UUID?
 
     private let scopeProvider: @MainActor () -> MeetingForgetScope?
-    private let runner: @Sendable (MeetingActionCommand) async -> MeetingActionResult
+    let speakerScopeProvider: @MainActor () -> MeetingSpeakerScope
+    let runner: @Sendable (MeetingActionCommand) async -> MeetingActionResult
     private let protocolRunner: (@MainActor (MeetingProcessingSnapshot) async -> MeetingActionResult)?
 
     convenience init() {
         self.init(
             scopeProvider: { MeetingForgetScope.current() },
+            speakerScopeProvider: { MeetingSpeakerScope.current() },
             runner: { await MeetingActionsService.execute($0) },
             protocolRunner: nil)
     }
 
     init(
         scopeProvider: @escaping @MainActor () -> MeetingForgetScope?,
+        speakerScopeProvider: (@MainActor () -> MeetingSpeakerScope)? = nil,
         runner: @escaping @Sendable (MeetingActionCommand) async -> MeetingActionResult,
         protocolRunner: (@MainActor (MeetingProcessingSnapshot) async -> MeetingActionResult)? = nil
     ) {
         self.scopeProvider = scopeProvider
+        self.speakerScopeProvider = speakerScopeProvider ?? {
+            if let forget = scopeProvider() {
+                return MeetingSpeakerScope(python: forget.python, graph: forget.graph)
+            }
+            return MeetingSpeakerScope.current()
+        }
         self.runner = runner
         self.protocolRunner = protocolRunner
     }
@@ -451,7 +465,19 @@ final class MeetingCardActionController: ObservableObject {
         }
     }
 
-    private func accepts(_ id: UUID, for meetingID: String) -> Bool {
+    func beginAction() -> UUID {
+        let id = UUID()
+        actionID = id
+        actionBusy = true
+        return id
+    }
+
+    func finishAction() {
+        actionID = nil
+        actionBusy = false
+    }
+
+    func accepts(_ id: UUID, for meetingID: String) -> Bool {
         actionID == id && displayedMeeting?.meetingID == meetingID
     }
 
@@ -461,6 +487,11 @@ final class MeetingCardActionController: ObservableObject {
         actionMessage = ""
         plannedForget = nil
         showForget = false
+        speakerInventory = nil
+        speakerInventoryMeetingID = nil
+        plannedSpeakerRename = nil
+        showSpeakersSheet = false
+        speakerError = ""
     }
 }
 

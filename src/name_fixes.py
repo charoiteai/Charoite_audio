@@ -58,9 +58,12 @@ _BAD_NAME = re.compile(r"[\[\]*|#\n⟦⟧]")
 # чтобы человек не искал байты там, где имя отвергли за длину или разметку.
 _MANGLED_NAME = "�"
 # строка участников: «**Участники:** …» в шапке минуток (посреди строки) и
-# «Участники (звучали в разговоре): …» в шапке стенограммы; хвост головы —
+# «Участники (звучали в разговоре): …» в шапке стенограммы (ru/en/zh); хвост головы —
 # только пробелы той же строки, не перевод строки (GLM r1 M4 по #548)
-_PARTICIPANTS = re.compile(r"^(?P<head>[^\n]*?(?<!\w)(?:\*\*)?Участники[^:\n]*:(?:\*\*)?[ \t]*)(?P<rest>[^\n]*)$", re.M)
+_PARTICIPANTS = re.compile(
+    r"^(?P<head>[^\n]*?(?<!\w)(?:\*\*)?(?:Участники|Participants|参会者)[^:：\n]*[:：](?:\*\*)?[ \t]*)(?P<rest>[^\n]*)$",
+    re.M,
+)
 MAX_NAME = 60
 
 # Три разные причины отказа по имени. Метка микрофона — прежние формулировки.
@@ -278,6 +281,84 @@ def plan(fixes: list[tuple[str, str, str]], headers: set[str], protected: set[st
             del mapping[label]
 
 
+class ManualPlan(typing.NamedTuple):
+    """План ручного переименования спикеров человеком из UI/CLI (№1209).
+
+    В отличие от машинного `plan()`, допускает слияние двух дорожек в одного
+    человека и правку имени/метки владельца (например, при импорте или записи
+    с телефона), сохраняя все форматные проверки и явные предупреждения.
+    """
+    mapping: dict[str, str]
+    merges: list[tuple[str, str]]
+    warnings: list[str]
+    dropped: list[str]
+
+
+def plan_manual(
+    fixes: list[tuple[str, str]],
+    headers: set[str],
+    protected: set[str] | NameGuard,
+    dropped: list[str] | None = None,
+) -> ManualPlan:
+    """Проверить ручные переименования спикеров (метка → новое имя)."""
+    mapping: dict[str, str] = {}
+    local_dropped: list[str] = []
+    warnings: list[str] = []
+    guard = _as_guard(protected)
+
+    for raw_label, raw_name in fixes:
+        label = (raw_label or "").strip()
+        name = (raw_name or "").strip()
+        reason = ""
+        if not label:
+            reason = "пустая метка"
+        elif label == name:
+            reason = "то же имя"
+        elif _MANGLED_NAME in name:
+            reason = "в имени нечитаемый байт"
+        elif (
+            not name
+            or channel_labels.is_neutral_label(name)
+            or _BAD_NAME.search(name)
+            or len(name) > MAX_NAME
+        ):
+            reason = "имя не годится (заглушка, разметка или длина)"
+        elif label not in headers:
+            reason = "такой метки в заголовках реплик нет"
+        elif label in mapping:
+            reason = "метка уже исправлена другой строкой"
+        if reason:
+            line = f"«{label} → {name}» — {reason}"
+            local_dropped.append(line)
+            if dropped is not None:
+                dropped.append(line)
+            continue
+        mapping[label] = name
+
+    # Слияние: либо цель — живая непереименованная дорожка, либо две метки ведут в одно имя.
+    target_counts: dict[str, int] = {}
+    for target in mapping.values():
+        target_counts[target] = target_counts.get(target, 0) + 1
+    merges: list[tuple[str, str]] = []
+    for label, target in mapping.items():
+        if (target in headers and target not in mapping) or target_counts[target] > 1:
+            merges.append((label, target))
+    if merges:
+        merged_targets = ", ".join(dict.fromkeys(target for _, target in merges))
+        warnings.append(
+            f"слияние дорожек в «{merged_targets}» объединит реплики без обратного разделения "
+            "после следующей правки (копия до правки сохранится в .prev/)"
+        )
+    if guard.bare:
+        for target in dict.fromkeys(mapping.values()):
+            if pii_mask.same_name(target, guard.bare) and target not in guard.mic:
+                warnings.append(
+                    f"«{target}» совпадает с коротким именем владельца — "
+                    "укажите фамилию, чтобы не смешать тёзок в узле графа"
+                )
+    return ManualPlan(mapping=mapping, merges=merges, warnings=warnings, dropped=local_dropped)
+
+
 def _plain(text: str) -> str:
     """Одна строка без жирного: `**метка** → **имя**` снова стала бы _FIX."""
     return " ".join(text.replace("**", "").split())
@@ -357,7 +438,9 @@ def _word_map(text: str, mapping: dict[str, str]) -> str:
     return pat.sub(lambda m: mapping[m.group(0)], text)
 
 
-def rename_headers(text: str, mapping: dict[str, str]) -> tuple[str, int]:
+def rename_headers(
+    text: str, mapping: dict[str, str], *, exact_participants: bool = False
+) -> tuple[str, int]:
     """Заголовки реплик с меткой из `mapping` — под новым именем, и шапка
     «Участники (звучали в разговоре): …» тоже: по ней `participants_of`
     судит «не участник», и старое имя в шапке пропускало бы поручение
@@ -377,20 +460,54 @@ def rename_headers(text: str, mapping: dict[str, str]) -> tuple[str, int]:
         n += 1
         return "**" + mapping[spk] + "**" + m.group(0)[m.end("spk") + 2 - m.start():]
 
-    return rename_participants(transcript.BLOCK_RE.sub(sub, speech), mapping) + tail, n
+    updated = rename_participants(
+        transcript.BLOCK_RE.sub(sub, speech), mapping, exact_items=exact_participants
+    )
+    return updated + tail, n
 
 
-def rename_participants(text: str, mapping: dict[str, str]) -> str:
+def _dedup_exact_items(rest: str, mapping: dict[str, str]) -> str:
+    """Заменить элементы списка участников целиком и убрать дубли при слиянии."""
+    items = [part.strip() for part in rest.split(",")]
+    out: list[str] = []
+    seen: set[str] = set()
+    changed = False
+    for item in items:
+        if not item:
+            continue
+        mapped = mapping.get(item, item)
+        if mapped != item:
+            changed = True
+        if mapped in seen:
+            changed = True
+            continue
+        seen.add(mapped)
+        out.append(mapped)
+    if not changed:
+        return rest
+    return ", ".join(out)
+
+
+def rename_participants(
+    text: str, mapping: dict[str, str], *, exact_items: bool = False
+) -> str:
     """Строка участников («**Участники:** Сергей, Мария» в минутках,
     «Участники (звучали в разговоре): …» в стенограмме) — метки под новыми
     именами, целыми словами и одним проходом; остальной текст не трогается
-    (поручения — дело ревизии, см. модуль)."""
+    (поручения — дело ревизии, см. модуль).
+
+    При `exact_items=True` (ручное переименование/слияние, №1209) заменяет
+    только элементы списка целиком и убирает дубли при слиянии дорожек, не
+    задевая составные имена вроде «Иван Петров» при замене «Иван».
+    """
     if not mapping:
         return text
     m = _PARTICIPANTS.search(text)
     if not m:
         return text
-    return text[:m.start("rest")] + _word_map(m.group("rest"), mapping) + text[m.end("rest"):]
+    rest = m.group("rest")
+    replaced = _dedup_exact_items(rest, mapping) if exact_items else _word_map(rest, mapping)
+    return text[:m.start("rest")] + replaced + text[m.end("rest"):]
 
 
 def _machine_owned(live: pathlib.Path, key: str | None, text: str) -> bool:
@@ -401,21 +518,26 @@ def _machine_owned(live: pathlib.Path, key: str | None, text: str) -> bool:
 
 def rewrite_meeting_text(path: pathlib.Path, edit, *, live: pathlib.Path,
                          sha_key: str | None, what: str,
-                         keep_prev: bool, machine_fixup=None) -> tuple[int, bool]:
+                         keep_prev: bool, machine_fixup=None,
+                         restamp_sha: bool = True,
+                         always_fixup: bool = False) -> tuple[int, bool]:
     """Уже записанный текст встречи: сырой текст → owned по сырому → скраб → правка.
 
     Запись — только если итог отличается от сырого, тем же гейтом и повтором,
     что у ``safe_write.rewrite_file``. ``owned`` считается до скраба: хеш в
     сайдкаре снят с байтов на диске, и сравнение после замены пути сделало бы
     машинный файл ручным. Хеш пишется по байтам, которые ушли на диск, и только
-    при owned. ``.prev/`` — сырой текст той попытки, что записалась, и только
+    при ``owned`` и ``restamp_sha=True`` (ручная правка стенограммы передаёт
+    ``restamp_sha=False``, чтобы пересборка не затёрла имена диаризацией).
+    ``.prev/`` — сырой текст той попытки, что записалась, и только
     при ``keep_prev`` и правке больше нуля: его пишут перештамповки имён, как
     на базе. Запись ради одного скраба пути прошлое поколение не сдвигает.
     Канон минуток и перештамповка пересборки не пишут — там уже лежит прошлое
     поколение.
     Возвращает (счёт правки, была ли запись). Счёт скраба в это число не входит.
-    ``machine_fixup`` — доправка текста после правки, только у машинного
-    текста и только когда правка что-то изменила (плашка имён, #501).
+    ``machine_fixup`` — доправка текста после правки: у машинного текста, а при
+    ``always_fixup=True`` — и у ручного, когда правка что-то изменила (плашка
+    имён, #501, №1209).
     ``LostRace`` и ошибка чтения идут вызывающему как есть.
     """
     state: dict = {}
@@ -428,9 +550,7 @@ def rewrite_meeting_text(path: pathlib.Path, edit, *, live: pathlib.Path,
         owned = _machine_owned(live, sha_key, raw)
         scrubbed, _scrub = privacy.scrub_local_paths(raw)
         edited, n_edit = edit(scrubbed)
-        if machine_fixup is not None and owned and n_edit > 0:
-            # Только машинный текст: хеш ручной правки не трогаем (см.
-            # restamp_transcript). Доправка считается по тексту после правки.
+        if machine_fixup is not None and (owned or always_fixup) and n_edit > 0:
             edited = machine_fixup(edited)
         state.update(owned=owned, before=raw, fixed=edited, edit=n_edit)
         return edited, (1 if edited != raw else 0)
@@ -441,9 +561,58 @@ def rewrite_meeting_text(path: pathlib.Path, edit, *, live: pathlib.Path,
             # .prev — после удачной записи и текстом той попытки, что записалась
             # (DS M1, круг 2 по #553): при проигранной гонке исходник не теряется.
             _keep_prev(path.parent, path.name, state["before"])
-        if state.get("owned") and sha_key:
+        if restamp_sha and state.get("owned") and sha_key:
             live_sidecar.remember(live, sha_key, live_sidecar.sha(state["fixed"]))
     return state.get("edit", 0), bool(wrote)
+
+
+def restamp_transcript_manual(live: pathlib.Path, mapping: dict[str, str]) -> int:
+    """Ручное переименование спикеров стенограммы (№1209):
+    - не обновляет `transcript_sha256`, чтобы «Пересобрать результат» не затёр
+      имена повторной диаризацией (`human_edited_transcript`);
+    - всегда обновляет плашку `names_banner_for` при ненулевой правке;
+    - дедуплицирует строку участников при слиянии дорожек;
+    - сохраняет прежнюю версию в `.prev/`.
+    """
+    edit_n, _wrote = rewrite_meeting_text(
+        live,
+        lambda text: rename_headers(text, mapping, exact_participants=True),
+        live=live,
+        sha_key="transcript_sha256",
+        what="заголовки реплик не тронуты",
+        keep_prev=True,
+        machine_fixup=transcript.names_banner_for,
+        restamp_sha=False,
+        always_fixup=True,
+    )
+    return edit_n
+
+
+def restamp_minutes_manual(live: pathlib.Path, mapping: dict[str, str]) -> bool:
+    """Строка участников минуток при ручном переименовании спикеров (№1209).
+
+    `minutes_sha256` обновляется, если до правки минутки были машинными — иначе
+    последующее «Пересобрать результат» навсегда сочтёт минутки правленными
+    руками и не пересоберёт их с новыми именами (входной круг №1209, C1).
+    """
+    mpath = review_bridge.minutes_path(live)
+    if not mpath.is_file():
+        return False
+
+    def edit(text: str) -> tuple[str, int]:
+        fixed = rename_participants(text, mapping, exact_items=True)
+        return fixed, (0 if fixed == text else 1)
+
+    edit_n, _wrote = rewrite_meeting_text(
+        mpath,
+        edit,
+        live=live,
+        sha_key="minutes_sha256",
+        what="участники не тронуты",
+        keep_prev=True,
+        restamp_sha=True,
+    )
+    return edit_n > 0
 
 
 def restamp_transcript(live: pathlib.Path, mapping: dict[str, str]) -> int:

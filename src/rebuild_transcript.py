@@ -17,6 +17,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import live_sidecar
 import json
@@ -2776,6 +2777,47 @@ def mark_running(live: pathlib.Path) -> pathlib.Path | None:
         return None
     _RUNNING_LOCKS.append(fh)   # держим открытым — замок живёт, пока жив процесс
     return f
+
+
+@contextlib.contextmanager
+def hold_meeting_lock(live: pathlib.Path):
+    """Удерживать по-встречный flock пересборки на время блока (№1209).
+
+    Использует тот же pid-файл, что `mark_running`/`running_elsewhere`, и не
+    удаляет его при выходе (см. `mark_running`). Бросает `RunningElsewhere`,
+    если встречу уже держит пересборка или другая операция.
+    """
+    stamp = _lock_key(live)
+    if not stamp:
+        yield None
+        return
+    f = _pid_file(stamp)
+    fh = None
+    try:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        fh = f.open("a")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fh.close()
+            fh = None
+            raise RunningElsewhere("замок пересборки держит другой процесс") from None
+        fh.truncate(0)
+        fh.seek(0)
+        fh.write(str(os.getpid()))
+        fh.flush()
+    except OSError as e:
+        if fh is not None:
+            fh.close()
+            fh = None
+        log(f"отметка пересборки не взята ({e}): защита от двойного прогона снята")
+        yield None
+        return
+    try:
+        yield f
+    finally:
+        if fh is not None:
+            fh.close()
 
 
 def main():
