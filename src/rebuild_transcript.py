@@ -2876,6 +2876,7 @@ def main():
     try:
         cfg = yaml.safe_load((_root() / "config" / "config.yaml").read_text(encoding="utf-8"))
         publish(status.processing, live, "rebuilding_transcript")
+        edited_before = human_edited_transcript(live, live_meta(live))
         try:
             with debrief_pipeline.capture_final(live) as final_proof:
                 outcome = rebuild(live, cfg)
@@ -2891,16 +2892,27 @@ def main():
         graph_refinement_args = ["--skip-legacy-debrief", "--refinement-refused"] if refine_attempted else []
         # Повторная пересборка правленной вручную стенограммы (например, после
         # переименования спикеров в UI, №1209): `debrief_pipeline` намеренно
-        # отказывает в Stop-разборе на не-машинном финале (`canonical_final_unproven`),
-        # поэтому не проваливаем обновление минуток, саммари и графа в `error`.
+        # отказывает в Stop-разборе на не-машинном финале (`canonical_final_unproven`).
+        # Пропускаем Stop-разбор ТОЛЬКО когда: это не Stop-handoff и не --refinement-unbound,
+        # .debrief-handoff.json отсутствует, .debrief-binding.json уже существует,
+        # rebuild() действительно отработал по ветке human_edited_transcript и файл
+        # не менялся гонкой за время rebuild() (выходной круг 2 №1209, C1 + I1).
+        human_unchanged = False
+        if edited_before is not None and isinstance(outcome, pathlib.Path) and final_proof["sha256"] is None:
+            try:
+                human_unchanged = live_sidecar.sha(live.read_text(encoding="utf-8")) == live_sidecar.sha(edited_before)
+            except (OSError, UnicodeDecodeError):
+                human_unchanged = False
         human_rebuild_without_handoff = (
             handoff is None
-            and isinstance(outcome, pathlib.Path)
-            and final_proof["sha256"] is None
-            and human_edited_transcript(live, live_sidecar.read(live) or {}) is not None
+            and "--refinement-unbound" not in sys.argv[2:]
+            and not debrief_pipeline.handoff_path(live).exists()
+            and debrief_pipeline.binding_path(live).exists()
+            and human_unchanged
         )
         if refine_attempted and refinement_error is None:
             if human_rebuild_without_handoff:
+                graph_refinement_args = ["--skip-legacy-debrief", "--debrief-human-skip"]
                 log("стенограмма правлена вручную — уточнённый разбор (debrief-binding) "
                     "пропущен; обновляю минутки, саммари и граф")
             else:

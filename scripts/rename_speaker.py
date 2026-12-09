@@ -438,6 +438,7 @@ def apply_plan(
                         files_key=live.stem,
                         mode=meeting_archive.SummaryMode.ADOPT,
                         unhide=False,
+                        exclude_debrief=True,
                     )
                     archive_updated = archived is not None
                     if archived is not None:

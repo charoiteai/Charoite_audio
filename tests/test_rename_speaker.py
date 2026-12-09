@@ -394,37 +394,200 @@ def test_graph_lock_contention_refuses_cleanly(tmp_path):
         assert "граф занят" in r.stderr
 
 
-def test_rebuild_after_manual_speaker_rename_does_not_fail_on_debrief_binding(tmp_path, monkeypatch):
-    """Регрессия Critical #1 (выходной круг №1209): пересборка правленной вручную
-    стенограммы при наличии `.debrief-binding.json` не должна падать на
-    `canonical_final_unproven` и переводить встречу в `error`."""
+def test_rename_speaker_excludes_unaccepted_debrief_candidate_from_archive(tmp_path):
+    """Регрессия Minor #1 (выходной круг 2): `rename_speaker.py` передаёт
+    `exclude_debrief=True` и не переносит неподтверждённый кандидат разбора в архив."""
+    _data_root, graph, live, _mpath, _note, _docs, env = _setup_env(tmp_path, with_archive=True)
+    folder = graph / meeting_archive.ARCHIVE_DIR / "2026-08-03 11-30 — Планёрка"
+    archived_debrief = folder / "Разбор.md"
+    archived_debrief.write_text("# Принятый разбор\n", encoding="utf-8")
+
+    candidate = live.with_name(live.stem + "_разбор.md")
+    candidate.write_text("# Неподтверждённый кандидат\n", encoding="utf-8")
+    (live.parent / f"{live.name}.debrief-publication.json").write_text(
+        json.dumps({"owner": live.name, "publication_id": "pending"}),
+        encoding="utf-8",
+    )
+
+    res = _run(
+        [str(live), "--graph", str(graph), "--map", "Собеседник 1=Участник А", "--yes", "--json"],
+        env,
+    )
+    assert res.returncode == 0, res.stderr
+    assert archived_debrief.read_text(encoding="utf-8") == "# Принятый разбор\n"
+
+
+def test_rebuild_after_manual_speaker_rename_runs_real_graph_updater_end_to_end(tmp_path, monkeypatch):
+    """Регрессия Critical #1 (выходные круги 1–2 №1209): пересборка правленной
+    вручную стенограммы при наличии `.debrief-binding.json` прогоняет реальный
+    `graph_updater.main()` с `--debrief-human-skip`, завершается `ready`,
+    обновляет архив и не перезаписывает архивный `Разбор.md`."""
+    import graph_updater
+    import privacy
+
     data_root, graph, live, _mpath, note, _docs, env = _setup_env(tmp_path, with_debrief=True)
+    # Добиваем речь > 300 символов для полного пути graph_updater.
+    long_speech = live.read_text(encoding="utf-8") + "\n" + ("Подробное обсуждение сроков и задач. " * 15) + "\n"
+    live.write_text(long_speech, encoding="utf-8")
+    live_sidecar.remember(live, "transcript_sha256", live_sidecar.sha(long_speech))
+
+    folder = graph / meeting_archive.ARCHIVE_DIR / "2026-08-03 11-30 — Планёрка"
+    archived_debrief = folder / "Разбор.md"
+    archived_debrief.write_text("# Старый принятый разбор\n", encoding="utf-8")
+    candidate = live.with_name(live.stem + "_разбор.md")
+    candidate.write_text("# Кандидат разбора\n", encoding="utf-8")
+
     renamed = _run(
         [str(live), "--graph", str(graph), "--map", "Собеседник 1=Участник А", "--yes", "--json"],
         env,
     )
     assert renamed.returncode == 0, renamed.stderr
 
-    # Имитируем main() rebuild_transcript на правленной стенограмме с .debrief-binding.json:
-    # rebuild() вернёт live (human_edited_transcript), graph_updater завершится кодом 0.
     monkeypatch.setattr(rebuild_transcript, "_root", lambda: data_root)
+    monkeypatch.setattr(graph_updater, "_root", lambda: data_root)
     monkeypatch.setattr(rebuild_transcript, "rebuild", lambda path, cfg: path)
     monkeypatch.setattr(rebuild_transcript, "_yield_to_live", lambda *_a, **_k: None)
     monkeypatch.setattr(rebuild_transcript, "_take_rebuild_queue", lambda: None)
-    monkeypatch.setattr(rebuild_transcript, "find_meeting_note", lambda *_a, **_k: note)
+    monkeypatch.setattr(
+        graph_updater,
+        "extract",
+        lambda *_a, **_k: {
+            "название": "Планёрка",
+            "люди": [],
+            "системы": [],
+            "ядра": [],
+            "решения": [],
+            "задачи": [],
+            "открытые_вопросы": [],
+            "блокеры": [],
+            "резюме": "Обсудили сроки и задачи.",
+        },
+    )
+    monkeypatch.setattr(graph_updater, "run_post_hook", lambda *_a, **_k: None)
+    monkeypatch.setattr(graph_updater, "reindex_memory", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        meeting_archive,
+        "summary_pass",
+        lambda *_a, **_k: meeting_archive.SummaryOutcome(meeting_archive.SummaryOutcome.KEPT, "test"),
+    )
+    monkeypatch.setattr(privacy, "cloud_enrich_enabled", lambda *_a, **_k: False)
     seen_args: list[list[str]] = []
 
-    def fake_run(cmd, **_kwargs):
+    def run_real_graph_updater(cmd, **_kwargs):
         seen_args.append(list(cmd))
-        return subprocess.CompletedProcess(cmd, 0)
+        old_argv = sys.argv
+        sys.argv = ["graph_updater.py", *cmd[2:]]
+        rc = 0
+        try:
+            graph_updater.main()
+        except SystemExit as exc:
+            rc = exc.code if isinstance(exc.code, int) else 1
+        except Exception:  # noqa: BLE001 — реальное падение дочернего процесса
+            rc = 1
+        finally:
+            sys.argv = old_argv
+        return subprocess.CompletedProcess(cmd, rc)
 
-    monkeypatch.setattr(rebuild_transcript.subprocess, "run", fake_run)
+    monkeypatch.setattr(rebuild_transcript.subprocess, "run", run_real_graph_updater)
     monkeypatch.setattr(sys, "argv", ["rebuild_transcript.py", str(live)])
 
-    rebuild_transcript.main()
+    try:
+        rebuild_transcript.main()
+    finally:
+        for fh in rebuild_transcript._RUNNING_LOCKS:
+            fh.close()
+        rebuild_transcript._RUNNING_LOCKS.clear()
 
     status = MeetingStatusStore(data_root).read_status(live)
     assert status["state"] == "ready"
-    assert seen_args, "graph_updater обязан был запуститься"
-    assert "--refinement-refused" in seen_args[0]
-    assert "--skip-legacy-debrief" in seen_args[0]
+    assert seen_args
+    assert "--debrief-human-skip" in seen_args[0]
+    assert "--refinement-refused" not in seen_args[0]
+    assert archived_debrief.read_text(encoding="utf-8") == "# Старый принятый разбор\n"
+
+    # Короткая встреча с речью (< 300 символов) с --debrief-human-skip выходит EXIT_SHORT_REFINED,
+    # а не no_speech и не error.
+    short_live = data_root / "transcripts" / "2026-08-03_1215_Короткая.md"
+    short_text = "# Встреча 2026-08-03_1215 — Короткая\n\n**Участник А** [12:15]:\nКороткая реплика.\n"
+    short_live.write_text(short_text, encoding="utf-8")
+    old_argv = sys.argv
+    try:
+        sys.argv = ["graph_updater.py", str(short_live), "--skip-legacy-debrief", "--debrief-human-skip"]
+        try:
+            graph_updater.main()
+            raise AssertionError("expected EXIT_SHORT_REFINED")
+        except SystemExit as exc:
+            assert exc.code == graph_updater.EXIT_SHORT_REFINED
+    finally:
+        sys.argv = old_argv
+
+    # Путь без настроенного graph_dir с --debrief-human-skip завершается без RuntimeError и без _finish_refinement.
+    (data_root / "config" / "config.yaml").write_text(
+        "sufler:\n  user_name: Владелец Тестов\n  graph_dir: ''\n"
+        "log:\n  transcripts_dir: transcripts\n",
+        encoding="utf-8",
+    )
+    called_finish = False
+
+    def fail_if_finish(*_a, **_k):
+        nonlocal called_finish
+        called_finish = True
+        raise AssertionError("_finish_refinement must not run under --debrief-human-skip")
+
+    monkeypatch.setattr(graph_updater, "_finish_refinement", fail_if_finish)
+    old_argv = sys.argv
+    try:
+        sys.argv = ["graph_updater.py", str(live), "--skip-legacy-debrief", "--debrief-human-skip"]
+        graph_updater.main()
+    finally:
+        sys.argv = old_argv
+    assert called_finish is False
+
+
+def test_human_skip_never_bypasses_unbound_pending_handoff_or_write_final_race(tmp_path, monkeypatch):
+    """Регрессия Important #1 (выходной круг 2 №1209): предикат пропуска Stop-разбора
+    НЕ срабатывает на `--refinement-unbound`, неснятом `.debrief-handoff.json` и
+    гонке модификации стенограммы во время `rebuild()`."""
+    data_root, graph, live, _mpath, note, _docs, env = _setup_env(tmp_path, with_debrief=True)
+    monkeypatch.setattr(rebuild_transcript, "_root", lambda: data_root)
+    monkeypatch.setattr(rebuild_transcript, "_yield_to_live", lambda *_a, **_k: None)
+    monkeypatch.setattr(rebuild_transcript, "_take_rebuild_queue", lambda: None)
+    monkeypatch.setattr(rebuild_transcript, "find_meeting_note", lambda *_a, **_k: note)
+
+    def _run_expecting_error(argv: list[str]) -> None:
+        monkeypatch.setattr(sys, "argv", argv)
+        try:
+            rebuild_transcript.main()
+            raise AssertionError("expected RuntimeError on refused refinement")
+        except RuntimeError:
+            pass
+        finally:
+            for fh in rebuild_transcript._RUNNING_LOCKS:
+                fh.close()
+            rebuild_transcript._RUNNING_LOCKS.clear()
+        assert MeetingStatusStore(data_root).read_status(live)["state"] == "error"
+
+    # 1. Гонка: до rebuild() стенограмма машинная (edited_before is None),
+    # внутри rebuild() кто-то меняет файл, но final_proof["sha256"] остаётся None.
+    def racy_rebuild(path, _cfg):
+        path.write_text(path.read_text(encoding="utf-8") + "\nВнешняя правка.\n", encoding="utf-8")
+        return path
+
+    monkeypatch.setattr(rebuild_transcript, "rebuild", racy_rebuild)
+    monkeypatch.setattr(
+        rebuild_transcript.subprocess,
+        "run",
+        lambda cmd, **_k: subprocess.CompletedProcess(cmd, 0),
+    )
+    _run_expecting_error(["rebuild_transcript.py", str(live)])
+
+    # 2. --refinement-unbound на уже правленной стенограмме всё равно обязан отказать.
+    monkeypatch.setattr(rebuild_transcript, "rebuild", lambda path, _cfg: path)
+    _run_expecting_error(["rebuild_transcript.py", str(live), "--refinement-unbound"])
+
+    # 3. Неснятый .debrief-handoff.json рядом с .debrief-binding.json обязан отказать.
+    (live.parent / f"{live.name}.debrief-handoff.json").write_text(
+        json.dumps({"stamp": "2026-08-03_1130"}),
+        encoding="utf-8",
+    )
+    _run_expecting_error(["rebuild_transcript.py", str(live)])
