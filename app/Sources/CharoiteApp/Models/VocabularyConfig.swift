@@ -90,12 +90,11 @@ enum VocabularyConfig {
                     "The “Heard as” field cannot be empty.",
                     "「识别结果」字段不能为空。")))
             }
-            guard !wrong.contains("\n"), !wrong.contains("\r"),
-                  !right.contains("\n"), !right.contains("\r") else {
+            guard !containsDisallowedControl(wrong), !containsDisallowedControl(right) else {
                 return .failure(VocabularyValidationError(message: L.t(
-                    "Переводы строк внутри словаря не поддерживаются.",
-                    "Line breaks are not supported inside vocabulary entries.",
-                    "词典条目中不支持换行符。")))
+                    "Переводы строк и управляющие знаки внутри словаря не поддерживаются.",
+                    "Line breaks and control characters are not supported inside vocabulary entries.",
+                    "词典条目中不支持换行符和控制字符。")))
             }
             let folded = wrong.lowercased()
             guard !seen.contains(folded) else {
@@ -108,6 +107,13 @@ enum VocabularyConfig {
             result.append((wrong, right))
         }
         return .success(result)
+    }
+
+    private static func containsDisallowedControl(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            CharacterSet.newlines.contains(scalar)
+                || (scalar.value < 0x20 && scalar.value != 0x09)
+        }
     }
 
     @MainActor

@@ -892,28 +892,42 @@ def _has_duplicate_vocabulary_keys(text: str) -> bool:
     if not isinstance(node, yaml.MappingNode):
         return False
     loader = yaml.SafeLoader("")
+    loader.flatten_mapping(node)
     sufler_nodes = [
         v for k, v in node.value
-        if loader.construct_object(k, deep=True) == "sufler"
+        if k.tag != "tag:yaml.org,2002:merge" and loader.construct_object(k, deep=True) == "sufler"
     ]
     if not sufler_nodes:
         return False
     sufler_node = sufler_nodes[-1]
     if not isinstance(sufler_node, yaml.MappingNode):
         return False
+    explicit_vocab = [
+        v for k, v in sufler_node.value
+        if k.tag != "tag:yaml.org,2002:merge" and loader.construct_object(k, deep=True) == "vocabulary"
+    ]
+    if len(explicit_vocab) > 1:
+        return True
+    loader.flatten_mapping(sufler_node)
     vocab_nodes = [
         v for k, v in sufler_node.value
-        if loader.construct_object(k, deep=True) == "vocabulary"
+        if k.tag != "tag:yaml.org,2002:merge" and loader.construct_object(k, deep=True) == "vocabulary"
     ]
     if len(vocab_nodes) > 1:
         return True
     if len(vocab_nodes) == 1 and isinstance(vocab_nodes[0], yaml.MappingNode):
+        vocab_node = vocab_nodes[0]
         seen: set[object] = set()
-        for k, _ in vocab_nodes[0].value:
+        for k, _ in vocab_node.value:
+            if k.tag == "tag:yaml.org,2002:merge":
+                continue
             key = loader.construct_object(k, deep=True)
-            if key in seen:
+            try:
+                if key in seen:
+                    return True
+                seen.add(key)
+            except TypeError:
                 return True
-            seen.add(key)
     return False
 
 

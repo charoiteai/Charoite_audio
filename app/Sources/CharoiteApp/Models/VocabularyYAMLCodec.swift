@@ -125,8 +125,13 @@ enum VocabularyYAMLCodec {
     }
 
     private static func classifyVocabularyKey(_ afterIndent: String) -> KeyKind {
-        if afterIndent.hasPrefix("vocabulary:") {
+        if afterIndent == "vocabulary:"
+            || afterIndent.hasPrefix("vocabulary: ")
+            || afterIndent.hasPrefix("vocabulary:\t") {
             return .canonical
+        }
+        if afterIndent.hasPrefix("vocabulary:") {
+            return .unsupportedForm
         }
         for quoted in ["\"vocabulary\"", "'vocabulary'"] where afterIndent.hasPrefix(quoted) {
             let tail = afterIndent.dropFirst(quoted.count).drop(while: { $0 == " " || $0 == "\t" })
@@ -189,7 +194,7 @@ enum VocabularyYAMLCodec {
     }
 
     private static let plainKeywords: Set<String> = [
-        "null", "~", "true", "false", "yes", "no", "on", "off",
+        "null", "~", "true", "false", "yes", "no", "on", "off", "<<", "=",
     ]
     private static let plainDisallowedLead: Set<Character> = [
         "?", ":", "-", "+", ".", "~", "[", "]", "{", "}", ",", "&", "*", "!", "|", ">", "%", "@", "`",

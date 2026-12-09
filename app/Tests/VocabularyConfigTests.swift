@@ -80,6 +80,10 @@ final class VocabularyConfigTests: XCTestCase {
             ("tab comment in value", "sufler:\n  vocabulary:\n    термин: Значение\t# коммент\n"),
             ("colon in value", "sufler:\n  vocabulary:\n    a: foo:\n"),
             ("missing space after colon", "sufler:\n  vocabulary:\n    \"a\":b\n"),
+            ("vocabulary no space before braces", "sufler:\n  vocabulary:{}\n"),
+            ("vocabulary no space before hash", "sufler:\n  vocabulary:#comment\n"),
+            ("merge key inside vocabulary", "sufler:\n  vocabulary:\n    <<: val\n"),
+            ("equals key inside vocabulary", "sufler:\n  vocabulary:\n    =: val\n"),
             ("escaped newline in value", "sufler:\n  vocabulary:\n    \"a\": \"b\\nc\"\n"),
             ("BOM before sufler", "\u{FEFF}sufler:\n  vocabulary: {}\n"),
         ]
@@ -135,10 +139,14 @@ final class VocabularyConfigTests: XCTestCase {
         ])
         guard case .failure = dup else { return XCTFail("duplicate key must fail") }
 
-        let newline = VocabularyConfig.normalizedPairs(from: [
-            VocabularyEntry(wrong: "a\nb", right: "c"),
-        ])
-        guard case .failure = newline else { return XCTFail("newline in key must fail") }
+        for bad in ["a\nb", "a\r\nb", "a\u{2028}b", "a\u{2029}b", "a\u{0085}b"] {
+            let res = VocabularyConfig.normalizedPairs(from: [
+                VocabularyEntry(wrong: "ключ", right: bad),
+            ])
+            guard case .failure = res else {
+                return XCTFail("disallowed newline/control \(bad.debugDescription) must fail")
+            }
+        }
 
         let emptyWrong = VocabularyConfig.normalizedPairs(from: [
             VocabularyEntry(wrong: "  ", right: "val"),

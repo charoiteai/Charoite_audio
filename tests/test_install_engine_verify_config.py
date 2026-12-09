@@ -231,6 +231,19 @@ def test_vocabulary_verify_accepts_valid_and_nan_and_backslashes():
     added = 'sufler:\n  language: ru\n  vocabulary:\n    "а": "б"\n'
     assert ie.verify_config_edit(_vocab_payload(no_key, added, {}, {"а": "б"})) is None
 
+    # Валидный YAML с merge key << в корне и внутри sufler:
+    with_merge = (
+        'base: &b\n  language: ru\n'
+        'sufler:\n  <<: *b\n  vocabulary: {}\n'
+    )
+    with_merge_new = (
+        'base: &b\n  language: ru\n'
+        'sufler:\n  <<: *b\n  vocabulary:\n    "чароид": "Чароит"\n'
+    )
+    assert ie.verify_config_edit(_vocab_payload(
+        with_merge, with_merge_new, {}, {"чароид": "Чароит"}
+    )) is None
+
 
 def test_vocabulary_verify_refuses_duplicates_and_mismatch():
     # Дубликат ключа vocabulary (например, скрытый "vocabulary": + дописанный vocabulary:)
