@@ -615,4 +615,198 @@ def test_quarantine_store_and_nightly_boundary_contracts(tmp_path, monkeypatch, 
     assert graphs.read_dossier_quarantine(data_root, now=now) == {}
 
 
+def _add_topic(g: pathlib.Path, theme: str, *, with_dossier: bool = True,
+               new_meetings: tuple[str, ...] = ("2026-08-02_1000",),
+               body: str = GOOD_BODY, extra_text: str = "") -> None:
+    (g / "Ядра" / f"{theme}.md").write_text(f"# {theme}\nОписание темы.\n", encoding="utf-8")
+    m1 = g / "Встречи" / "2026-08-01_1000.md"
+    base1 = m1.read_text(encoding="utf-8") if m1.exists() else "# Встреча 1\n"
+    m1.write_text(base1 + f"\nУпоминание [[Ядра/{theme}]].\n", encoding="utf-8")
+    for idx, mname in enumerate(new_meetings, 1):
+        mp = g / "Встречи" / f"{mname}.md"
+        prev = mp.read_text(encoding="utf-8") if mp.exists() else f"# Встреча {idx + 1}\n"
+        mp.write_text(prev + f"\nОбновление по [[Ядра/{theme}]]: проверка {idx}.{extra_text}\n", encoding="utf-8")
+    if with_dossier:
+        text = dossier.render(theme, body, ["2026-08-01_1000", theme],
+                              {theme: {"kind": "Ядра"}, "2026-08-01_1000": {"kind": "Встречи"}},
+                              "old-fp", "2026-08-01", "")
+        text = dossier.with_composition(text, ["2026-08-01_1000"])
+        (g / CHAROITE.dossier_dir / f"{theme}.md").write_text(text, encoding="utf-8")
+
+
+def test_three_plus_quarantinable_refusals_break_deadlock_including_zero_built(tmp_path, monkeypatch, isolated_env):
+    data_root, nd, _, now_box = isolated_env
+    # Сценарий 1: смешанная ночь (2 успешных + 4 карантинных отказа + 1 таймаут)
+    g = _make_graph(tmp_path / "mixed", theme="Успех1", with_dossier=True)
+    _add_topic(g, "Успех2", with_dossier=True)
+    bad_topics = [f"ОтказАудита{i}" for i in range(1, 5)]
+    for t in bad_topics:
+        _add_topic(g, t, with_dossier=True)
+    _add_topic(g, "ТаймаутТема", with_dossier=True)
+
+    calls: list[str] = []
+    monkeypatch.setattr(dossier_incremental, "source_relevance", lambda *a, **k: True)
+
+    def fake_append(theme, *a, **k):
+        calls.append(theme)
+        if theme in bad_topics:
+            raise dossier_incremental.Refused(
+                "independent claim audit was not accepted (supported)",
+                detail=telemetry.Detail.AUDIT_SUPPORT_REJECTED,
+            )
+        if theme == "ТаймаутТема":
+            raise TimeoutError("read timeout=300.0")
+        return GOOD_BODY
+
+    monkeypatch.setattr(dossier_incremental, "append", fake_append)
+
+    out1 = nd.run_all([g], CFG, full=False, dry=False)
+    r1 = out1.graphs[0].result()
+    assert r1["собрано"] == 2 and r1["отказы"] == 5 and r1["карантин"] == 0
+    assert nd.is_mass_refusal(out1.attempts, r1["отказы"]) is True
+    st1 = graphs.read_dossier_quarantine(data_root, now=now_box["t"])
+    gk = graphs.quarantine_graph_key(g)
+    assert len(st1) == 4 and all(v["count"] == 1 for v in st1.values())
+    assert graphs.quarantine_topic_key(gk, "ТаймаутТема") not in st1
+
+    # 2-я ночь («тихая»: Успех1/Успех2 уже unchanged -> built == 0, 4 карантинных + 1 таймаут)
+    calls.clear()
+    out2 = nd.run_all([g], CFG, full=False, dry=False)
+    r2 = out2.graphs[0].result()
+    assert r2["собрано"] == 0 and r2["отказы"] == 5 and r2["карантин"] == 0
+    assert graphs.active_dossier_quarantine_count(data_root, g, now=now_box["t"]) == 4
+
+    # 3-я ночь: 4 темы пропущены карантином без вызова модели, остаётся только ТаймаутТема
+    calls.clear()
+    out3 = nd.run_all([g], CFG, full=False, dry=False)
+    r3 = out3.graphs[0].result()
+    assert r3["карантин"] == 4 and r3["отказы"] == 1
+    assert calls == ["ТаймаутТема"]
+
+
+def test_mass_non_quarantinable_refusal_blocks_quarantine_write_but_keeps_clears(tmp_path, monkeypatch, isolated_env):
+    data_root, nd, _, now_box = isolated_env
+    g = _make_graph(tmp_path / "infra", theme="СнятьКарантин", with_dossier=True)
+    _add_topic(g, "АудитОтказ", with_dossier=True)
+    timeouts = [f"Таймаут{i}" for i in range(1, 4)]
+    for t in timeouts:
+        _add_topic(g, t, with_dossier=True)
+
+    gk = graphs.quarantine_graph_key(g)
+    tk_clear = graphs.quarantine_topic_key(gk, "СнятьКарантин")
+    graphs.commit_dossier_quarantine(data_root, set(), {tk_clear: (gk, "stale-ik", "audit_support_rejected")}, now=now_box["t"])
+    graphs.commit_dossier_quarantine(data_root, set(), {tk_clear: (gk, "stale-ik", "audit_support_rejected")}, now=now_box["t"])
+    assert graphs.active_dossier_quarantine_count(data_root, g, now=now_box["t"]) == 1
+
+    monkeypatch.setattr(dossier_incremental, "source_relevance", lambda *a, **k: True)
+
+    def fake_append(theme, *a, **k):
+        if theme == "СнятьКарантин":
+            return GOOD_BODY
+        if theme == "АудитОтказ":
+            raise dossier_incremental.Refused(
+                "independent claim audit was not accepted (supported)",
+                detail=telemetry.Detail.AUDIT_SUPPORT_REJECTED,
+            )
+        raise TimeoutError("ollama hung")
+
+    monkeypatch.setattr(dossier_incremental, "append", fake_append)
+
+    out = nd.run_all([g], CFG, full=False, dry=False)
+    r = out.graphs[0].result()
+    assert r["собрано"] == 1 and r["отказы"] == 4
+    # 3 non-quarantinable таймаута блокируют запись АудитОтказ, но clear для СнятьКарантин сохранён
+    assert graphs.read_dossier_quarantine(data_root, now=now_box["t"]) == {}
+
+
+def test_presplit_large_multisource_batch_and_no_timeout_retry(tmp_path, monkeypatch, isolated_env):
+    _, nd, _, _ = isolated_env
+    monkeypatch.setattr(dossier_incremental, "source_relevance", lambda *a, **k: True)
+
+    def run_batch(sub: str, *, body: str, src_texts: list[str], fail_timeout: bool = False) -> list[list[str]]:
+        g = tmp_path / sub
+        for d in ("Ядра", "Встречи", "Встречи-архив", CHAROITE.dossier_dir):
+            (g / d).mkdir(parents=True, exist_ok=True)
+        theme = "БольшаяПачка"
+        (g / "Ядра" / f"{theme}.md").write_text(f"# {theme}\n", encoding="utf-8")
+        (g / "Встречи" / "2026-08-01_1000.md").write_text(f"# В1\n[[Ядра/{theme}]]\n", encoding="utf-8")
+        for idx, txt in enumerate(src_texts, 1):
+            (g / "Встречи" / f"2026-08-0{idx + 1}_1000.md").write_text(txt, encoding="utf-8")
+        dtext = dossier.render(theme, body, ["2026-08-01_1000", theme],
+                               {theme: {"kind": "Ядра"}, "2026-08-01_1000": {"kind": "Встречи"}},
+                               "old-fp", "2026-08-01", "")
+        dtext = dossier.with_composition(dtext, ["2026-08-01_1000"])
+        (g / CHAROITE.dossier_dir / f"{theme}.md").write_text(dtext, encoding="utf-8")
+
+        seen: list[list[str]] = []
+
+        def fake_append(_theme, _loaded, names, _files, _c):
+            seen.append(list(names))
+            if fail_timeout:
+                raise TimeoutError("read timeout=300.0")
+            return body
+
+        monkeypatch.setattr(dossier_incremental, "append", fake_append)
+        nd.run(g, CFG, full=False, dry=False, limit=None)
+        return seen
+
+    prefix = "# В\n[[Ядра/БольшаяПачка]]\n"
+    # 1. Граница == BATCH_SPLIT_CHARS: идёт одним батч-вызовом
+    d_eq_probe = dossier.render(
+        "БольшаяПачка", GOOD_BODY, ["2026-08-01_1000", "БольшаяПачка"],
+        {"БольшаяПачка": {"kind": "Ядра"}, "2026-08-01_1000": {"kind": "Встречи"}},
+        "old-fp", "2026-08-01", "",
+    )
+    eq_body_len = len(dossier.DossierLoad("ok", d_eq_probe).parsed.body)
+    rem = nd.BATCH_SPLIT_CHARS - eq_body_len
+    s1_len = rem // 2
+    s2_len = rem - s1_len
+    seen_eq = run_batch(
+        "eq",
+        body=GOOD_BODY,
+        src_texts=[prefix + "a" * (s1_len - len(prefix)), prefix + "b" * (s2_len - len(prefix))],
+    )
+    assert len(seen_eq) == 1 and len(seen_eq[0]) == 2
+
+    # 2. Граница == BATCH_SPLIT_CHARS + 1 (при sum(sources) <= BATCH_SPLIT_CHARS за счёт тела досье): сразу sequential
+    big_body = GOOD_BODY.replace(
+        "Обслуживание контура идёт по графику.",
+        "Обслуживание контура идёт по графику. " + ("х" * 5_000),
+    )
+    d_over_probe = dossier.render(
+        "БольшаяПачка", big_body, ["2026-08-01_1000", "БольшаяПачка"],
+        {"БольшаяПачка": {"kind": "Ядра"}, "2026-08-01_1000": {"kind": "Встречи"}},
+        "old-fp", "2026-08-01", "",
+    )
+    over_body_len = len(dossier.DossierLoad("ok", d_over_probe).parsed.body)
+    need_src = (nd.BATCH_SPLIT_CHARS + 1) - over_body_len
+    h1 = need_src // 2
+    h2 = need_src - h1
+    assert h1 + h2 <= nd.BATCH_SPLIT_CHARS
+    seen_over = run_batch(
+        "over",
+        body=big_body,
+        src_texts=[prefix + "c" * (h1 - len(prefix)), prefix + "d" * (h2 - len(prefix))],
+    )
+    assert len(seen_over) == 2 and all(len(batch) == 1 for batch in seen_over)
+
+    # 3. Один крупный источник (> BATCH_SPLIT_CHARS) не сплитится
+    seen_single = run_batch(
+        "single",
+        body=GOOD_BODY,
+        src_texts=[prefix + "e" * (nd.BATCH_SPLIT_CHARS + 100)],
+    )
+    assert len(seen_single) == 1 and len(seen_single[0]) == 1
+
+    # 4. Таймаут на батче <= BATCH_SPLIT_CHARS не запускает повтор через _append_sequential
+    seen_to = run_batch(
+        "timeout",
+        body=GOOD_BODY,
+        src_texts=[prefix + "f" * 200, prefix + "g" * 200],
+        fail_timeout=True,
+    )
+    assert len(seen_to) == 1 and len(seen_to[0]) == 2
+
+
+
 
