@@ -289,22 +289,32 @@ enum MeetingSpeakerService {
         return .proceed(planned)
     }
 
-    /// Честное итоговое сообщение: называет число обновлённых реплик и
-    /// перечисляет производные (Разбор, Саммари, заметка графа), которые
-    /// останутся со старыми именами до «Пересобрать результат» (входной круг №1209, C2).
+    /// Честное итоговое сообщение: называет число обновлённых реплик,
+    /// перечисляет производные, которые обновит «Пересобрать результат»
+    /// (Саммари, Заметка графа), и отдельно предупреждает про Разбор,
+    /// который относится к версии до правки имён (выходной круг №1209, C1).
     static func resultMessage(for outcome: SpeakerRenameApplyResult) -> String {
-        let base = L.t(
+        var parts = [L.t(
             "Имена спикеров обновлены (реплик: \(outcome.utterancesUpdated)).",
             "Speaker names updated (utterances: \(outcome.utterancesUpdated)).",
-            "说话人名称已更新（发言数：\(outcome.utterancesUpdated)）。")
-        guard !outcome.staleArtifacts.isEmpty else { return base }
-        let labels = outcome.staleArtifacts.compactMap { staleLabel($0) }
-        guard !labels.isEmpty else { return base }
-        let joined = labels.joined(separator: ", ")
-        return base + " " + L.t(
-            "\(joined) ещё со старыми именами — нажмите «Пересобрать результат».",
-            "\(joined) still use previous names — press “Rebuild result”.",
-            "\(joined)仍使用旧名称——请点按「重建结果」。")
+            "说话人名称已更新（发言数：\(outcome.utterancesUpdated)）。")]
+        let rebuildable = outcome.staleArtifacts
+            .filter { $0 == "summary" || $0 == "graph_note" }
+            .compactMap { staleLabel($0) }
+        if !rebuildable.isEmpty {
+            let joined = rebuildable.joined(separator: ", ")
+            parts.append(L.t(
+                "\(joined) ещё со старыми именами — нажмите «Пересобрать результат».",
+                "\(joined) still use previous names — press “Rebuild result”.",
+                "\(joined)仍使用旧名称——请点按「重建结果」。"))
+        }
+        if outcome.staleArtifacts.contains("debrief") {
+            parts.append(L.t(
+                "Разбор относится к версии до правки имён.",
+                "Analysis reflects the version before speaker renaming.",
+                "分析对应重命名说话人之前的版本。"))
+        }
+        return parts.joined(separator: " ")
     }
 
     private static func staleLabel(_ key: String) -> String? {

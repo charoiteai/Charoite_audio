@@ -96,7 +96,7 @@ struct SpeakerRenameSheet: View {
     private func speakerRow(_ item: MeetingSpeakerItem) -> some View {
         let otherNames = inventory.speakers
             .map(\.name)
-            .filter { $0 != item.name && !item.name.isEmpty }
+            .filter { $0 != item.name && !$0.isEmpty }
         let binding = Binding<String>(
             get: { draftNames[item.name] ?? item.name },
             set: { draftNames[item.name] = $0 })

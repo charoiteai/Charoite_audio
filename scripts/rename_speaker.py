@@ -138,7 +138,7 @@ def resolve_transcript(
     for p in mains:
         k = meeting_stamp.graph_key(tdir, p.stem, graph)
         by_key.setdefault(k, p)
-    if len(by_key) > 1 and stamp not in by_key:
+    if len(by_key) > 1:
         raise SystemExit(
             f"в минуте {stamp} несколько встреч ({', '.join(sorted(by_key))}) — укажите штамп с секундами"
         )
@@ -153,7 +153,7 @@ def _busy_reason(live: pathlib.Path, cfg: dict, *, check_lock: bool = True) -> s
     if state == "processing":
         return "встреча сейчас обрабатывается — дождитесь окончания"
     if check_lock:
-        pid = rebuild_transcript.running_elsewhere(live)
+        pid = rebuild_transcript.running_elsewhere(live, quiet=True)
         if pid is not None:
             return f"пересборка этой встречи уже идёт (pid {pid}) — дождитесь окончания"
     rec_dir = _recordings_dir(cfg)
@@ -237,10 +237,11 @@ def _stale_artifacts(
     live: pathlib.Path,
     graph: pathlib.Path | None,
     key: str,
+    *,
+    folder: pathlib.Path | None = None,
 ) -> list[str]:
     """Какие производные встречи останутся со старыми именами до пересборки."""
     stale: list[str] = []
-    folder = _existing_archive_folder(graph, key)
     has_debrief = debrief_pipeline.binding_path(live).is_file() or (
         folder is not None and (folder / "Разбор.md").is_file()
     )
@@ -279,16 +280,22 @@ def _format_plan_text(
         for w in warnings:
             lines.append(f"! {w}")
     if stale:
-        names = {"debrief": "Разбор", "summary": "Саммари", "graph_note": "заметка графа"}
-        stale_ru = ", ".join(names[k] for k in stale if k in names)
-        lines.append("")
-        lines.append(
-            f"Останутся со старыми именами до «Пересобрать результат»: {stale_ru}."
-        )
+        rebuildable = [
+            {"summary": "Саммари", "graph_note": "заметка графа"}[k]
+            for k in stale if k in ("summary", "graph_note")
+        ]
+        if rebuildable:
+            lines.append("")
+            lines.append(
+                f"Останутся со старыми именами до «Пересобрать результат»: {', '.join(rebuildable)}."
+            )
+        if "debrief" in stale:
+            lines.append("")
+            lines.append("Разбор относится к версии стенограммы до правки имён.")
     return "\n".join(lines)
 
 
-def build_plan(
+def _compute_plan(
     live: pathlib.Path,
     key: str,
     graph: pathlib.Path | None,
@@ -296,8 +303,9 @@ def build_plan(
     cfg: dict,
     *,
     check_lock: bool = True,
-) -> dict:
-    """Построить и проверить план ручного переименования без записи на диск."""
+    render_text: bool = True,
+) -> tuple[dict, pathlib.Path | None]:
+    """Внутренний расчёт плана без лишних сканов архива и лишнего рендера текста."""
     busy = _busy_reason(live, cfg, check_lock=check_lock)
     if busy:
         raise SystemExit(busy)
@@ -319,16 +327,20 @@ def build_plan(
 
     mpath = review_bridge.minutes_path(live)
     folder = _existing_archive_folder(graph, key)
-    stale = _stale_artifacts(live, graph, key)
+    stale = _stale_artifacts(live, graph, key, folder=folder)
     token = _plan_token(_root(), graph, live, mp.mapping, mpath)
-    text = _format_plan_text(
-        live,
-        mp.mapping,
-        counts,
-        mp.warnings,
-        stale,
-        has_minutes=mpath.is_file(),
-        has_archive=folder is not None,
+    text = (
+        _format_plan_text(
+            live,
+            mp.mapping,
+            counts,
+            mp.warnings,
+            stale,
+            has_minutes=mpath.is_file(),
+            has_archive=folder is not None,
+        )
+        if render_text
+        else ""
     )
     return {
         "token": token,
@@ -338,7 +350,23 @@ def build_plan(
         "merges": [[src, dst] for src, dst in mp.merges],
         "warnings": mp.warnings,
         "stale_artifacts": stale,
-    }
+    }, folder
+
+
+def build_plan(
+    live: pathlib.Path,
+    key: str,
+    graph: pathlib.Path | None,
+    pairs: list[tuple[str, str]],
+    cfg: dict,
+    *,
+    check_lock: bool = True,
+) -> dict:
+    """Построить и проверить план ручного переименования без записи на диск."""
+    plan_data, _folder = _compute_plan(
+        live, key, graph, pairs, cfg, check_lock=check_lock, render_text=True
+    )
+    return plan_data
 
 
 def apply_plan(
@@ -353,9 +381,11 @@ def apply_plan(
     """Применить переименование спикеров под замками встречи и графа."""
     with contextlib.ExitStack() as stack:
         try:
-            stack.enter_context(rebuild_transcript.hold_meeting_lock(live))
+            stack.enter_context(rebuild_transcript.hold_meeting_lock(live, strict=True))
         except rebuild_transcript.RunningElsewhere as e:
             raise SystemExit(f"нельзя переименовать: {e} — дождитесь окончания") from None
+        except OSError as e:
+            raise SystemExit(f"замок встречи недоступен: {e.strerror or type(e).__name__}") from None
 
         if graph is not None and graph.is_dir():
             try:
@@ -365,7 +395,9 @@ def apply_plan(
             if not taken:
                 raise SystemExit("граф занят разбором встречи или ночной задачей — повторите позже")
 
-        current = build_plan(live, key, graph, pairs, cfg, check_lock=False)
+        current, folder = _compute_plan(
+            live, key, graph, pairs, cfg, check_lock=False, render_text=False
+        )
         if expected_plan is not None and current["token"] != expected_plan:
             raise SystemExit(
                 "файлы встречи изменились после построения плана — откройте диалог и повторите"
@@ -394,8 +426,9 @@ def apply_plan(
             warnings.append(f"{mpath.name}: участники минуток не обновлены ({e.strerror or type(e).__name__})")
 
         archive_updated = False
+        archived_folder = folder
         if graph is not None and graph.is_dir():
-            if _existing_archive_folder(graph, key) is not None:
+            if folder is not None:
                 try:
                     archived = meeting_archive.archive_meeting(
                         graph,
@@ -407,10 +440,13 @@ def apply_plan(
                         unhide=False,
                     )
                     archive_updated = archived is not None
+                    if archived is not None:
+                        archived_folder = archived.folder
                 except Exception as e:  # noqa: BLE001 — стенограмма уже сохранена
                     warnings.append(f"архив встречи не обновился: {e}")
 
-            docs_copy = graph / meeting_archive.DOCS_DIR / live.name
+            docs_root = graph / meeting_archive.DOCS_DIR
+            docs_copy = docs_root / live.name
             if docs_copy.is_file() and not docs_copy.is_symlink():
                 try:
                     safe_write.copy_if_changed(live, docs_copy)
@@ -418,6 +454,26 @@ def apply_plan(
                     warnings.append(
                         f"копия в Документации не обновилась: {e.strerror or type(e).__name__}"
                     )
+
+            docs_minutes = docs_root / mpath.name
+            if docs_minutes.is_file() and not docs_minutes.is_symlink():
+                canon_path = (
+                    archived_folder / meeting_archive.CANON_NAME
+                    if archived_folder is not None
+                    else None
+                )
+                src_minutes = (
+                    canon_path
+                    if canon_path is not None and canon_path.is_file() and not canon_path.is_symlink()
+                    else mpath
+                )
+                if src_minutes.is_file() and not src_minutes.is_symlink():
+                    try:
+                        safe_write.copy_if_changed(src_minutes, docs_minutes)
+                    except OSError as e:
+                        warnings.append(
+                            f"копия минуток в Документации не обновилась: {e.strerror or type(e).__name__}"
+                        )
 
         try:
             MeetingStatusStore(_root()).refresh_names(live)

@@ -26,6 +26,7 @@
 """
 from __future__ import annotations
 
+import errno
 import pathlib
 import re
 import typing
@@ -596,6 +597,8 @@ def restamp_minutes_manual(live: pathlib.Path, mapping: dict[str, str]) -> bool:
     руками и не пересоберёт их с новыми именами (входной круг №1209, C1).
     """
     mpath = review_bridge.minutes_path(live)
+    if mpath.is_symlink():
+        raise OSError(errno.ELOOP, "симлинк минуток отклонён", mpath.name)
     if not mpath.is_file():
         return False
 
@@ -658,6 +661,8 @@ def restamp_minutes(live: pathlib.Path, mapping: dict[str, str]) -> bool:
     что у моста поручений, затем review_bridge.LostRace.
     """
     mpath = review_bridge.minutes_path(live)
+    if mpath.is_symlink():
+        raise OSError(errno.ELOOP, "симлинк минуток отклонён", mpath.name)
     if not mpath.is_file():
         return False
 

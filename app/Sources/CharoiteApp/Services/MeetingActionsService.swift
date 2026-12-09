@@ -369,9 +369,7 @@ final class MeetingCardActionController: ObservableObject {
         onCopy: @escaping @MainActor (String) -> Void
     ) {
         guard !actionBusy, displayedMeeting?.meetingID == snapshot.meetingID else { return }
-        let id = UUID()
-        actionID = id
-        actionBusy = true
+        let id = beginAction()
         actionMessage = ""
         let runProtocol = protocolRunner
         Task {
@@ -382,8 +380,7 @@ final class MeetingCardActionController: ObservableObject {
                 result = await MeetingActionsService.participantProtocol(snapshot)
             }
             guard accepts(id, for: snapshot.meetingID) else { return }
-            actionID = nil
-            actionBusy = false
+            finishAction()
             if result.succeeded {
                 onCopy(result.text)
                 actionMessage = L.t(
@@ -398,9 +395,7 @@ final class MeetingCardActionController: ObservableObject {
 
     func prepareForget(for snapshot: MeetingProcessingSnapshot) {
         guard !actionBusy, displayedMeeting?.meetingID == snapshot.meetingID else { return }
-        let id = UUID()
-        actionID = id
-        actionBusy = true
+        let id = beginAction()
         actionMessage = ""
         plannedForget = nil
         showForget = false
@@ -411,8 +406,7 @@ final class MeetingCardActionController: ObservableObject {
                 scope: scope,
                 runner: runner)
             guard accepts(id, for: snapshot.meetingID) else { return }
-            actionID = nil
-            actionBusy = false
+            finishAction()
             switch outcome {
             case .ready(let planned):
                 plannedForget = planned
@@ -443,17 +437,14 @@ final class MeetingCardActionController: ObservableObject {
             plannedForget = nil
             actionMessage = message
         case .proceed(let planned):
-            let id = UUID()
-            actionID = id
-            actionBusy = true
+            let id = beginAction()
             Task {
                 let result = await MeetingActionsService.forget(planned, runner: runner)
                 if result.succeeded {
                     onDeleted(planned.meeting)
                 }
                 guard accepts(id, for: planned.meeting.meetingID) else { return }
-                actionID = nil
-                actionBusy = false
+                finishAction()
                 showForget = false
                 plannedForget = nil
                 if result.succeeded {

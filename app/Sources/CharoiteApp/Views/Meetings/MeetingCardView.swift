@@ -179,6 +179,7 @@ struct MeetingCardView: View {
                     onApplied: { _ in
                         skipPreloadedCard = true
                         reloadGeneration += 1
+                        MeetingRepository.shared.invalidate(meetingID: meeting.meetingID)
                         processing.reload()
                         tasks.rescan()
                     })

@@ -61,6 +61,8 @@ def _setup_env(tmp_path: pathlib.Path, *, with_archive: bool = True, with_debrie
 
     docs_copy = graph / "Документация" / "Стенограммы встреч" / live.name
     docs_copy.write_text(raw, encoding="utf-8")
+    docs_minutes = graph / "Документация" / "Стенограммы встреч" / mpath.name
+    docs_minutes.write_text(mraw, encoding="utf-8")
 
     if with_debrief:
         (tdir / f"{live.name}.debrief-binding.json").write_text(
@@ -171,6 +173,8 @@ def test_list_json_and_plan_apply_flow_updates_all_synced_targets(tmp_path):
     manifest = json.loads((folder / "meeting.meta.json").read_text(encoding="utf-8"))
     assert manifest["participants"] == ["Владелец Тестов", "Участник А"]
     assert docs_copy.read_text(encoding="utf-8") == after_tr
+    docs_minutes = graph / "Документация" / "Стенограммы встреч" / mpath.name
+    assert "**Участники:** Владелец Тестов, Участник А" in docs_minutes.read_text(encoding="utf-8")
 
     # Статус снял names_pending.
     status = MeetingStatusStore(data_root).read_status(live)
@@ -288,3 +292,139 @@ def test_simultaneous_swap_a_and_b_preserves_both_tracks(tmp_path):
     assert "**Участник Б** [11:33]:\nТретья реплика." in text
     assert "Участник Б" in mpath.read_text(encoding="utf-8")
     assert "Участник А" in mpath.read_text(encoding="utf-8")
+
+
+def test_resolve_transcript_seconds_sidecar_ambiguity_and_config_graph(tmp_path):
+    data_root, graph, live, mpath, _note, _docs, env = _setup_env(tmp_path)
+    # 1. После ретитла посекундный штамп живёт в .live.json (`stamp`) — resolve_transcript находит его.
+    live_sidecar.remember(live, "stamp", "2026-08-03_113012")
+    listed_sec = _run(["2026-08-03_113012", "--list-json"], env)
+    assert listed_sec.returncode == 0, listed_sec.stderr
+    assert json.loads(listed_sec.stdout)["transcript"] == live.name
+
+    # 2. Незавершённая запись по посекундному ключу из сайдкара блокирует правку.
+    pcm_sec = data_root / "recordings" / "2026-08-03_113012_mic.pcm"
+    pcm_sec.write_bytes(b"\x00")
+    busy_sec = _run(["2026-08-03_113012", "--map", "Собеседник 1=Участник А", "--plan-json"], env)
+    assert busy_sec.returncode != 0
+    assert "идёт запись" in busy_sec.stderr
+    pcm_sec.unlink()
+
+    # 3. Отклонение производной (_minutes.md) как цели.
+    bad_deriv = _run([str(mpath), "--list-json"], env)
+    assert bad_deriv.returncode != 0
+    assert "главную стенограмму" in bad_deriv.stderr
+
+    # 4. Несколько встреч в одной минуте без владельца минуты → просьба указать секунды.
+    second = data_root / "transcripts" / "2026-08-03_120015.md"
+    third = data_root / "transcripts" / "2026-08-03_120045.md"
+    second.write_text("# Встреча\n**Собеседник 1** [12:00]:\nРаз.\n", encoding="utf-8")
+    third.write_text("# Встреча\n**Собеседник 1** [12:00]:\nДва.\n", encoding="utf-8")
+    ambig = _run(["2026-08-03_1200", "--list-json"], env)
+    assert ambig.returncode != 0
+    assert "несколько встреч" in ambig.stderr
+
+    # 5. Без --graph скрипт берёт graph_dir из config.yaml и синхронизирует архив.
+    ok_cfg = _run(["2026-08-03_113012", "--map", "Собеседник 1=Участник А", "--yes", "--json"], env)
+    assert ok_cfg.returncode == 0, ok_cfg.stderr
+    assert json.loads(ok_cfg.stdout)["archive_updated"] is True
+
+
+def test_minutes_change_invalidates_expected_plan_and_graph_lock_refuses(tmp_path):
+    data_root, graph, live, mpath, _note, docs_copy, env = _setup_env(tmp_path)
+    planned = _run(
+        [str(live), "--graph", str(graph), "--map", "Собеседник 1=Участник А", "--plan-json"],
+        env,
+    )
+    token = json.loads(planned.stdout)["token"]
+
+    # Изменение _minutes.md после построения плана обязано отвергнуть --expected-plan.
+    mpath.write_text(mpath.read_text(encoding="utf-8") + "\nПравка.\n", encoding="utf-8")
+    refused = _run(
+        [
+            str(live), "--graph", str(graph),
+            "--map", "Собеседник 1=Участник А",
+            "--expected-plan", token, "--yes",
+        ],
+        env,
+    )
+    assert refused.returncode != 0
+    assert "изменились после построения плана" in refused.stderr
+
+    # Симлинки в Документации не разыменовываются и не портят внешние цели.
+    ext = tmp_path / "external_secret.md"
+    ext.write_text("не трогать", encoding="utf-8")
+    docs_copy.unlink()
+    docs_copy.symlink_to(ext)
+    docs_min = graph / "Документация" / "Стенограммы встреч" / mpath.name
+    docs_min.unlink()
+    docs_min.symlink_to(ext)
+
+    # Битые (не UTF-8) минутки дают предупреждение, но уже записанную стенограмму не откатывают.
+    mpath.write_bytes(b"\xff\xfe")
+    partial = _run(
+        [str(live), "--graph", str(graph), "--map", "Собеседник 1=Участник А", "--yes", "--json"],
+        env,
+    )
+    assert partial.returncode == 0, partial.stderr
+    res = json.loads(partial.stdout)
+    assert res["utterances_updated"] == 2
+    assert res["minutes_updated"] is False
+    assert any("не в UTF-8" in w for w in res["warnings"])
+    assert ext.read_text(encoding="utf-8") == "не трогать"
+
+
+def test_graph_lock_contention_refuses_cleanly(tmp_path):
+    import file_locks
+
+    _data_root, graph, live, _mpath, _note, _docs, env = _setup_env(tmp_path)
+    # Удерживаем замок графа и проверяем, что rename_speaker.py отказывает без изменения стенограммы.
+    with file_locks.graph_locks([graph], 1.0) as taken:
+        assert taken is True
+        # Запускаем в текущем процессе через subprocess с коротким таймаутом ожидания (переопределим LOCK_WAIT через скрипт-обёртку).
+        code = (
+            "import importlib.util, pathlib, sys; "
+            f"spec = importlib.util.spec_from_file_location('rs', {str(SCRIPT)!r}); "
+            "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
+            "mod.LOCK_WAIT = 0.05; "
+            f"mod.main([{str(live)!r}, '--graph', {str(graph)!r}, '--map', 'Собеседник 1=Участник А', '--yes'])"
+        )
+        r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False)
+        assert r.returncode != 0
+        assert "граф занят" in r.stderr
+
+
+def test_rebuild_after_manual_speaker_rename_does_not_fail_on_debrief_binding(tmp_path, monkeypatch):
+    """Регрессия Critical #1 (выходной круг №1209): пересборка правленной вручную
+    стенограммы при наличии `.debrief-binding.json` не должна падать на
+    `canonical_final_unproven` и переводить встречу в `error`."""
+    data_root, graph, live, _mpath, note, _docs, env = _setup_env(tmp_path, with_debrief=True)
+    renamed = _run(
+        [str(live), "--graph", str(graph), "--map", "Собеседник 1=Участник А", "--yes", "--json"],
+        env,
+    )
+    assert renamed.returncode == 0, renamed.stderr
+
+    # Имитируем main() rebuild_transcript на правленной стенограмме с .debrief-binding.json:
+    # rebuild() вернёт live (human_edited_transcript), graph_updater завершится кодом 0.
+    monkeypatch.setattr(rebuild_transcript, "_root", lambda: data_root)
+    monkeypatch.setattr(rebuild_transcript, "rebuild", lambda path, cfg: path)
+    monkeypatch.setattr(rebuild_transcript, "_yield_to_live", lambda *_a, **_k: None)
+    monkeypatch.setattr(rebuild_transcript, "_take_rebuild_queue", lambda: None)
+    monkeypatch.setattr(rebuild_transcript, "find_meeting_note", lambda *_a, **_k: note)
+    seen_args: list[list[str]] = []
+
+    def fake_run(cmd, **_kwargs):
+        seen_args.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(rebuild_transcript.subprocess, "run", fake_run)
+    monkeypatch.setattr(sys, "argv", ["rebuild_transcript.py", str(live)])
+
+    rebuild_transcript.main()
+
+    status = MeetingStatusStore(data_root).read_status(live)
+    assert status["state"] == "ready"
+    assert seen_args, "graph_updater обязан был запуститься"
+    assert "--refinement-refused" in seen_args[0]
+    assert "--skip-legacy-debrief" in seen_args[0]

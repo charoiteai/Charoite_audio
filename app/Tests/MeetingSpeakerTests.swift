@@ -268,5 +268,34 @@ final class MeetingSpeakerTests: XCTestCase {
         XCTAssertTrue(depths.contains(.analysis))
         XCTAssertTrue(depths.contains(.transcript))
     }
+
+    func testRepositoryInvalidateReloadsParticipantsWhenSnapshotUnchanged() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("charoite-repo-inv-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let tr = dir.appendingPathComponent("2026-08-03_1130.md")
+        try "# Встреча\nУчастники (звучали в разговоре): Собеседник 1\n\n**Собеседник 1** [11:30]:\nПривет.\n"
+            .write(to: tr, atomically: true, encoding: .utf8)
+
+        let snap = snapshot(id: "2026-08-03_1130", transcriptPath: tr.path, notePath: nil)
+        let repo = MeetingRepository.shared
+        let prior = repo.records.map(\.snapshot)
+        defer { repo.apply(prior) }
+
+        repo.apply([snap])
+        XCTAssertEqual(repo.record(id: snap.meetingID)?.card.participants, ["Собеседник 1"])
+
+        // Обновляем файл на диске без изменения snapshot (JSON статуса остался прежним).
+        try "# Встреча\nУчастники (звучали в разговоре): Участник А\n\n**Участник А** [11:30]:\nПривет.\n"
+            .write(to: tr, atomically: true, encoding: .utf8)
+        repo.apply([snap])
+        XCTAssertEqual(repo.record(id: snap.meetingID)?.card.participants, ["Собеседник 1"])
+
+        repo.invalidate(meetingID: snap.meetingID)
+        XCTAssertEqual(repo.record(id: snap.meetingID)?.card.participants, ["Участник А"])
+        XCTAssertTrue(repo.record(id: snap.meetingID)?.searchableText.contains("участник а") == true)
+    }
 }
 #endif

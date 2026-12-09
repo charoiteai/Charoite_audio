@@ -252,9 +252,9 @@ extension MeetingCardView {
             } else if staleBinding {
                 HStack(spacing: 8) {
                     Label(
-                        L.t("Стенограмма изменилась после сборки разбора — нажмите «Пересобрать результат», чтобы обновить разбор, саммари и граф.",
-                            "The transcript changed after this analysis was built — press “Rebuild result” to refresh analysis, summary and graph.",
-                            "分析生成后逐字稿已更改——请点按「重建结果」以更新分析、摘要和图谱。"),
+                        L.t("Стенограмма изменилась после сборки разбора — сохранённый разбор относится к прежней версии. «Пересобрать результат» обновит минутки, саммари и граф.",
+                            "The transcript changed after this analysis was built — the saved analysis reflects the earlier version. “Rebuild result” will refresh minutes, summary and graph.",
+                            "分析生成后逐字稿已更改——已保存的分析对应较早版本。「重建结果」将更新纪要、摘要和图谱。"),
                         systemImage: "exclamationmark.triangle"
                     )
                     .font(.caption).foregroundStyle(Theme.warning)

@@ -588,32 +588,40 @@ def test_plan_manual_allows_merge_and_owner_while_preserving_format_guards():
     assert mp_real_swap.merges == []
     assert mp_real_swap.warnings == []
 
-    # Форматные гварды: пустая метка, то же имя, разметка, длина, битый байт, неизвестная метка, дубликат.
+    # Форматные гварды: пустая метка, то же имя, пустое имя, разметка, длина (>60 vs ==60), битый байт, неизвестная метка, дубликат.
     dropped: list[str] = []
+    exact_60 = "Б" * nf.MAX_NAME
     bad = nf.plan_manual(
         [
             ("", "Участник Б"),
             ("Участник А", "Участник А"),
+            ("Собеседник 1", ""),
             ("Собеседник 1", "Имя [PM]"),
             ("Собеседник 1", "A" * (nf.MAX_NAME + 1)),
             ("Собеседник 1", "Имя\ufffd"),
             ("Неизвестный", "Участник Б"),
-            ("Собеседник 2", "Участник Б"),
+            ("Собеседник 2", exact_60),
             ("Собеседник 2", "Участник В"),
         ],
         headers,
         guard,
         dropped=dropped,
     )
-    assert bad.mapping == {"Собеседник 2": "Участник Б"}
-    assert len(bad.dropped) == 7
+    assert bad.mapping == {"Собеседник 2": exact_60}
+    assert len(bad.dropped) == 8
     assert dropped == bad.dropped
+
+    # «Я» как первое слово полного имени владельца — метка микрофона, предупреждение про короткое имя не выдаётся.
+    odd_guard = nf.guard_for({"sufler": {"user_name": "Я Фамилия"}})
+    mp_mic = nf.plan_manual([("Собеседник 1", "Я")], {"Собеседник 1"}, odd_guard)
+    assert mp_mic.mapping == {"Собеседник 1": "Я"}
+    assert not any("коротким именем владельца" in w for w in mp_mic.warnings)
 
 
 def test_rename_participants_exact_items_dedups_and_avoids_partial_match():
     text = (
         "# Встреча 2026-08-03_1130\n"
-        "Участники (звучали в разговоре): Ольга Орлова, Ольга, Собеседник 2, Участник А\n"
+        "Участники (звучали в разговоре): Ольга Орлова, Ольга, , Собеседник 2, Участник А\n"
     )
     out = nf.rename_participants(
         text,
@@ -622,6 +630,10 @@ def test_rename_participants_exact_items_dedups_and_avoids_partial_match():
     )
     assert "Участники (звучали в разговоре): Ольга Орлова, Участник А\n" in out
     assert out.count("Участник А") == 1
+
+    # Без изменений исходная строка (включая нестандартные пробелы) возвращается как есть.
+    unchanged = "Участники:  Анна,   Борис\n"
+    assert nf.rename_participants(unchanged, {"НетТакого": "В"}, exact_items=True) == unchanged
 
     # Английская и китайская шапки тоже поддерживаются.
     en = "Participants: Speaker 1, Alice\n"
@@ -670,6 +682,18 @@ def test_restamp_manual_preserves_transcript_human_flag_and_updates_machine_minu
     assert meta["transcript_sha256"] == orig_tr_sha
     assert rebuild_transcript.human_edited_transcript(live, meta) == after_tr
 
+    # Повторная ручная правка на уже НЕ-машинной стенограмме (owned=False) тоже обязана снять плашку (always_fixup=True).
+    human_tr = (
+        "# Встреча 2026-08-03_1130 — План\n"
+        "Участники (звучали в разговоре): Участник А, Собеседник 2\n"
+        f"{transcript.names_pending_line(transcript.NAMES_PENDING_NOTE, ['Собеседник 2'])}\n\n"
+        "**Собеседник 2** [11:30]:\nРучная правка.\n"
+    )
+    live.write_text(human_tr, encoding="utf-8")
+    assert nf.restamp_transcript_manual(live, {"Собеседник 2": "Участник Г"}) == 1
+    assert transcript.NAMES_PENDING_PREFIX not in live.read_text(encoding="utf-8")
+    assert live_sidecar.read(live)["transcript_sha256"] == orig_tr_sha
+
     # Машинные минутки: участники обновлены И minutes_sha256 обновлён.
     assert nf.restamp_minutes_manual(live, {"Собеседник 1": "Участник Б"}) is True
     after_min = mpath.read_text(encoding="utf-8")
@@ -686,3 +710,16 @@ def test_restamp_manual_preserves_transcript_human_flag_and_updates_machine_minu
     assert nf.restamp_minutes_manual(live, {"Участник Б": "Участник В"}) is True
     assert "**Участники:** Участник А, Участник В" in mpath.read_text(encoding="utf-8")
     assert live_sidecar.read(live)["minutes_sha256"] == saved_sha
+
+    # Отсутствующие минутки → False; симлинк минуток → OSError без изменения цели.
+    mpath.unlink()
+    assert nf.restamp_minutes_manual(live, {"Участник В": "Участник Д"}) is False
+    outside = tmp_path / "outside.md"
+    outside.write_text("**Участники:** Участник В\n", encoding="utf-8")
+    mpath.symlink_to(outside)
+    try:
+        nf.restamp_minutes_manual(live, {"Участник В": "Участник Д"})
+        raise AssertionError("symlink minutes must raise OSError")
+    except OSError as exc:
+        assert exc.errno == errno.ELOOP
+    assert outside.read_text(encoding="utf-8") == "**Участники:** Участник В\n"
