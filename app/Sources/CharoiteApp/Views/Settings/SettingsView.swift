@@ -239,6 +239,7 @@ struct SettingsView: View {
                          "说话人标注决定哪位参与者说了什么。会后可由 Nemotron（第二个、更准确的引擎）完成；Nemotron 关闭或未就绪时，sherpa 作为备用。全部本地。"))
                     .font(.caption).foregroundStyle(.secondary)
             }
+            VocabularySettingsSection()
             Section(L.t("Календарь", "Calendar", "日历")) {
                 Toggle(L.t("Бриф и напоминание о записи", "Brief and a nudge to record", "简报与录制提醒"), isOn: $calendarBriefs)
                     .onChange(of: calendarBriefs) { _, on in
