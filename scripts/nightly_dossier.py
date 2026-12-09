@@ -588,10 +588,9 @@ MIN_SPLIT_SOURCES_CHARS = 4_000
 
 def _should_presplit(loaded: dossier.DossierLoad, accepted: list[str], files: dict) -> bool:
     """Резать multi-source пачку до append, если велики и общий вход, и вклад новых источников."""
-    if len(accepted) <= 1:
-        return False
     sources_chars = sum(len(files[name].get("text") or "") for name in accepted)
-    return (sources_chars > MIN_SPLIT_SOURCES_CHARS
+    return (len(accepted) > 1
+            and sources_chars > MIN_SPLIT_SOURCES_CHARS
             and len(loaded.parsed.body) + sources_chars > BATCH_SPLIT_CHARS)
 
 
