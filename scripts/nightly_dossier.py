@@ -579,15 +579,20 @@ _SPLITTABLE_DETAILS = frozenset({
 
 
 # Превентивное разбиение multi-source батча в `_append_sequential` (№1202):
-# пачка крупнее 24k знаков (тело досье + новые источники) на локальных моделях
-# с длинным prefill рискует пробить DOC_STREAM_TIMEOUT (300 с) до первого токена.
+# пачка крупнее 24k знаков (тело досье + новые источники) при заметном вкладе
+# новых источников (> 4k) на локальных моделях с длинным prefill рискует
+# пробить DOC_STREAM_TIMEOUT (300 с) до первого токена.
 BATCH_SPLIT_CHARS = 24_000
+MIN_SPLIT_SOURCES_CHARS = 4_000
 
 
-def _append_batch_chars(loaded: dossier.DossierLoad, accepted: list[str], files: dict) -> int:
-    """Суммарный размер тела досье и новых источников для решения о pre-split."""
-    body_len = len(loaded.parsed.body) if loaded.parsed else 0
-    return body_len + sum(len(files[name].get("text") or "") for name in accepted)
+def _should_presplit(loaded: dossier.DossierLoad, accepted: list[str], files: dict) -> bool:
+    """Резать multi-source пачку до append, если велики и общий вход, и вклад новых источников."""
+    if len(accepted) <= 1:
+        return False
+    sources_chars = sum(len(files[name].get("text") or "") for name in accepted)
+    return (sources_chars > MIN_SPLIT_SOURCES_CHARS
+            and len(loaded.parsed.body) + sources_chars > BATCH_SPLIT_CHARS)
 
 
 def _append_sequential(theme: str, loaded: dossier.DossierLoad, accepted: list[str],
@@ -715,7 +720,7 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT) -> float | Non
                         )
                 (accepted if relevant else rejected).append(name)
             if accepted:
-                if len(accepted) > 1 and _append_batch_chars(loaded, accepted, g.files) > BATCH_SPLIT_CHARS:
+                if _should_presplit(loaded, accepted, g.files):
                     body = _append_sequential(theme, loaded, accepted, g.files, c)
                 else:
                     try:
@@ -728,7 +733,6 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT) -> float | Non
                         )
                         if not can_split or len(accepted) <= 1:
                             raise
-                        telemetry.begin_attempt()
                         body = _append_sequential(theme, loaded, accepted, g.files, c)
             else:
                 body = ""

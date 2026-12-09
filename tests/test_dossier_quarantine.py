@@ -719,6 +719,75 @@ def test_mass_non_quarantinable_refusal_blocks_quarantine_write_but_keeps_clears
     assert graphs.read_dossier_quarantine(data_root, now=now_box["t"]) == {}
 
 
+def test_non_quarantinable_boundaries_denominator_and_multi_graph(tmp_path, monkeypatch, isolated_env):
+    data_root, nd, _, now_box = isolated_env
+    monkeypatch.setattr(dossier_incremental, "source_relevance", lambda *a, **k: True)
+
+    # 1. Граница non_quarantinable == 2 (< 3) при 2 графах: карантинные отказы во втором графе пишутся
+    g1 = _make_graph(tmp_path / "mg1", theme="ТаймаутА", with_dossier=True)
+    _add_topic(g1, "ТаймаутБ", with_dossier=True)
+    g2 = _make_graph(tmp_path / "mg2", theme="АудитВоВтором", with_dossier=True)
+
+    def fake_mg(theme, *a, **k):
+        if theme.startswith("Таймаут"):
+            raise TimeoutError("transient timeout")
+        raise dossier_incremental.Refused(
+            "independent claim audit was not accepted (supported)",
+            detail=telemetry.Detail.AUDIT_SUPPORT_REJECTED,
+        )
+
+    monkeypatch.setattr(dossier_incremental, "append", fake_mg)
+    out_mg = nd.run_all([g1, g2], CFG, full=False, dry=False)
+    assert out_mg.attempts == 3
+    st_mg = graphs.read_dossier_quarantine(data_root, now=now_box["t"])
+    gk2 = graphs.quarantine_graph_key(g2)
+    tk2 = graphs.quarantine_topic_key(gk2, "АудитВоВтором")
+    assert set(st_mg) == {tk2} and st_mg[tk2]["count"] == 1
+    charoite_paths.log_path(data_root, "dossier_quarantine").unlink()
+
+    # 2. Знаменатель out.attempts == 40 (порог 40 // 10 == 4):
+    #    3 non-quarantinable отказа НЕ блокируют запись, 4 — блокируют
+    g_big = _make_graph(tmp_path / "denom", theme="Ок01", with_dossier=True)
+    for idx in range(2, 37):
+        _add_topic(g_big, f"Ок{idx:02d}", with_dossier=True)
+    for idx in range(1, 5):
+        _add_topic(g_big, f"Тайм{idx}", with_dossier=True)
+    _add_topic(g_big, "АудитБольшой", with_dossier=True)
+
+    fail_set = {"Тайм1", "Тайм2", "Тайм3"}
+
+    def fake_denom(theme, *a, **k):
+        if theme in fail_set:
+            raise TimeoutError("transient timeout")
+        if theme == "АудитБольшой":
+            raise dossier_incremental.Refused(
+                "independent claim audit was not accepted (supported)",
+                detail=telemetry.Detail.AUDIT_SUPPORT_REJECTED,
+            )
+        return GOOD_BODY
+
+    monkeypatch.setattr(dossier_incremental, "append", fake_denom)
+    # 41 попытка (41 // 10 == 4), 3 non-quarantinable -> запись разрешена
+    out_allow = nd.run_all([g_big], CFG, full=False, dry=False)
+    assert out_allow.attempts == 41
+    gk_big = graphs.quarantine_graph_key(g_big)
+    tk_big = graphs.quarantine_topic_key(gk_big, "АудитБольшой")
+    assert set(graphs.read_dossier_quarantine(data_root, now=now_box["t"])) == {tk_big}
+
+    # Теперь 4 non-quarantinable из 41 попытки (4 >= 41 // 10) -> запись заблокирована
+    charoite_paths.log_path(data_root, "dossier_quarantine").unlink()
+    g_big2 = _make_graph(tmp_path / "denom2", theme="Ок01", with_dossier=True)
+    for idx in range(2, 37):
+        _add_topic(g_big2, f"Ок{idx:02d}", with_dossier=True)
+    for idx in range(1, 5):
+        _add_topic(g_big2, f"Тайм{idx}", with_dossier=True)
+    _add_topic(g_big2, "АудитБольшой", with_dossier=True)
+    fail_set.add("Тайм4")
+    out_block = nd.run_all([g_big2], CFG, full=False, dry=False)
+    assert out_block.attempts == 41
+    assert graphs.read_dossier_quarantine(data_root, now=now_box["t"]) == {}
+
+
 def test_presplit_large_multisource_batch_and_no_timeout_retry(tmp_path, monkeypatch, isolated_env):
     _, nd, _, _ = isolated_env
     monkeypatch.setattr(dossier_incremental, "source_relevance", lambda *a, **k: True)
@@ -790,22 +859,55 @@ def test_presplit_large_multisource_batch_and_no_timeout_retry(tmp_path, monkeyp
     )
     assert len(seen_over) == 2 and all(len(batch) == 1 for batch in seen_over)
 
-    # 3. Один крупный источник (> BATCH_SPLIT_CHARS) не сплитится
+    # 3. Один крупный источник (> BATCH_SPLIT_CHARS) не вызывает _append_sequential
+    seq_calls = {"n": 0}
+    orig_seq = nd._append_sequential
+
+    def spy_seq(*a, **k):
+        seq_calls["n"] += 1
+        return orig_seq(*a, **k)
+
+    monkeypatch.setattr(nd, "_append_sequential", spy_seq)
     seen_single = run_batch(
         "single",
         body=GOOD_BODY,
         src_texts=[prefix + "e" * (nd.BATCH_SPLIT_CHARS + 100)],
     )
-    assert len(seen_single) == 1 and len(seen_single[0]) == 1
+    assert len(seen_single) == 1 and len(seen_single[0]) == 1 and seq_calls["n"] == 0
 
-    # 4. Таймаут на батче <= BATCH_SPLIT_CHARS не запускает повтор через _append_sequential
+    # 4. Зрелое досье + мелкие источники (sum(sources) <= MIN_SPLIT_SOURCES_CHARS): не сплитится
+    monkeypatch.setattr(nd, "BATCH_SPLIT_CHARS", 5_000)
+    small_body = GOOD_BODY.replace(
+        "Обслуживание контура идёт по графику.",
+        "Обслуживание контура идёт по графику. " + ("у" * 4_000),
+    )
+    seq_calls["n"] = 0
+    s_half = nd.MIN_SPLIT_SOURCES_CHARS // 2
+    seen_small_src = run_batch(
+        "small_src",
+        body=small_body,
+        src_texts=[prefix + "m" * (s_half - len(prefix)), prefix + "n" * (nd.MIN_SPLIT_SOURCES_CHARS - s_half - len(prefix))],
+    )
+    assert len(seen_small_src) == 1 and len(seen_small_src[0]) == 2 and seq_calls["n"] == 0
+
+    # На 1 символ больше MIN_SPLIT_SOURCES_CHARS (4_001) при превышении BATCH_SPLIT_CHARS -> сплитится
+    seen_over_min = run_batch(
+        "over_min",
+        body=small_body,
+        src_texts=[prefix + "p" * (s_half - len(prefix)), prefix + "q" * (nd.MIN_SPLIT_SOURCES_CHARS + 1 - s_half - len(prefix))],
+    )
+    assert len(seen_over_min) == 2 and all(len(batch) == 1 for batch in seen_over_min) and seq_calls["n"] == 1
+    monkeypatch.setattr(nd, "BATCH_SPLIT_CHARS", 24_000)
+
+    # 5. Таймаут на батче <= BATCH_SPLIT_CHARS не запускает повтор через _append_sequential
+    seq_calls["n"] = 0
     seen_to = run_batch(
         "timeout",
         body=GOOD_BODY,
         src_texts=[prefix + "f" * 200, prefix + "g" * 200],
         fail_timeout=True,
     )
-    assert len(seen_to) == 1 and len(seen_to[0]) == 2
+    assert len(seen_to) == 1 and len(seen_to[0]) == 2 and seq_calls["n"] == 0
 
 
 
