@@ -204,3 +204,53 @@ def test_cli_recursive_alias_refused(tmp_path):
     old = "a: &a [*a]\nsufler:\n  diarize_backend: sherpa\n"
     r = _run(json.dumps(_payload(old, old.replace("sherpa", '"nemotron"'), "sherpa")), tmp_path)
     assert r.returncode == 1 and r.stdout.startswith("отказ: проверка упала"), (r.stdout, r.stderr)
+
+
+def _vocab_payload(old: str, new: str, expected: dict, value: dict) -> dict:
+    return {"old": old, "new": new, "key": "vocabulary", "expected": expected, "value": value}
+
+
+def test_vocabulary_verify_accepts_valid_and_nan_and_backslashes():
+    old = 'other: .nan\nsufler:\n  language: ru\n  vocabulary: {}\n'
+    new = (
+        'other: .nan\nsufler:\n  language: ru\n  vocabulary:\n'
+        '    "чароид": "Чароит"\n    "путь": "C:\\\\new\\\\1"\n'
+    )
+    assert ie.verify_config_edit(_vocab_payload(
+        old, new, {}, {"чароид": "Чароит", "путь": r"C:\new\1"}
+    )) is None
+
+    # Очистка словаря обратно в {}
+    cleared = 'other: .nan\nsufler:\n  language: ru\n  vocabulary: {}\n'
+    assert ie.verify_config_edit(_vocab_payload(
+        new, cleared, {"чароид": "Чароит", "путь": r"C:\new\1"}, {}
+    )) is None
+
+    # Вставка, когда ключа vocabulary не было вовсе
+    no_key = 'sufler:\n  language: ru\n'
+    added = 'sufler:\n  language: ru\n  vocabulary:\n    "а": "б"\n'
+    assert ie.verify_config_edit(_vocab_payload(no_key, added, {}, {"а": "б"})) is None
+
+
+def test_vocabulary_verify_refuses_duplicates_and_mismatch():
+    # Дубликат ключа vocabulary (например, скрытый "vocabulary": + дописанный vocabulary:)
+    old_quoted = 'sufler:\n  "vocabulary": {}\n'
+    new_dup = 'sufler:\n  "vocabulary": {}\n  vocabulary:\n    "а": "б"\n'
+    assert ie.verify_config_edit(_vocab_payload(old_quoted, new_dup, {}, {"а": "б"})) == "vocab:duplicate_key"
+
+    # Дубликат внутри самого vocabulary
+    old_ok = 'sufler:\n  vocabulary: {}\n'
+    new_dup_entry = 'sufler:\n  vocabulary:\n    "а": "1"\n    "а": "2"\n'
+    assert ie.verify_config_edit(_vocab_payload(old_ok, new_dup_entry, {}, {"а": "2"})) == "vocab:duplicate_key"
+
+    # Расхождение expected (например YAML 1.1 распарсил 12:30 как int 750)
+    old_sexa = 'sufler:\n  vocabulary:\n    12:30: полдень\n'
+    new_sexa = 'sufler:\n  vocabulary:\n    "12:30": "полдень"\n'
+    assert ie.verify_config_edit(_vocab_payload(
+        old_sexa, new_sexa, {"12:30": "полдень"}, {"12:30": "полдень"}
+    )) == "vocab:stale_or_mismatch"
+
+    # Посторонняя правка в другой секции
+    old_a = 'llm:\n  m: 1\nsufler:\n  vocabulary: {}\n'
+    new_b = 'llm:\n  m: 2\nsufler:\n  vocabulary:\n    "а": "б"\n'
+    assert ie.verify_config_edit(_vocab_payload(old_a, new_b, {}, {"а": "б"})) == "vocab:other_keys_changed"

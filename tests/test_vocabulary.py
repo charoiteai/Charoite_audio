@@ -17,3 +17,12 @@ def test_word_boundaries_and_case():
 def test_empty_vocab_is_noop():
     assert compile_rules({"sufler": {}}) == []
     assert apply("текст", []) == "текст"
+
+
+def test_backslash_in_replacement_is_literal():
+    rules = compile_rules({"sufler": {"vocabulary": {
+        "путь": r"C:\new\user",
+        "группа": r"\1",
+        "эскейп": r"\prod",
+    }}})
+    assert apply("мой путь, группа и эскейп", rules) == r"мой C:\new\user, \1 и \prod"

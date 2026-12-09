@@ -6,8 +6,8 @@ import SwiftUI
 /// Секция Настроек для словаря замен `sufler.vocabulary` (№1211).
 struct VocabularySettingsSection: View {
     @AppStorage("charoite.root") private var root = ""
-    @State private var outcome: VocabularyLoadOutcome = .loaded([])
-    @State private var showEditor = false
+    @State private var outcome: VocabularyLoadOutcome = .loaded(VocabularySnapshot(entries: [], fileData: Data()))
+    @State private var editorSnapshot: VocabularySnapshot?
 
     private var currentRoot: URL {
         _ = root
@@ -23,8 +23,8 @@ struct VocabularySettingsSection: View {
                 case .loaded:
                     Button(L.t("Редактировать словарь…", "Edit dictionary…", "编辑词典…")) {
                         reload()
-                        if case .loaded = outcome {
-                            showEditor = true
+                        if case .loaded(let snapshot) = outcome {
+                            editorSnapshot = snapshot
                         }
                     }
                     .charoite(.regular, .s)
@@ -47,32 +47,33 @@ struct VocabularySettingsSection: View {
         }
         .onAppear { reload() }
         .onChange(of: root) { _, _ in reload() }
-        .sheet(isPresented: $showEditor) {
-            if case .loaded(let entries) = outcome {
-                VocabularyEditorSheet(
-                    root: currentRoot,
-                    initialEntries: entries,
-                    onSaved: { saved in
-                        outcome = .loaded(saved)
-                        showEditor = false
-                    },
-                    onCancel: {
-                        showEditor = false
-                        reload()
-                    })
-            }
+        .sheet(item: $editorSnapshot) { snapshot in
+            VocabularyEditorSheet(
+                root: currentRoot,
+                snapshot: snapshot,
+                onSaved: { saved in
+                    outcome = .loaded(saved)
+                    editorSnapshot = nil
+                },
+                onCancel: {
+                    editorSnapshot = nil
+                    reload()
+                })
         }
     }
 
     @ViewBuilder
     private var summaryView: some View {
         switch outcome {
-        case .loaded(let entries):
-            if entries.isEmpty {
+        case .loaded(let snapshot):
+            if snapshot.entries.isEmpty {
                 Text(L.t("Правил пока нет", "No rules yet", "暂无规则"))
                     .foregroundStyle(.secondary)
             } else {
-                Text(L.t("Правил: \(entries.count)", "Rules: \(entries.count)", "规则数：\(entries.count)"))
+                Text(L.t(
+                    "Правил: \(snapshot.entries.count)",
+                    "Rules: \(snapshot.entries.count)",
+                    "规则数：\(snapshot.entries.count)"))
             }
         case .missingConfig:
             Text(L.t(
@@ -95,8 +96,8 @@ struct VocabularySettingsSection: View {
 
 struct VocabularyEditorSheet: View {
     let root: URL
-    let initialEntries: [VocabularyEntry]
-    let onSaved: @MainActor ([VocabularyEntry]) -> Void
+    let snapshot: VocabularySnapshot
+    let onSaved: @MainActor (VocabularySnapshot) -> Void
     let onCancel: @MainActor () -> Void
 
     @State private var entries: [VocabularyEntry] = []
@@ -206,7 +207,7 @@ struct VocabularyEditorSheet: View {
         .frame(width: 560, height: 420)
         .interactiveDismissDisabled(saving)
         .onAppear {
-            entries = initialEntries
+            entries = snapshot.entries
             errorMessage = ""
         }
     }
@@ -241,16 +242,16 @@ struct VocabularyEditorSheet: View {
         saving = true
         errorMessage = ""
         Task {
-            let outcome = await VocabularyConfig.save(toSave, root: root)
+            let outcome = await VocabularyConfig.save(toSave, snapshot: snapshot, root: root)
             saving = false
             switch outcome {
             case .saved(let saved):
                 onSaved(saved)
             case .changed:
                 errorMessage = L.t(
-                    "config.yaml изменился за время проверки — закройте окно и откройте словарь заново.",
-                    "config.yaml changed during verification — close and reopen the dictionary.",
-                    "检查期间 config.yaml 已更改——请关闭并重新打开词典。")
+                    "config.yaml изменился с момента открытия окна — закройте и откройте словарь заново.",
+                    "config.yaml changed since this sheet opened — close and reopen the dictionary.",
+                    "窗口打开后 config.yaml 已更改——请关闭并重新打开词典。")
             case .failed(let reason):
                 errorMessage = reason
             }

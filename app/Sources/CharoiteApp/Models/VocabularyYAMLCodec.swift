@@ -17,24 +17,24 @@ private enum VocabularyBlockSearch {
 
 /// Разбор и безопасная пересборка секции `sufler.vocabulary` в `config.yaml` (№1211).
 enum VocabularyYAMLCodec {
-
     static var unsupportedFormatText: String {
         L.t("Словарь vocabulary в config.yaml записан в сложной форме — отредактируйте файл вручную.",
             "The vocabulary block in config.yaml uses an advanced YAML form — edit the file by hand.",
             "config.yaml 中的 vocabulary 格式较复杂——请手动编辑该文件。")
     }
 
-    static func parse(in text: String) -> VocabularyLoadOutcome {
+    static func parse(in text: String, fileData: Data? = nil) -> VocabularyLoadOutcome {
+        let data = fileData ?? Data(text.utf8)
         let lines = text.components(separatedBy: "\n")
         switch locateBlock(in: lines) {
         case .absent:
-            return .loaded([])
+            return .loaded(VocabularySnapshot(entries: [], fileData: data))
         case .unsupported(let reason):
             return .unsupported(reason)
         case .found(let loc):
             let headerRest = afterColon(lines[loc.keyLine], key: "vocabulary")
             if isEmptyFlowMap(headerRest) {
-                return .loaded([])
+                return .loaded(VocabularySnapshot(entries: [], fileData: data))
             }
             var entries: [VocabularyEntry] = []
             var seen: Set<String> = []
@@ -45,14 +45,13 @@ enum VocabularyYAMLCodec {
                 guard let pair = parseMappingLine(trimmed) else {
                     return .unsupported(unsupportedFormatText)
                 }
-                let exactKey = pair.0
-                if seen.contains(exactKey) {
+                if seen.contains(pair.0) {
                     return .unsupported(unsupportedFormatText)
                 }
-                seen.insert(exactKey)
+                seen.insert(pair.0)
                 entries.append(VocabularyEntry(wrong: pair.0, right: pair.1))
             }
-            return .loaded(entries)
+            return .loaded(VocabularySnapshot(entries: entries, fileData: data))
         }
     }
 
@@ -68,24 +67,18 @@ enum VocabularyYAMLCodec {
             return .unsupported(reason)
         case .found(let loc):
             let replacement = renderedBlock(
-                pairs,
-                keyIndent: loc.keyIndent,
-                childIndent: loc.childIndent)
+                pairs, keyIndent: loc.keyIndent, childIndent: loc.childIndent)
             lines.replaceSubrange(loc.keyLine..<loc.endLine, with: replacement)
             return .text(lines.joined(separator: eol))
         case .absent(let insertAt, let keyIndent):
             let replacement = renderedBlock(
-                pairs,
-                keyIndent: keyIndent,
-                childIndent: keyIndent + "  ")
+                pairs, keyIndent: keyIndent, childIndent: keyIndent + "  ")
             if let insertAt {
                 lines.insert(contentsOf: replacement, at: insertAt)
                 return .text(lines.joined(separator: eol))
             }
             var body = lines.joined(separator: eol)
-            if !body.isEmpty && !body.hasSuffix(eol) {
-                body += eol
-            }
+            if !body.isEmpty && !body.hasSuffix(eol) { body += eol }
             let block = (["sufler:"] + replacement).joined(separator: eol)
             return .text(body + block + eol)
         }
@@ -105,16 +98,19 @@ enum VocabularyYAMLCodec {
             }
             return .absent(insertAt: nil, keyIndent: "  ")
         case .found(let header, let end, let indent):
-            let keyMatches = ((header + 1)..<end).filter { idx in
+            var keyMatches: [Int] = []
+            for idx in (header + 1)..<end {
                 let line = lines[idx]
-                guard line.hasPrefix(indent) else { return false }
+                guard line.hasPrefix(indent) else { continue }
                 let afterIndent = line.dropFirst(indent.count)
-                guard !afterIndent.hasPrefix(" "), !afterIndent.hasPrefix("\t") else { return false }
-                return afterIndent.hasPrefix("vocabulary:")
+                guard !afterIndent.hasPrefix(" "), !afterIndent.hasPrefix("\t") else { continue }
+                switch classifyVocabularyKey(String(afterIndent)) {
+                case .canonical: keyMatches.append(idx)
+                case .unsupportedForm: return .unsupported(unsupportedFormatText)
+                case .other: break
+                }
             }
-            if keyMatches.count > 1 {
-                return .unsupported(unsupportedFormatText)
-            }
+            if keyMatches.count > 1 { return .unsupported(unsupportedFormatText) }
             guard let keyLine = keyMatches.last else {
                 return .absent(insertAt: end, keyIndent: indent)
             }
@@ -122,11 +118,32 @@ enum VocabularyYAMLCodec {
         }
     }
 
+    private enum KeyKind {
+        case canonical
+        case unsupportedForm
+        case other
+    }
+
+    private static func classifyVocabularyKey(_ afterIndent: String) -> KeyKind {
+        if afterIndent.hasPrefix("vocabulary:") {
+            return .canonical
+        }
+        for quoted in ["\"vocabulary\"", "'vocabulary'"] where afterIndent.hasPrefix(quoted) {
+            let tail = afterIndent.dropFirst(quoted.count).drop(while: { $0 == " " || $0 == "\t" })
+            if tail.hasPrefix(":") { return .unsupportedForm }
+        }
+        if afterIndent.hasPrefix("vocabulary") {
+            let rest = afterIndent.dropFirst("vocabulary".count)
+            if let first = rest.first, first == " " || first == "\t" {
+                let tail = rest.drop(while: { $0 == " " || $0 == "\t" })
+                if tail.hasPrefix(":") { return .unsupportedForm }
+            }
+        }
+        return .other
+    }
+
     private static func inspectChildren(
-        lines: [String],
-        keyLine: Int,
-        sectionEnd: Int,
-        indent: String
+        lines: [String], keyLine: Int, sectionEnd: Int, indent: String
     ) -> VocabularyBlockSearch {
         let rest = afterColon(lines[keyLine], key: "vocabulary")
         var blockEnd = keyLine + 1
@@ -135,17 +152,10 @@ enum VocabularyYAMLCodec {
         while idx < sectionEnd {
             let line = lines[idx]
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty || trimmed.hasPrefix("#") {
-                idx += 1
-                continue
-            }
+            if trimmed.isEmpty || trimmed.hasPrefix("#") { idx += 1; continue }
             let lead = String(line.prefix(while: { $0 == " " || $0 == "\t" }))
-            if lead.contains("\t") {
-                return .unsupported(unsupportedFormatText)
-            }
-            if lead.count <= indent.count {
-                break
-            }
+            if lead.contains("\t") { return .unsupported(unsupportedFormatText) }
+            if lead.count <= indent.count { break }
             if childIndent == nil {
                 childIndent = lead
             } else if lead != childIndent {
@@ -154,7 +164,6 @@ enum VocabularyYAMLCodec {
             blockEnd = idx + 1
             idx += 1
         }
-
         if isEmptyFlowMap(rest) {
             if blockEnd > keyLine + 1 { return .unsupported(unsupportedFormatText) }
             return .found(VocabularyBlockLocation(
@@ -170,8 +179,7 @@ enum VocabularyYAMLCodec {
     private static func afterColon(_ line: String, key: String) -> String {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix(key + ":") else { return "" }
-        return String(trimmed.dropFirst(key.count + 1))
-            .trimmingCharacters(in: .whitespaces)
+        return String(trimmed.dropFirst(key.count + 1)).trimmingCharacters(in: .whitespaces)
     }
 
     private static func isEmptyFlowMap(_ rest: String) -> Bool {
@@ -184,7 +192,7 @@ enum VocabularyYAMLCodec {
         "null", "~", "true", "false", "yes", "no", "on", "off",
     ]
     private static let plainDisallowedLead: Set<Character> = [
-        "?", ":", "-", "[", "]", "{", "}", ",", "&", "*", "!", "|", ">", "%", "@", "`",
+        "?", ":", "-", "+", ".", "~", "[", "]", "{", "}", ",", "&", "*", "!", "|", ">", "%", "@", "`",
     ]
 
     private static func parseMappingLine(_ trimmed: String) -> (String, String)? {
@@ -194,12 +202,12 @@ enum VocabularyYAMLCodec {
         guard let (key, afterKey) = parseScalarPrefix(trimmed, stopAtColon: true) else {
             return nil
         }
-        let rest = afterKey.trimmingCharacters(in: .whitespaces)
+        let rest = afterKey.drop(while: { $0 == " " })
         guard rest.hasPrefix(":") else { return nil }
-        let rawValue = rest.dropFirst().trimmingCharacters(in: .whitespaces)
-        if rawValue.isEmpty || rawValue.hasPrefix("#") {
-            return nil
-        }
+        let afterColon = rest.dropFirst()
+        guard let sep = afterColon.first, sep == " " || sep == "\t" else { return nil }
+        let rawValue = afterColon.drop(while: { $0 == " " || $0 == "\t" })
+        if rawValue.isEmpty || rawValue.hasPrefix("#") { return nil }
         guard let (value, tail) = parseScalarPrefix(String(rawValue), stopAtColon: false) else {
             return nil
         }
@@ -210,19 +218,15 @@ enum VocabularyYAMLCodec {
 
     private static func parseScalarPrefix(_ text: String, stopAtColon: Bool) -> (String, Substring)? {
         guard let first = text.first else { return nil }
-        if first == "\"" {
-            return parseDoubleQuoted(text)
-        }
-        if first == "'" {
-            return parseSingleQuoted(text)
-        }
-        guard !plainDisallowedLead.contains(first) else { return nil }
+        if first == "\"" { return parseDoubleQuoted(text) }
+        if first == "'" { return parseSingleQuoted(text) }
         if stopAtColon {
-            guard let colon = findPlainKeyColon(in: text) else { return nil }
+            guard let colon = text.firstIndex(of: ":") else { return nil }
             let key = text[..<colon].trimmingCharacters(in: .whitespaces)
-            guard !key.isEmpty, !plainKeywords.contains(key.lowercased()) else { return nil }
+            guard isSafePlainScalar(key) else { return nil }
             return (key, text[colon...])
         }
+        guard !text.contains("\t") else { return nil }
         let rawVal: String
         let tail: Substring
         if let hash = text.range(of: " #") {
@@ -232,24 +236,17 @@ enum VocabularyYAMLCodec {
             rawVal = text.trimmingCharacters(in: .whitespaces)
             tail = text[text.endIndex...]
         }
-        guard !rawVal.contains(": "), !plainKeywords.contains(rawVal.lowercased()) else {
-            return nil
-        }
+        guard isSafePlainScalar(rawVal) else { return nil }
         return (rawVal, tail)
     }
 
-    private static func findPlainKeyColon(in text: String) -> String.Index? {
-        var idx = text.startIndex
-        while idx < text.endIndex {
-            if text[idx] == ":" {
-                let next = text.index(after: idx)
-                if next == text.endIndex || text[next] == " " || text[next] == "\t" {
-                    return idx
-                }
-            }
-            idx = text.index(after: idx)
-        }
-        return nil
+    private static func isSafePlainScalar(_ value: String) -> Bool {
+        guard let first = value.first else { return false }
+        if plainDisallowedLead.contains(first) { return false }
+        if first.isASCII && first.isNumber { return false }
+        if plainKeywords.contains(value.lowercased()) { return false }
+        if value.contains(":") || value.contains("#") || value.contains("\t") { return false }
+        return true
     }
 
     private static func parseDoubleQuoted(_ text: String) -> (String, Substring)? {
@@ -264,16 +261,12 @@ enum VocabularyYAMLCodec {
                 case "\"": out.append("\"")
                 case "\\": out.append("\\")
                 case "t": out.append("\t")
-                case "n": out.append("\n")
-                case "r": out.append("\r")
                 default: return nil
                 }
                 idx = text.index(after: next)
                 continue
             }
-            if ch == "\"" {
-                return (out, text[text.index(after: idx)...])
-            }
+            if ch == "\"" { return (out, text[text.index(after: idx)...]) }
             out.append(ch)
             idx = text.index(after: idx)
         }
@@ -301,13 +294,9 @@ enum VocabularyYAMLCodec {
     }
 
     private static func renderedBlock(
-        _ pairs: [(String, String)],
-        keyIndent: String,
-        childIndent: String
+        _ pairs: [(String, String)], keyIndent: String, childIndent: String
     ) -> [String] {
-        if pairs.isEmpty {
-            return ["\(keyIndent)vocabulary: {}"]
-        }
+        if pairs.isEmpty { return ["\(keyIndent)vocabulary: {}"] }
         var out = ["\(keyIndent)vocabulary:"]
         for (wrong, right) in pairs {
             out.append("\(childIndent)\(yamlDoubleQuoted(wrong)): \(yamlDoubleQuoted(right))")

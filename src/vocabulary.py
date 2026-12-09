@@ -28,5 +28,5 @@ def compile_rules(cfg: dict) -> list[tuple[re.Pattern, str]]:
 
 def apply(text: str, rules: list[tuple[re.Pattern, str]]) -> str:
     for rx, right in rules:
-        text = rx.sub(right, text)
+        text = rx.sub(lambda _, r=right: r, text)
     return text
