@@ -2876,7 +2876,10 @@ def main():
     try:
         cfg = yaml.safe_load((_root() / "config" / "config.yaml").read_text(encoding="utf-8"))
         publish(status.processing, live, "rebuilding_transcript")
-        edited_before = human_edited_transcript(live, live_meta(live))
+        try:
+            edited_before = human_edited_transcript(live, live_meta(live))
+        except OSError:
+            edited_before = None
         try:
             with debrief_pipeline.capture_final(live) as final_proof:
                 outcome = rebuild(live, cfg)
