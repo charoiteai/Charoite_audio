@@ -423,6 +423,7 @@ def test_rebuild_after_manual_speaker_rename_runs_real_graph_updater_end_to_end(
     `graph_updater.main()` с `--debrief-human-skip`, завершается `ready`,
     обновляет архив и не перезаписывает архивный `Разбор.md`."""
     import graph_updater
+    import graphs
     import privacy
 
     data_root, graph, live, _mpath, note, _docs, env = _setup_env(tmp_path, with_debrief=True)
@@ -445,6 +446,7 @@ def test_rebuild_after_manual_speaker_rename_runs_real_graph_updater_end_to_end(
 
     monkeypatch.setattr(rebuild_transcript, "_root", lambda: data_root)
     monkeypatch.setattr(graph_updater, "_root", lambda: data_root)
+    monkeypatch.setattr(graphs, "graph_dir", lambda _cfg: graph)
     monkeypatch.setattr(rebuild_transcript, "rebuild", lambda path, cfg: path)
     monkeypatch.setattr(rebuild_transcript, "_yield_to_live", lambda *_a, **_k: None)
     monkeypatch.setattr(rebuild_transcript, "_take_rebuild_queue", lambda: None)
@@ -452,6 +454,7 @@ def test_rebuild_after_manual_speaker_rename_runs_real_graph_updater_end_to_end(
         graph_updater,
         "extract",
         lambda *_a, **_k: {
+            "проект": graph.name,
             "название": "Планёрка",
             "люди": [],
             "системы": [],
@@ -505,6 +508,29 @@ def test_rebuild_after_manual_speaker_rename_runs_real_graph_updater_end_to_end(
     assert "--refinement-refused" not in seen_args[0]
     assert archived_debrief.read_text(encoding="utf-8") == "# Старый принятый разбор\n"
 
+    # Неозаглавленная стенограмма (already_titled=False) с .debrief-binding.json под
+    # --debrief-human-skip не падает на отказе can_retitle и сохраняет архив.
+    untitled = data_root / "transcripts" / "2026-08-03_1230.md"
+    untitled_text = (
+        "# Встреча 2026-08-03_1230\n\n"
+        "**Участник А** [12:30]:\n"
+        + ("Детальное обсуждение плана и сроков релиза. " * 12)
+        + "\n"
+    )
+    untitled.write_text(untitled_text, encoding="utf-8")
+    (untitled.parent / f"{untitled.name}.debrief-binding.json").write_text(
+        json.dumps({"owner": untitled.name, "full_sha256": "0" * 64}),
+        encoding="utf-8",
+    )
+    old_argv = sys.argv
+    try:
+        sys.argv = ["graph_updater.py", str(untitled), "--skip-legacy-debrief", "--debrief-human-skip"]
+        graph_updater.main()
+    finally:
+        sys.argv = old_argv
+    assert untitled.is_file()
+    assert (graph / meeting_archive.ARCHIVE_DIR / "2026-08-03 12-30 — встреча" / "Стенограмма.md").is_file()
+
     # Короткая встреча с речью (< 300 символов) с --debrief-human-skip выходит EXIT_SHORT_REFINED,
     # а не no_speech и не error.
     short_live = data_root / "transcripts" / "2026-08-03_1215_Короткая.md"
@@ -522,6 +548,7 @@ def test_rebuild_after_manual_speaker_rename_runs_real_graph_updater_end_to_end(
         sys.argv = old_argv
 
     # Путь без настроенного graph_dir с --debrief-human-skip завершается без RuntimeError и без _finish_refinement.
+    monkeypatch.setattr(graphs, "graph_dir", lambda _cfg: None)
     (data_root / "config" / "config.yaml").write_text(
         "sufler:\n  user_name: Владелец Тестов\n  graph_dir: ''\n"
         "log:\n  transcripts_dir: transcripts\n",

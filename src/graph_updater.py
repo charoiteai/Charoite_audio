@@ -3935,14 +3935,11 @@ def main():
         tw.pop()  # обрезка не должна кончаться висящим союзом/предлогом
     title = " ".join(tw).rstrip(",;:")
     if title and not already_titled:  # переименовать логи: дата + о чём общались
-        tpath = retitle(
-            tpath,
-            stamp,
-            bare,
-            title,
-            refinement_errors=None if debrief_human_skip else refinement_errors,
-        )
+        before_retitle_errors = len(refinement_errors)
+        tpath = retitle(tpath, stamp, bare, title, refinement_errors=refinement_errors)
         _repath(tpath)
+        if debrief_human_skip:
+            del refinement_errors[before_retitle_errors:]
     meeting_link = f"Встречи/{stamp}"
     # 26b на длинных встречах иногда роняет ключи в JSON — битые записи пропускаем,
     # а не валим весь прогон (KeyError на часовой встрече 17.07)
