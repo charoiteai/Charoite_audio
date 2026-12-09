@@ -216,7 +216,7 @@ def _topic_input_key(action: str, members: list[str], files: dict,
 
 
 def is_mass_refusal(attempts: int, refusals: int) -> bool:
-    """Единый порог массового отказа для кода возврата 2 и запрета записи новых отказов в карантин."""
+    """Порог массового отказа для кода возврата 2 и гейта системных сбоев карантина."""
     return refusals >= max(3, attempts // 10)
 
 
@@ -578,6 +578,22 @@ _SPLITTABLE_DETAILS = frozenset({
 })
 
 
+# Превентивное разбиение multi-source батча в `_append_sequential` (№1202):
+# пачка крупнее 24k знаков (тело досье + новые источники) при заметном вкладе
+# новых источников (> 4k) на локальных моделях с длинным prefill рискует
+# пробить DOC_STREAM_TIMEOUT (300 с) до первого токена.
+BATCH_SPLIT_CHARS = 24_000
+MIN_SPLIT_SOURCES_CHARS = 4_000
+
+
+def _should_presplit(loaded: dossier.DossierLoad, accepted: list[str], files: dict) -> bool:
+    """Резать multi-source пачку до append, если велики и общий вход, и вклад новых источников."""
+    sources_chars = sum(len(files[name].get("text") or "") for name in accepted)
+    return (len(accepted) > 1
+            and sources_chars > MIN_SPLIT_SOURCES_CHARS
+            and len(loaded.parsed.body) + sources_chars > BATCH_SPLIT_CHARS)
+
+
 def _append_sequential(theme: str, loaded: dossier.DossierLoad, accepted: list[str],
                        files: dict, c: dict) -> str:
     """Fallback when a multi-source batch hits context budget, attribution, JSON, or semantic limits: step one at a time."""
@@ -703,18 +719,20 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT) -> float | Non
                         )
                 (accepted if relevant else rejected).append(name)
             if accepted:
-                try:
-                    body = dossier_incremental.append(theme, loaded, accepted, g.files, c)
-                except dossier_incremental.Refused as exc:
-                    exc_detail = _refusal_detail(exc)
-                    can_split = (
-                        exc.reason == telemetry.Reason.CONTEXT
-                        or exc_detail in _SPLITTABLE_DETAILS
-                    )
-                    if not can_split or len(accepted) <= 1:
-                        raise
-                    telemetry.begin_attempt()
+                if _should_presplit(loaded, accepted, g.files):
                     body = _append_sequential(theme, loaded, accepted, g.files, c)
+                else:
+                    try:
+                        body = dossier_incremental.append(theme, loaded, accepted, g.files, c)
+                    except dossier_incremental.Refused as exc:
+                        exc_detail = _refusal_detail(exc)
+                        can_split = (
+                            exc.reason == telemetry.Reason.CONTEXT
+                            or exc_detail in _SPLITTABLE_DETAILS
+                        )
+                        if not can_split or len(accepted) <= 1:
+                            raise
+                        body = _append_sequential(theme, loaded, accepted, g.files, c)
             else:
                 body = ""
             with telemetry.stage(telemetry.Stage.APPEND_COMMIT):
@@ -1058,10 +1076,12 @@ def run_all(paths: list[pathlib.Path], c: dict, *, full: bool, dry: bool,
                         for g in out.graphs:
                             clears |= g.quarantine_clears
                         total_refusals = sum(g.отказы for g in out.graphs)
+                        quarantinable_refusals = sum(len(g.quarantine_failures) for g in out.graphs)
+                        non_quarantinable_refusals = max(0, total_refusals - quarantinable_refusals)
                         failures: dict[str, tuple[str, str, str]] = {}
                         if (not full and not original_error
                                 and not any(g.index_failed for g in out.graphs)
-                                and not is_mass_refusal(out.attempts, total_refusals)):
+                                and not is_mass_refusal(out.attempts, non_quarantinable_refusals)):
                             for g in out.graphs:
                                 failures.update(g.quarantine_failures)
                         graphs.commit_dossier_quarantine(_root(), clears, failures, now=wall_clock())
