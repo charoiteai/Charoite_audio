@@ -64,6 +64,9 @@ enum MeetingAudioResolver {
     private static let bareMinuteRegex: NSRegularExpression? = try? NSRegularExpression(
         pattern: #"^\d{4}-\d{2}-\d{2}_\d{4}$"#
     )
+    private static let neutralSpeakerRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"^(?:собеседник|speaker|участник|неизвестный|unknown|说话人)(?:\s+\d+)?$"#
+    )
 
     static func parseUtteranceCue(from line: String) -> TranscriptCue? {
         let trimmed = line.trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
@@ -174,20 +177,27 @@ enum MeetingAudioResolver {
               dirValues.isSymbolicLink != true else { return nil }
 
         let stem = transcriptURL.deletingPathExtension().lastPathComponent
-        let exact = exactStampFromSidecar(transcriptURL: transcriptURL)
-            ?? exactStampPrefix(of: meetingID)
-            ?? exactStampPrefix(of: stem)
-
-        if let exact {
-            return buildTracks(stamp: exact, recordingsDir: recordingsDir)
+        // Посекундный штамп из имени встречи/стенограммы авторитетен и не
+        // переопределяется сайдкаром (контракт `src/live_sidecar.py:exact_stamp`).
+        if let nameExact = exactStampPrefix(of: meetingID) ?? exactStampPrefix(of: stem) {
+            return buildTracks(stamp: nameExact, recordingsDir: recordingsDir)
         }
 
-        if let directMinute = minuteStampPrefix(of: meetingID) ?? minuteStampPrefix(of: stem),
+        let directMinute = minuteStampPrefix(of: meetingID) ?? minuteStampPrefix(of: stem)
+        let minutePrefix = bareMinutePrefix(of: meetingID) ?? bareMinutePrefix(of: stem)
+
+        if let minutePrefix, directMinute == minutePrefix,
+           let sidecarExact = exactStampFromSidecar(
+               transcriptURL: transcriptURL,
+               expectedMinute: minutePrefix) {
+            return buildTracks(stamp: sidecarExact, recordingsDir: recordingsDir)
+        }
+
+        if let directMinute,
            let direct = buildTracks(stamp: directMinute, recordingsDir: recordingsDir) {
             return direct
         }
 
-        let minutePrefix = bareMinutePrefix(of: meetingID) ?? bareMinutePrefix(of: stem)
         guard let minutePrefix else { return nil }
 
         guard let items = try? FileManager.default.contentsOfDirectory(atPath: recordingsDir.path) else {
@@ -215,7 +225,8 @@ enum MeetingAudioResolver {
     static func preferredTrack(
         forSpeaker speaker: String,
         ownerName: String?,
-        available: MeetingAudioTracks
+        available: MeetingAudioTracks,
+        userSelectedTrack: MeetingAudioTrack? = nil
     ) -> MeetingAudioTrack? {
         let tracks = available.availableTracks
         guard !tracks.isEmpty else { return nil }
@@ -227,6 +238,13 @@ enum MeetingAudioResolver {
            !owner.isEmpty,
            normalized == owner {
             return .mic
+        }
+        // Нейтральные метки (`Собеседник N`) в `rebuild_transcript.py` могут
+        // принадлежать и микрофонному каналу: не перебиваем ручной выбор дорожки.
+        if matches(neutralSpeakerRegex, normalized),
+           let selected = userSelectedTrack,
+           available.url(for: selected) != nil {
+            return selected
         }
         return .blackhole
     }
@@ -261,6 +279,9 @@ enum MeetingAudioResolver {
                 }
             } else if name.hasSuffix(".md.live.json") {
                 guard url.standardizedFileURL != currentSidecarStd else { continue }
+                let neighborStem = String(name.dropLast(".md.live.json".count))
+                guard let neighborMinute = bareMinutePrefix(of: neighborStem),
+                      neighborMinute == bareMinutePrefix(of: stamp) else { continue }
                 if readSidecarStamp(at: url) == stamp {
                     return true
                 }
@@ -292,8 +313,15 @@ enum MeetingAudioResolver {
         transcriptURL.appendingPathExtension("live.json")
     }
 
-    private static func exactStampFromSidecar(transcriptURL: URL) -> String? {
-        readSidecarStamp(at: sidecarURL(for: transcriptURL))
+    private static func exactStampFromSidecar(
+        transcriptURL: URL,
+        expectedMinute: String
+    ) -> String? {
+        guard let stamp = readSidecarStamp(at: sidecarURL(for: transcriptURL)),
+              bareMinutePrefix(of: stamp) == expectedMinute else {
+            return nil
+        }
+        return stamp
     }
 
     private static func readSidecarStamp(at sidecar: URL) -> String? {

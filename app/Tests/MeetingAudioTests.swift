@@ -249,5 +249,90 @@ final class MeetingAudioTests: XCTestCase {
         XCTAssertFalse(player.isPlaying)
         XCTAssertEqual(player.currentTime, 0)
     }
+
+    func testStaleSidecarIgnoredAndSecondsNameAuthoritative() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("charoite-sidecar-stale-\(UUID().uuidString)", isDirectory: true)
+        let tdir = root.appendingPathComponent("transcripts", isDirectory: true)
+        let rdir = root.appendingPathComponent("recordings", isDirectory: true)
+        try FileManager.default.createDirectory(at: tdir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: rdir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // 1. Устаревший сайдкар чужой минуты не должен подставлять чужой WAV
+        let trMinute = tdir.appendingPathComponent("2026-12-09_1430_Тема.md")
+        try "**Собеседник 1** [14:30]:\nРаз.\n".write(to: trMinute, atomically: true, encoding: .utf8)
+        let staleSidecar = tdir.appendingPathComponent("2026-12-09_1430_Тема.md.live.json")
+        try #"{"stamp":"2026-12-09_150025"}"#.write(to: staleSidecar, atomically: true, encoding: .utf8)
+        try writeSilentWav(to: rdir.appendingPathComponent("2026-12-09_150025_blackhole.wav"), seconds: 1.0)
+
+        XCTAssertNil(MeetingAudioResolver.resolveTracks(
+            transcriptURL: trMinute,
+            meetingID: "2026-12-09_1430",
+            recordingsDir: rdir))
+
+        // 2. Посекундное имя стенограммы авторитетно и не переопределяется сайдкаром
+        let trExact = tdir.appendingPathComponent("2026-12-09_143025_Встреча.md")
+        try "**Собеседник 1** [14:30:25]:\nРаз.\n".write(to: trExact, atomically: true, encoding: .utf8)
+        let exactSidecar = tdir.appendingPathComponent("2026-12-09_143025_Встреча.md.live.json")
+        try #"{"stamp":"2026-12-09_143010"}"#.write(to: exactSidecar, atomically: true, encoding: .utf8)
+        try writeSilentWav(to: rdir.appendingPathComponent("2026-12-09_143010_blackhole.wav"), seconds: 1.0)
+        try writeSilentWav(to: rdir.appendingPathComponent("2026-12-09_143025_blackhole.wav"), seconds: 1.0)
+
+        let resolved = MeetingAudioResolver.resolveTracks(
+            transcriptURL: trExact,
+            meetingID: "2026-12-09_143025",
+            recordingsDir: rdir)
+        XCTAssertEqual(resolved?.stamp, "2026-12-09_143025")
+    }
+
+    func testSeekByAfterStopResetAndManualTrackForNeutralSpeaker() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("charoite-player-edge-\(UUID().uuidString)", isDirectory: true)
+        let tdir = root.appendingPathComponent("transcripts", isDirectory: true)
+        let rdir = root.appendingPathComponent("recordings", isDirectory: true)
+        try FileManager.default.createDirectory(at: tdir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: rdir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let tr = tdir.appendingPathComponent("2026-12-09_143000.md")
+        try "**Собеседник 2** [14:30:01]:\nРаз.\n".write(to: tr, atomically: true, encoding: .utf8)
+        try writeSilentWav(to: rdir.appendingPathComponent("2026-12-09_143000_blackhole.wav"), seconds: 5.0)
+        try writeSilentWav(to: rdir.appendingPathComponent("2026-12-09_143000_mic.wav"), seconds: 5.0)
+
+        let player = MeetingAudioPlayer()
+        defer { player.stop() }
+        player.load(meetingID: "2026-12-09_143000", transcriptPath: tr.path, root: root)
+
+        // После stop() seek(by:) должен снова подготовить плеер и сдвинуть позицию
+        player.seek(to: 1.5)
+        player.stop()
+        XCTAssertGreaterThan(player.duration, 0)
+        XCTAssertEqual(player.currentTime, 0)
+        player.seek(by: 2.0)
+        XCTAssertEqual(player.currentTime, 2.0, accuracy: 0.2)
+
+        // Ручной выбор Mic сохраняется при клике по нейтральному «Собеседник 2»
+        player.switchTrack(to: .mic)
+        XCTAssertEqual(player.activeTrack, .mic)
+        let neutralCue = TranscriptCue(speaker: "Собеседник 2", timeLabel: "14:30:01", secondsOfDay: 14 * 3600 + 30 * 60 + 1)
+        player.playCue(neutralCue, partIndex: 0, ownerName: "Иван")
+        XCTAssertEqual(player.activeTrack, .mic)
+        player.stop()
+
+        // Явный владелец всегда переключает на Mic даже при ручном выборе Собеседника
+        player.switchTrack(to: .blackhole)
+        let ownerCue = TranscriptCue(speaker: "Иван", timeLabel: "14:30:02", secondsOfDay: 14 * 3600 + 30 * 60 + 2)
+        player.playCue(ownerCue, partIndex: 1, ownerName: "Иван")
+        XCTAssertEqual(player.activeTrack, .mic)
+
+        // reset() синхронно очищает tracks/activeTrack/duration до асинхронной загрузки следующей встречи
+        player.reset()
+        XCTAssertFalse(player.hasAudio)
+        XCTAssertNil(player.tracks)
+        XCTAssertNil(player.activeTrack)
+        XCTAssertEqual(player.duration, 0)
+        XCTAssertEqual(player.currentTime, 0)
+    }
 }
 #endif

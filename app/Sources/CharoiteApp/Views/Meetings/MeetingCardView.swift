@@ -169,11 +169,14 @@ struct MeetingCardView: View {
         }
         .onChange(of: meeting) { _, snapshot in
             let sameMeeting = cardActions.displayedMeeting?.meetingID == snapshot.meetingID
+            let sameTranscript = cardActions.displayedMeeting?.transcriptPath == snapshot.transcriptPath
             cardActions.meetingChanged(to: snapshot)
             if !sameMeeting {
                 skipPreloadedCard = false
                 resetRenameState()
-                audioPlayer.stop()
+            }
+            if !sameMeeting || !sameTranscript {
+                audioPlayer.reset()
             }
         }
         .onChange(of: sufler.recordingStartedAt != nil) { _, recording in
@@ -184,7 +187,7 @@ struct MeetingCardView: View {
         }
         .onDisappear {
             cardActions.disappear()
-            audioPlayer.stop()
+            audioPlayer.reset()
             skipPreloadedCard = false
             resetRenameState()
         }

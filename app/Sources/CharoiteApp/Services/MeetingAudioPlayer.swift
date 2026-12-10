@@ -21,6 +21,7 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
     private var loadedTranscriptPath: String?
     private var loadedRoot: URL?
     private var loadedOwnerName: String?
+    private var userSelectedTrack: MeetingAudioTrack?
 
     var hasAudio: Bool { tracks?.isEmpty == false }
 
@@ -65,6 +66,7 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
         loadedOwnerName = ownerName
         tracks = resolved
         activeTrack = resolved?.availableTracks.first
+        userSelectedTrack = nil
         currentTime = 0
         duration = 0
         activeCueLabel = nil
@@ -77,7 +79,8 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
               let preferred = MeetingAudioResolver.preferredTrack(
                   forSpeaker: cue.speaker,
                   ownerName: ownerName ?? loadedOwnerName,
-                  available: tracks) else { return }
+                  available: tracks,
+                  userSelectedTrack: userSelectedTrack) else { return }
         activeCueLabel = "\(cue.speaker) [\(cue.timeLabel)]"
         activeCuePartIndex = partIndex
         guard prepareTrack(preferred) else { return }
@@ -105,6 +108,9 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
     }
 
     func seek(by delta: TimeInterval) {
+        if player == nil, let track = activeTrack ?? tracks?.availableTracks.first {
+            guard prepareTrack(track) else { return }
+        }
         guard let player else { return }
         let base = player.isPlaying ? player.currentTime : currentTime
         let next = min(max(0, base + delta), max(0, duration))
@@ -127,6 +133,7 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
         let wasPlaying = isPlaying
         let savedTime = wasPlaying ? (player?.currentTime ?? currentTime) : currentTime
         guard prepareTrack(track) else { return }
+        userSelectedTrack = track
         let clamped = min(max(0, savedTime), max(0, duration))
         player?.currentTime = clamped
         currentTime = clamped
@@ -145,6 +152,20 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
         activeCueLabel = nil
         activeCuePartIndex = nil
         errorMessage = nil
+    }
+
+    /// Синхронный сброс состояния и дорожек при смене встречи, чтобы панель
+    /// и кнопки реплик новой встречи не воспроизводили аудио предыдущей.
+    func reset() {
+        stop()
+        loadedMeetingID = nil
+        loadedTranscriptPath = nil
+        loadedRoot = nil
+        loadedOwnerName = nil
+        tracks = nil
+        activeTrack = nil
+        userSelectedTrack = nil
+        duration = 0
     }
 
     private func prepareTrack(_ track: MeetingAudioTrack) -> Bool {
