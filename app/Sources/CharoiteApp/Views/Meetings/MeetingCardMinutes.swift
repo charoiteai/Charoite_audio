@@ -296,11 +296,35 @@ extension MeetingCardView {
                 .font(.callout).foregroundStyle(.secondary)
         } else if let fileParts {
             LazyVStack(alignment: .leading, spacing: 6) {
-                ForEach(Array(fileParts.enumerated()), id: \.offset) { _, part in
-                    Text(part.displayText)
-                        .font(.callout)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                ForEach(Array(fileParts.enumerated()), id: \.offset) { index, part in
+                    if depth == .transcript, audioPlayer.hasAudio, let cue = fileCues[index] {
+                        let isActive = audioPlayer.activeCuePartIndex == index
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Button {
+                                audioPlayer.playCue(cue, partIndex: index)
+                            } label: {
+                                Image(systemName: isActive && audioPlayer.isPlaying ? "speaker.wave.2.fill" : "play.circle")
+                                    .font(.caption)
+                                    .foregroundStyle(isActive ? Theme.accent : .secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help(L.t("Слушать с \(cue.timeLabel)", "Play from \(cue.timeLabel)", "从 \(cue.timeLabel) 播放"))
+                            .accessibilityLabel(L.t(
+                                "Слушать реплику \(cue.speaker) с \(cue.timeLabel)",
+                                "Play \(cue.speaker) from \(cue.timeLabel)",
+                                "从 \(cue.timeLabel) 播放 \(cue.speaker) 的发言"))
+
+                            Text(part.displayText)
+                                .font(.callout)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    } else {
+                        Text(part.displayText)
+                            .font(.callout)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
             }
         }
@@ -323,10 +347,11 @@ extension MeetingCardView {
         // массив, а не мегабайтную строку на каждый проход тела. Минутки там
         // же и парсим — чтобы панель могла показать файл, которого нет в кэше.
         let verifiedText = wanted == .analysis && url == resolvedConversation?.url ? resolvedConversation?.text : nil
-        let (parts, minutes) = await Task.detached(priority: .userInitiated) {
+        let (parts, cues, minutes) = await Task.detached(priority: .userInitiated) {
             let text = verifiedText ?? ((try? String(contentsOf: url, encoding: .utf8)) ?? "")
             let parts = MeetingCardFilePart.read(text, verifiedConversation: verifiedText != nil)
-            return (parts, needsMinutesFile ? MeetingMinutes.parse(text) : nil)
+            let cues = wanted == .transcript ? MeetingAudioResolver.cuesByPartIndex(for: parts) : [:]
+            return (parts, cues, needsMinutesFile ? MeetingMinutes.parse(text) : nil)
         }.value
         // .task(id:) отменяет прежнюю задачу при смене глубины или встречи;
         // второй сторож — на случай смены между await и записью.
@@ -336,6 +361,7 @@ extension MeetingCardView {
               reloadGeneration == generation,
               depthFile(wanted) == url else { return }
         fileParts = parts
+        fileCues = cues
         fileMinutes = minutes
         fileDepth = wanted
         fileSnapshot = snapshot
