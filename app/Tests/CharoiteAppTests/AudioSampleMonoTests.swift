@@ -538,6 +538,9 @@ final class AudioSampleMonoTests: XCTestCase {
             ("big-endian", makeASBD(
                 flags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked | kAudioFormatFlagIsBigEndian,
                 channels: 1, bitsPerChannel: 16, bytesPerFrame: 2)),
+            ("fixedPoint8_24", makeASBD(
+                flags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked | (24 << kLinearPCMFormatFlagsSampleFractionShift),
+                channels: 1, bitsPerChannel: 32, bytesPerFrame: 4)),
             ("rate=0", makeASBD(
                 sampleRate: 0,
                 flags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,

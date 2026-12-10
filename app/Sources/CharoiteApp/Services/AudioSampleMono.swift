@@ -109,6 +109,9 @@ enum AudioSampleMono {
         guard (flags & kAudioFormatFlagIsBigEndian) == 0 else {
             return .failure(FormatError(message: "big-endian не поддерживается (\(describe(desc)))"))
         }
+        guard (flags & kLinearPCMFormatFlagsSampleFractionMask) == 0 else {
+            return .failure(FormatError(message: "fixed-point не поддерживается (\(describe(desc)))"))
+        }
         let isFloat = (flags & kAudioFormatFlagIsFloat) != 0
         let isSigned = (flags & kAudioFormatFlagIsSignedInteger) != 0
         guard isFloat != isSigned else {
