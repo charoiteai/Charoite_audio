@@ -521,7 +521,8 @@ def rewrite_meeting_text(path: pathlib.Path, edit, *, live: pathlib.Path,
                          sha_key: str | None, what: str,
                          keep_prev: bool, machine_fixup=None,
                          restamp_sha: bool = True,
-                         always_fixup: bool = False) -> tuple[int, bool]:
+                         always_fixup: bool = False,
+                         preserve_manual_hash: bool = False) -> tuple[int, bool]:
     """Уже записанный текст встречи: сырой текст → owned по сырому → скраб → правка.
 
     Запись — только если итог отличается от сырого, тем же гейтом и повтором,
@@ -564,12 +565,17 @@ def rewrite_meeting_text(path: pathlib.Path, edit, *, live: pathlib.Path,
             _keep_prev(path.parent, path.name, state["before"])
         if restamp_sha and state.get("owned") and sha_key:
             live_sidecar.remember(live, sha_key, live_sidecar.sha(state["fixed"]))
+        elif preserve_manual_hash and sha_key and state.get("edit", 0) > 0:
+            cur_meta = live_sidecar.read(live) or {}
+            if not live_sidecar.valid_sha(cur_meta.get(sha_key)):
+                live_sidecar.remember(live, sha_key, live_sidecar.sha(state["before"]))
     return state.get("edit", 0), bool(wrote)
 
 
 def restamp_transcript_manual(live: pathlib.Path, mapping: dict[str, str]) -> int:
     """Ручное переименование спикеров стенограммы (№1209):
-    - не обновляет `transcript_sha256`, чтобы «Пересобрать результат» не затёр
+    - не обновляет существующий `transcript_sha256`, а для встреч без него
+      записывает хеш версии до правки, чтобы «Пересобрать результат» не затёр
       имена повторной диаризацией (`human_edited_transcript`);
     - всегда обновляет плашку `names_banner_for` при ненулевой правке;
     - дедуплицирует строку участников при слиянии дорожек;
@@ -585,6 +591,7 @@ def restamp_transcript_manual(live: pathlib.Path, mapping: dict[str, str]) -> in
         machine_fixup=transcript.names_banner_for,
         restamp_sha=False,
         always_fixup=True,
+        preserve_manual_hash=True,
     )
     return edit_n
 

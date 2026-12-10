@@ -297,5 +297,25 @@ final class MeetingSpeakerTests: XCTestCase {
         XCTAssertEqual(repo.record(id: snap.meetingID)?.card.participants, ["Участник А"])
         XCTAssertTrue(repo.record(id: snap.meetingID)?.searchableText.contains("участник а") == true)
     }
+
+    func testSpeakerScopeResolvesGraphFromMeetingNotePathAndSurfacesWarnings() {
+        let projectGraph = "/tmp/project-graph"
+        let snap = snapshot(
+            id: "2026-08-03_1130",
+            transcriptPath: "/tmp/transcripts/2026-08-03_1130.md",
+            notePath: "\(projectGraph)/Встречи/2026-08-03_1130.md")
+        let scope = MeetingSpeakerScope.current(for: snap)
+        XCTAssertEqual(scope.graph?.path, MeetingForgetScope.normalizedDirectory(URL(fileURLWithPath: projectGraph)).path)
+
+        let res = SpeakerRenameApplyResult(
+            mapping: ["Собеседник 1": "Участник А"],
+            utterancesUpdated: 2,
+            minutesUpdated: false,
+            archiveUpdated: false,
+            staleArtifacts: ["summary"],
+            warnings: ["архив встречи не обновился: занят"])
+        let msg = MeetingSpeakerService.resultMessage(for: res)
+        XCTAssertTrue(msg.contains("архив встречи не обновился: занят"))
+    }
 }
 #endif

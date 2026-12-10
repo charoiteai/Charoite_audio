@@ -29,8 +29,7 @@ def _setup_env(tmp_path: pathlib.Path, *, with_archive: bool = True, with_debrie
     (data_root / "config").mkdir(parents=True)
     (data_root / "config" / "config.yaml").write_text(
         f"sufler:\n  user_name: Владелец Тестов\n  graph_dir: {graph}\n"
-        "log:\n  transcripts_dir: transcripts\n"
-        "audio:\n  recordings_dir: recordings\n",
+        "log:\n  transcripts_dir: transcripts\n  recordings_dir: recordings\n",
         encoding="utf-8",
     )
 
@@ -618,3 +617,66 @@ def test_human_skip_never_bypasses_unbound_pending_handoff_or_write_final_race(t
         encoding="utf-8",
     )
     _run_expecting_error(["rebuild_transcript.py", str(live)])
+
+
+def test_rejects_symlink_minutes_before_writing_transcript(tmp_path):
+    """Симлинк минуток отклоняется ДО записи стенограммы и до archive_meeting."""
+    _data_root, graph, live, mpath, _note, _docs, env = _setup_env(tmp_path)
+    secret = tmp_path / "outside.md"
+    secret.write_text("# Секрет\n", encoding="utf-8")
+    mpath.unlink()
+    mpath.symlink_to(secret)
+    before = live.read_text(encoding="utf-8")
+
+    res = _run(
+        [str(live), "--graph", str(graph), "--map", "Собеседник 1=Участник А", "--yes", "--json"],
+        env,
+    )
+    assert res.returncode != 0
+    assert live.read_text(encoding="utf-8") == before
+    folder = graph / meeting_archive.ARCHIVE_DIR / "2026-08-03 11-30 — Планёрка"
+    assert "Секрет" not in (folder / "Минутки.md").read_text(encoding="utf-8")
+
+
+def test_legacy_transcript_without_sidecar_gets_manual_edit_protection(tmp_path):
+    """Встреча без .live.json после переименования получает transcript_sha256 версии до правки."""
+    _data_root, graph, live, _mpath, _note, _docs, env = _setup_env(tmp_path, with_archive=False, with_debrief=False)
+    sidecar = live_sidecar.sidecar_for(live)
+    assert sidecar is not None and sidecar.exists()
+    sidecar.unlink()
+    before_sha = live_sidecar.sha(live.read_text(encoding="utf-8"))
+
+    res = _run(
+        [str(live), "--graph", str(graph), "--map", "Собеседник 1=Участник А", "--yes", "--json"],
+        env,
+    )
+    assert res.returncode == 0, res.stderr
+    meta = live_sidecar.read(live) or {}
+    assert meta.get("transcript_sha256") == before_sha
+    assert rebuild_transcript.human_edited_transcript(live, meta) is not None
+
+
+def test_human_edited_archived_minutes_updates_participants_preserving_edits(tmp_path):
+    """Правки человека в архивных Минутки.md (чекбоксы) сохраняются, но шапка участников обновляется."""
+    _data_root, graph, live, mpath, _note, _docs, env = _setup_env(tmp_path, with_archive=True)
+    folder = graph / meeting_archive.ARCHIVE_DIR / "2026-08-03 11-30 — Планёрка"
+    canon = folder / "Минутки.md"
+    edited_canon = (
+        "# Минутки\n"
+        "**Участники:** Владелец Тестов, Собеседник 1, Собеседник 2\n\n"
+        "## Задачи\n- [x] Проверенная вручную задача\n"
+    )
+    canon.write_text(edited_canon, encoding="utf-8")
+
+    res = _run(
+        [str(live), "--graph", str(graph), "--map", "Собеседник 1=Участник А", "--yes", "--json"],
+        env,
+    )
+    assert res.returncode == 0, res.stderr
+    final_canon = canon.read_text(encoding="utf-8")
+    assert "Участник А" in final_canon
+    assert "Собеседник 1" not in final_canon
+    assert "- [x] Проверенная вручную задача" in final_canon
+    docs_minutes = graph / "Документация" / "Стенограммы встреч" / mpath.name
+    assert "Участник А" in docs_minutes.read_text(encoding="utf-8")
+    assert "- [x] Проверенная вручную задача" in docs_minutes.read_text(encoding="utf-8")

@@ -23,11 +23,14 @@ struct MeetingSpeakerScope: Equatable, Sendable {
     }
 
     @MainActor
-    static func current() -> MeetingSpeakerScope {
+    static func current(for meeting: MeetingProcessingSnapshot? = nil) -> MeetingSpeakerScope {
         let python = AppSettings.PythonScope.resolve()
+        let noteGraph = meeting?.notePath.map {
+            URL(fileURLWithPath: $0).deletingLastPathComponent().deletingLastPathComponent()
+        }
         return MeetingSpeakerScope(
             python: python,
-            graph: AppSettings.graphDir(root: python.dataRoot))
+            graph: noteGraph ?? AppSettings.graphDir(root: python.dataRoot))
     }
 }
 
@@ -314,6 +317,13 @@ enum MeetingSpeakerService {
                 "Analysis reflects the version before speaker renaming.",
                 "分析对应重命名说话人之前的版本。"))
         }
+        if !outcome.warnings.isEmpty {
+            let joined = outcome.warnings.joined(separator: "; ")
+            parts.append(L.t(
+                "Предупреждения: \(joined)",
+                "Warnings: \(joined)",
+                "警告：\(joined)"))
+        }
         return parts.joined(separator: " ")
     }
 
@@ -368,7 +378,7 @@ extension MeetingCardActionController {
         let id = beginAction()
         actionMessage = ""
         clearSpeakersState()
-        let scope = speakerScopeProvider()
+        let scope = speakerScopeProvider(snapshot)
         Task {
             let outcome = await MeetingSpeakerService.inventory(
                 snapshot,
@@ -401,7 +411,7 @@ extension MeetingCardActionController {
         guard !actionBusy, isSpeakersSheetPresented(for: snapshot) else { return }
         let id = beginAction()
         speakerError = ""
-        let scope = speakerScopeProvider()
+        let scope = speakerScopeProvider(snapshot)
         Task {
             let outcome = await MeetingSpeakerService.plan(
                 snapshot,
@@ -429,7 +439,7 @@ extension MeetingCardActionController {
             currentMeeting: current,
             displayedMeeting: displayedMeeting,
             isPresented: isSpeakersSheetPresented(for: current),
-            currentScope: speakerScopeProvider())
+            currentScope: speakerScopeProvider(current))
         switch decision {
         case .ignore:
             return

@@ -302,14 +302,14 @@ final class MeetingCardActionController: ObservableObject {
     private var actionID: UUID?
 
     private let scopeProvider: @MainActor () -> MeetingForgetScope?
-    let speakerScopeProvider: @MainActor () -> MeetingSpeakerScope
+    let speakerScopeProvider: @MainActor (MeetingProcessingSnapshot) -> MeetingSpeakerScope
     let runner: @Sendable (MeetingActionCommand) async -> MeetingActionResult
     private let protocolRunner: (@MainActor (MeetingProcessingSnapshot) async -> MeetingActionResult)?
 
     convenience init() {
         self.init(
             scopeProvider: { MeetingForgetScope.current() },
-            speakerScopeProvider: { MeetingSpeakerScope.current() },
+            speakerScopeForMeeting: { MeetingSpeakerScope.current(for: $0) },
             runner: { await MeetingActionsService.execute($0) },
             protocolRunner: nil)
     }
@@ -317,15 +317,22 @@ final class MeetingCardActionController: ObservableObject {
     init(
         scopeProvider: @escaping @MainActor () -> MeetingForgetScope?,
         speakerScopeProvider: (@MainActor () -> MeetingSpeakerScope)? = nil,
+        speakerScopeForMeeting: (@MainActor (MeetingProcessingSnapshot) -> MeetingSpeakerScope)? = nil,
         runner: @escaping @Sendable (MeetingActionCommand) async -> MeetingActionResult,
         protocolRunner: (@MainActor (MeetingProcessingSnapshot) async -> MeetingActionResult)? = nil
     ) {
         self.scopeProvider = scopeProvider
-        self.speakerScopeProvider = speakerScopeProvider ?? {
-            if let forget = scopeProvider() {
-                return MeetingSpeakerScope(python: forget.python, graph: forget.graph)
+        if let speakerScopeForMeeting {
+            self.speakerScopeProvider = speakerScopeForMeeting
+        } else if let speakerScopeProvider {
+            self.speakerScopeProvider = { _ in speakerScopeProvider() }
+        } else {
+            self.speakerScopeProvider = { snapshot in
+                if let forget = scopeProvider() {
+                    return MeetingSpeakerScope(python: forget.python, graph: forget.graph)
+                }
+                return MeetingSpeakerScope.current(for: snapshot)
             }
-            return MeetingSpeakerScope.current()
         }
         self.runner = runner
         self.protocolRunner = protocolRunner

@@ -71,7 +71,7 @@ def _recordings_dir(cfg: dict) -> pathlib.Path:
     raw = os.environ.get("SUFLER_RECORDINGS_DIR")
     if raw:
         return pathlib.Path(raw).expanduser()
-    return _root() / cfg["audio"]["recordings_dir"]
+    return _root() / (cfg.get("log", {}) or {}).get("recordings_dir", "recordings")
 
 
 def _resolve_graph(cfg: dict, explicit: str | None) -> pathlib.Path | None:
@@ -403,6 +403,10 @@ def apply_plan(
                 "файлы встречи изменились после построения плана — откройте диалог и повторите"
             )
 
+        mpath = review_bridge.minutes_path(live)
+        if mpath.is_symlink():
+            raise SystemExit(f"{mpath.name}: символическая ссылка — переименование отклонено")
+
         mapping: dict[str, str] = current["mapping"]
         try:
             heads = name_fixes.restamp_transcript_manual(live, mapping)
@@ -415,7 +419,6 @@ def apply_plan(
 
         warnings = list(current["warnings"])
         minutes_updated = False
-        mpath = review_bridge.minutes_path(live)
         try:
             minutes_updated = name_fixes.restamp_minutes_manual(live, mapping)
         except review_bridge.LostRace as e:
@@ -445,6 +448,20 @@ def apply_plan(
                         archived_folder = archived.folder
                 except Exception as e:  # noqa: BLE001 — стенограмма уже сохранена
                     warnings.append(f"архив встречи не обновился: {e}")
+
+            if archived_folder is not None:
+                canon_path = archived_folder / meeting_archive.CANON_NAME
+                if canon_path.is_file() and not canon_path.is_symlink():
+                    try:
+                        canon_text = canon_path.read_text(encoding="utf-8")
+                        canon_fixed = name_fixes.rename_participants(
+                            canon_text, mapping, exact_items=True
+                        )
+                        if canon_fixed != canon_text:
+                            safe_write.write_text(canon_path, canon_fixed)
+                            archive_updated = True
+                    except (OSError, UnicodeDecodeError) as e:
+                        warnings.append(f"участники в архивных минутках не обновлены: {e}")
 
             docs_root = graph / meeting_archive.DOCS_DIR
             docs_copy = docs_root / live.name
