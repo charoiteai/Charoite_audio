@@ -30,7 +30,7 @@
 
 ### 工作区、知识库与检索
 
-- **统一 macOS 工作区（`app/`）**：单窗口包含「今天」（录音胶囊与会前准备）、「会议库」（卡片流、周历条、检索、安全摘要复制、重命名 `scripts/rename_meeting.py`、重试、彻底遗忘 `scripts/forget_meeting.py`）、「记忆」（流式归档问答与来源标签）、「任务」（汇总图谱复选框）与「设置」。
+- **统一 macOS 工作区（`app/`）**：单窗口包含「今天」（录音胶囊与会前准备）、「会议库」（卡片流、周历条、检索、按逐字稿发言时间戳内置本地录音回放及 ±10 秒跳转与音轨切换、安全摘要复制、重命名 `scripts/rename_meeting.py`、说话人重命名与合并 `scripts/rename_speaker.py`、重试、彻底遗忘 `scripts/forget_meeting.py`）、「记忆」（流式归档问答与来源标签）、「任务」（汇总图谱复选框）与「设置」。
 - **混合检索（`src/brain.py`、`src/charoite_graph/graph_search.py`）**：结合词法与 `bge-m3` 语义检索（`scripts/graph_search_index.py`），支持俄语词形变化、CJK、主题档案优先及单来源 40% 上限。
 - **夜间周期（`scripts/nightly.sh`）**：可在设置中一键安装 `launchd` 任务，增量刷新主题档案（`src/charoite_graph/dossier.py`、`scripts/nightly_dossier.py`、可选 `scripts/nightly_dossier_review.py`）、核心复核（`src/tier3.py`、`src/nli.py`、`scripts/tier3_cores.py`）、图谱与归档去重（`scripts/dedup_graph.py`、`scripts/dedup_archive.py`）、图谱巡检（`scripts/graph_doctor.py`）及晨间简报（`scripts/morning_brief.py`）。
 - **多聊天引擎（`src/llm.py`）**：支持 `ollama`（默认）、MLX 服务或可选云端网关（`sufler.cloud_engine: true`），并提供限定在 `CHAROITE_ROOT` 内的 MCP 服务器。

@@ -15,6 +15,8 @@ struct MeetingCardView: View {
     @ObservedObject var processing = MeetingProcessingService.shared
     @ObservedObject private var navigation = WorkspaceNavigation.shared
     @ObservedObject private var tasks = TasksService.shared
+    @ObservedObject private var sufler = SuflerService.shared
+    @ObservedObject private var dictation = DictationService.shared
     @Environment(\.dismiss) private var dismiss
     @State private var loadedCard = MeetingCard()
     @State var loadedSnapshot: MeetingProcessingSnapshot?
@@ -25,6 +27,7 @@ struct MeetingCardView: View {
     @State private var sourceRootDir: URL?
     @State private var sourceGraphDir: URL?
     @StateObject var cardActions = MeetingCardActionController()
+    @StateObject var audioPlayer = MeetingAudioPlayer()
     @State private var renaming = false
     @State private var newTitle = ""
     @State private var renameID: UUID?
@@ -40,6 +43,7 @@ struct MeetingCardView: View {
     /// снимка текст встречи A показывался под заголовком B до конца
     /// чтения (ревью 22.08, DeepSeek — Critical).
     @State var fileParts: [MeetingCardFilePart]?
+    @State var fileCues: [Int: TranscriptCue] = [:]
     @State var fileDepth: MeetingCardDepth?
     /// Минутки, распарсенные из файла, когда кэша карточки нет (см. loadDepthFile).
     @State var fileMinutes: MeetingMinutes?
@@ -70,6 +74,9 @@ struct MeetingCardView: View {
         VStack(alignment: .leading, spacing: 10) {
             header
             Divider()
+            if audioPlayer.hasAudio {
+                MeetingAudioBar(player: audioPlayer)
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     depthPicker(available: availableDepths, depth: activeDepth)
@@ -124,17 +131,30 @@ struct MeetingCardView: View {
             let snapshot = meeting
             let generation = reloadGeneration
             let preloaded = skipPreloadedCard ? nil : preloadedCard
-            let (loaded, verified) = await Task.detached(priority: .userInitiated) {
+            let root = AppSettings.charoiteRoot
+            let (loaded, verified, audioTracks, audioOwner) = await Task.detached(priority: .userInitiated) {
                 let loaded = preloaded ?? MeetingCardLoader.load(for: snapshot)
-                return (loaded, MeetingCardDepth.verifiedConversation(card: loaded, meeting: snapshot))
+                let verified = MeetingCardDepth.verifiedConversation(card: loaded, meeting: snapshot)
+                let recDir = MeetingAudioResolver.recordingsDir(root: root)
+                let tracks = MeetingAudioResolver.resolveTracks(
+                    transcriptURL: URL(fileURLWithPath: snapshot.transcriptPath),
+                    meetingID: snapshot.meetingID,
+                    recordingsDir: recDir)
+                let owner = MeetingAudioResolver.ownerName(root: root)
+                return (loaded, verified, tracks, owner)
             }.value
             guard !Task.isCancelled, meeting == snapshot, reloadGeneration == generation else { return }
             loadedCard = loaded
             conversation = verified
             loadedSnapshot = snapshot
-            let root = AppSettings.charoiteRoot
             sourceRootDir = root
             sourceGraphDir = AppSettings.graphDir(root: root)
+            audioPlayer.applyResolved(
+                meetingID: snapshot.meetingID,
+                transcriptPath: snapshot.transcriptPath,
+                root: root,
+                tracks: audioTracks,
+                ownerName: audioOwner)
             if previousID != meeting.meetingID {
                 tasks.rescan()
             }
@@ -153,10 +173,18 @@ struct MeetingCardView: View {
             if !sameMeeting {
                 skipPreloadedCard = false
                 resetRenameState()
+                audioPlayer.stop()
             }
+        }
+        .onChange(of: sufler.recordingStartedAt != nil) { _, recording in
+            if recording { audioPlayer.stop() }
+        }
+        .onChange(of: dictation.isRecording) { _, recording in
+            if recording { audioPlayer.stop() }
         }
         .onDisappear {
             cardActions.disappear()
+            audioPlayer.stop()
             skipPreloadedCard = false
             resetRenameState()
         }
