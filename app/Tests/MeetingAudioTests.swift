@@ -84,6 +84,14 @@ final class MeetingAudioTests: XCTestCase {
         XCTAssertEqual(
             MeetingAudioResolver.offsetSeconds(cueSeconds: 15 * 3600, recordingStartSeconds: start, duration: 120),
             119.5)
+
+        // Минутный штамп с суффиксом коллизии (-1) не должен парсить "-1" как секунды
+        XCTAssertEqual(
+            MeetingAudioResolver.parseStampSecondsOfDay("2026-12-09_1430-1"),
+            14 * 3600 + 30 * 60)
+        XCTAssertEqual(
+            MeetingAudioResolver.parseStampSecondsOfDay("2026-12-09_143025-1"),
+            14 * 3600 + 30 * 60 + 25)
     }
 
     func testResolveTracksUsesSidecarRejectsSymlinksAndAmbiguousMinute() throws {
@@ -105,13 +113,15 @@ final class MeetingAudioTests: XCTestCase {
 
         let tr = tdir.appendingPathComponent("2026-12-09_1430_Созвон.md")
         try "**Собеседник 1** [14:30]:\nПривет.\n".write(to: tr, atomically: true, encoding: .utf8)
-        let sidecar = tdir.appendingPathComponent("2026-12-09_1430_Созвон.live.json")
+        let sidecar = tdir.appendingPathComponent("2026-12-09_1430_Созвон.md.live.json")
         try #"{"stamp":"2026-12-09_143025"}"#.write(to: sidecar, atomically: true, encoding: .utf8)
 
         let bh = rdir.appendingPathComponent("2026-12-09_143025_blackhole.wav")
         let mic = rdir.appendingPathComponent("2026-12-09_143025_mic.wav")
         try writeSilentWav(to: bh, seconds: 2.0)
         try writeSilentWav(to: mic, seconds: 2.0)
+        // Даже при наличии второй записи в ту же минуту сайдкар .md.live.json точно выбирает нашу.
+        try writeSilentWav(to: rdir.appendingPathComponent("2026-12-09_143050_blackhole.wav"), seconds: 1.0)
 
         let resolved = MeetingAudioResolver.resolveTracks(
             transcriptURL: tr,
@@ -145,24 +155,48 @@ final class MeetingAudioTests: XCTestCase {
         XCTAssertNil(noSymlink?.mic)
         XCTAssertNotNil(noSymlink?.blackhole)
 
+        // Симлинк на каталог recordingsDir обязан отклоняться целиком
+        let symDir = root.appendingPathComponent("recordings_link")
+        try FileManager.default.createSymbolicLink(at: symDir, withDestinationURL: rdir)
+        XCTAssertNil(MeetingAudioResolver.resolveTracks(
+            transcriptURL: tr,
+            meetingID: "2026-12-09_1430",
+            recordingsDir: symDir))
+
         // Без сайдкара, если в ту же минуту есть две записи — отказ (неоднозначность)
         try FileManager.default.removeItem(at: sidecar)
-        try writeSilentWav(to: rdir.appendingPathComponent("2026-12-09_143050_blackhole.wav"), seconds: 1.0)
         XCTAssertNil(MeetingAudioResolver.resolveTracks(
             transcriptURL: tr,
             meetingID: "2026-12-09_1430",
             recordingsDir: rdir))
 
-        // Единственный кандидат в ту же минуту, но у него есть своя стенограмма — отказ (чужая соседка)
+        // Единственный кандидат в ту же минуту, но у него есть озаглавленная соседка — отказ (Critical #1)
         try FileManager.default.removeItem(at: rdir.appendingPathComponent("2026-12-09_143050_blackhole.wav"))
-        try "соседка".write(
-            to: tdir.appendingPathComponent("2026-12-09_143025.md"),
-            atomically: true,
-            encoding: .utf8)
+        let titledSibling = tdir.appendingPathComponent("2026-12-09_143025_Чужая.md")
+        try "соседка".write(to: titledSibling, atomically: true, encoding: .utf8)
         XCTAssertNil(MeetingAudioResolver.resolveTracks(
             transcriptURL: tr,
             meetingID: "2026-12-09_1430",
             recordingsDir: rdir))
+
+        // Соседка удалена, но остался её сайдкар .md.live.json со stamp кандидата — тоже отказ
+        try FileManager.default.removeItem(at: titledSibling)
+        let siblingSidecar = tdir.appendingPathComponent("2026-12-09_143025_Чужая.md.live.json")
+        try #"{"stamp":"2026-12-09_143025"}"#.write(to: siblingSidecar, atomically: true, encoding: .utf8)
+        XCTAssertNil(MeetingAudioResolver.resolveTracks(
+            transcriptURL: tr,
+            meetingID: "2026-12-09_1430",
+            recordingsDir: rdir))
+
+        // Штамп с суффиксом коллизии (-1) поддерживается
+        let suffixedTr = tdir.appendingPathComponent("2026-12-09_160025-1.md")
+        try "**Собеседник 1** [16:00]:\nРаз.\n".write(to: suffixedTr, atomically: true, encoding: .utf8)
+        try writeSilentWav(to: rdir.appendingPathComponent("2026-12-09_160025-1_blackhole.wav"), seconds: 1.0)
+        let suffixed = MeetingAudioResolver.resolveTracks(
+            transcriptURL: suffixedTr,
+            meetingID: "2026-12-09_160025-1",
+            recordingsDir: rdir)
+        XCTAssertEqual(suffixed?.stamp, "2026-12-09_160025-1")
     }
 
     func testPlayerSeeksSwitchesTracksAndStopsOnMeetingSwitch() throws {
@@ -199,6 +233,13 @@ final class MeetingAudioTests: XCTestCase {
         player.switchTrack(to: .mic)
         XCTAssertEqual(player.activeTrack, .mic)
         XCTAssertEqual(player.currentTime, 1.5, accuracy: 0.2)
+
+        // Ошибка открытия удалённого WAV обязана сбросить duration и currentTime в 0
+        try FileManager.default.removeItem(at: rdir.appendingPathComponent("2026-12-09_143000_blackhole.wav"))
+        player.switchTrack(to: .blackhole)
+        XCTAssertEqual(player.duration, 0)
+        XCTAssertEqual(player.currentTime, 0)
+        XCTAssertNotNil(player.errorMessage)
 
         // Смена встречи останавливает плеер и очищает дорожки, если у новой встречи нет WAV
         let tr2 = tdir.appendingPathComponent("2026-12-09_150000.md")

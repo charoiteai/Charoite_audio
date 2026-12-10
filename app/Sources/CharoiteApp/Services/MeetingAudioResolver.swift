@@ -48,16 +48,20 @@ struct TranscriptCue: Equatable, Sendable {
 /// Read-only поиск локальных WAV-записей встречи и расчёт позиции по таймкоду реплики (№1210).
 ///
 /// Не изменяет и не удаляет файлы на диске; соблюдает контракт имён из
-/// `src/meeting_stamp.py` (`<stamp>_blackhole.wav`, `<stamp>_mic.wav`,
-/// приоритет посекундного штампа из `.live.json`, отказ на неоднозначной минуте).
+/// `src/meeting_stamp.py` и `src/live_sidecar.py` (`<stamp>_blackhole.wav`,
+/// `<stamp>_mic.wav`, сайдкар `<имя>.md.live.json`, суффиксы `-N`, отказ на
+/// симлинки и на чужую соседку в той же минуте).
 enum MeetingAudioResolver {
     private static let blockHeaderRegex: NSRegularExpression? = try? NSRegularExpression(
         pattern: #"^\*\*(.+?)\*\*\s*\[(\d{1,2}:\d{2}(?::\d{2})?)(?:\s*[–—-]\s*\d{1,2}:\d{2}(?::\d{2})?)?\]\s*:\s*$"#
     )
     private static let exactStampRegex: NSRegularExpression? = try? NSRegularExpression(
-        pattern: #"^\d{4}-\d{2}-\d{2}_\d{6}$"#
+        pattern: #"^\d{4}-\d{2}-\d{2}_\d{6}(?:-\d+)?$"#
     )
     private static let minuteStampRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"^\d{4}-\d{2}-\d{2}_\d{4}(?:-\d+)?$"#
+    )
+    private static let bareMinuteRegex: NSRegularExpression? = try? NSRegularExpression(
         pattern: #"^\d{4}-\d{2}-\d{2}_\d{4}$"#
     )
 
@@ -114,7 +118,10 @@ enum MeetingAudioResolver {
         guard let hour = Int(hourStr), let minute = Int(minStr),
               (0...23).contains(hour), (0...59).contains(minute) else { return nil }
         var second = 0
-        if chars.count >= 17, let sec = Int(String(chars[15..<17])), (0...59).contains(sec) {
+        if chars.count >= 17,
+           chars[15].isASCII, chars[15].isNumber,
+           chars[16].isASCII, chars[16].isNumber,
+           let sec = Int(String(chars[15..<17])), (0...59).contains(sec) {
             second = sec
         }
         return hour * 3600 + minute * 60 + second
@@ -162,25 +169,30 @@ enum MeetingAudioResolver {
         meetingID: String,
         recordingsDir: URL
     ) -> MeetingAudioTracks? {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: recordingsDir.path) else { return nil }
+        guard let dirValues = try? recordingsDir.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+              dirValues.isDirectory == true,
+              dirValues.isSymbolicLink != true else { return nil }
+
         let stem = transcriptURL.deletingPathExtension().lastPathComponent
         let exact = exactStampFromSidecar(transcriptURL: transcriptURL)
-            ?? (matches(exactStampRegex, meetingID) ? meetingID : nil)
-            ?? (matches(exactStampRegex, stem) ? stem : nil)
+            ?? exactStampPrefix(of: meetingID)
+            ?? exactStampPrefix(of: stem)
 
         if let exact {
             return buildTracks(stamp: exact, recordingsDir: recordingsDir)
         }
 
-        let minutePrefix = minutePrefixOf(meetingID) ?? minutePrefixOf(stem)
-        guard let minutePrefix else { return nil }
-
-        if let direct = buildTracks(stamp: minutePrefix, recordingsDir: recordingsDir) {
+        if let directMinute = minuteStampPrefix(of: meetingID) ?? minuteStampPrefix(of: stem),
+           let direct = buildTracks(stamp: directMinute, recordingsDir: recordingsDir) {
             return direct
         }
 
-        guard let items = try? fm.contentsOfDirectory(atPath: recordingsDir.path) else { return nil }
+        let minutePrefix = bareMinutePrefix(of: meetingID) ?? bareMinutePrefix(of: stem)
+        guard let minutePrefix else { return nil }
+
+        guard let items = try? FileManager.default.contentsOfDirectory(atPath: recordingsDir.path) else {
+            return nil
+        }
         var candidates: Set<String> = []
         for name in items {
             guard name.hasPrefix(minutePrefix),
@@ -193,10 +205,7 @@ enum MeetingAudioResolver {
             }
         }
         guard candidates.count == 1, let only = candidates.first else { return nil }
-        let siblingTranscript = transcriptURL.deletingLastPathComponent()
-            .appendingPathComponent("\(only).md")
-        if siblingTranscript.standardizedFileURL != transcriptURL.standardizedFileURL,
-           fm.fileExists(atPath: siblingTranscript.path) {
+        if hasOtherOwner(forStamp: only, currentTranscript: transcriptURL) {
             return nil
         }
         return buildTracks(stamp: only, recordingsDir: recordingsDir)
@@ -232,6 +241,33 @@ enum MeetingAudioResolver {
         return String(format: "%02d:%02d", mins, secs)
     }
 
+    /// Проверяет, принадлежит ли посекундный штамп `stamp` другой стенограмме или её сайдкару
+    /// в каталоге `transcripts/` (по правилу `src/meeting_stamp.py:resolve_stamp`, Critical #1).
+    private static func hasOtherOwner(forStamp stamp: String, currentTranscript: URL) -> Bool {
+        let tdir = currentTranscript.deletingLastPathComponent()
+        let currentStd = currentTranscript.standardizedFileURL
+        let currentSidecarStd = sidecarURL(for: currentTranscript).standardizedFileURL
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: tdir.path) else {
+            return false
+        }
+        for name in entries {
+            let url = tdir.appendingPathComponent(name)
+            if name.hasSuffix(".md") {
+                guard url.standardizedFileURL != currentStd else { continue }
+                let stem = String(name.dropLast(3))
+                if stem == stamp || stem.hasPrefix(stamp + "_") {
+                    return true
+                }
+            } else if name.hasSuffix(".md.live.json") {
+                guard url.standardizedFileURL != currentSidecarStd else { continue }
+                if readSidecarStamp(at: url) == stamp {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     private static func buildTracks(stamp: String, recordingsDir: URL) -> MeetingAudioTracks? {
         let blackhole = regularWav(recordingsDir.appendingPathComponent("\(stamp)_blackhole.wav"))
         let mic = regularWav(recordingsDir.appendingPathComponent("\(stamp)_mic.wav"))
@@ -250,8 +286,16 @@ enum MeetingAudioResolver {
         return url
     }
 
+    /// Каноническое имя сайдкара (`src/live_sidecar.py:43,335`): `<имя>.md.live.json`.
+    static func sidecarURL(for transcriptURL: URL) -> URL {
+        transcriptURL.appendingPathExtension("live.json")
+    }
+
     private static func exactStampFromSidecar(transcriptURL: URL) -> String? {
-        let sidecar = transcriptURL.deletingPathExtension().appendingPathExtension("live.json")
+        readSidecarStamp(at: sidecarURL(for: transcriptURL))
+    }
+
+    private static func readSidecarStamp(at sidecar: URL) -> String? {
         guard let values = try? sidecar.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
               values.isRegularFile == true, values.isSymbolicLink != true,
               let data = try? Data(contentsOf: sidecar), data.count <= 262_144,
@@ -260,10 +304,25 @@ enum MeetingAudioResolver {
         return matches(exactStampRegex, raw) ? raw : nil
     }
 
-    private static func minutePrefixOf(_ text: String) -> String? {
+    private static func exactStampPrefix(of text: String) -> String? {
+        // Штамп может идти целиком («2026-08-03_113025-1») или с темой («2026-08-03_113025-1_Тема»).
+        let parts = text.split(separator: "_", maxSplits: 2, omittingEmptySubsequences: false)
+        guard parts.count >= 2 else { return nil }
+        let candidate = "\(parts[0])_\(parts[1])"
+        return matches(exactStampRegex, candidate) ? candidate : nil
+    }
+
+    private static func minuteStampPrefix(of text: String) -> String? {
+        let parts = text.split(separator: "_", maxSplits: 2, omittingEmptySubsequences: false)
+        guard parts.count >= 2 else { return nil }
+        let candidate = "\(parts[0])_\(parts[1])"
+        return matches(minuteStampRegex, candidate) ? candidate : nil
+    }
+
+    private static func bareMinutePrefix(of text: String) -> String? {
         guard text.count >= 15 else { return nil }
         let prefix = String(text.prefix(15))
-        return matches(minuteStampRegex, prefix) ? prefix : nil
+        return matches(bareMinuteRegex, prefix) ? prefix : nil
     }
 
     private static func matches(_ regex: NSRegularExpression?, _ text: String) -> Bool {

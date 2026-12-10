@@ -12,6 +12,7 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
     @Published private(set) var currentTime: TimeInterval = 0
     @Published private(set) var duration: TimeInterval = 0
     @Published private(set) var activeCueLabel: String?
+    @Published private(set) var activeCuePartIndex: Int?
     @Published private(set) var errorMessage: String?
 
     private var player: AVAudioPlayer?
@@ -67,16 +68,18 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
         currentTime = 0
         duration = 0
         activeCueLabel = nil
+        activeCuePartIndex = nil
         errorMessage = nil
     }
 
-    func playCue(_ cue: TranscriptCue, ownerName: String? = nil) {
+    func playCue(_ cue: TranscriptCue, partIndex: Int? = nil, ownerName: String? = nil) {
         guard let tracks,
               let preferred = MeetingAudioResolver.preferredTrack(
                   forSpeaker: cue.speaker,
                   ownerName: ownerName ?? loadedOwnerName,
                   available: tracks) else { return }
         activeCueLabel = "\(cue.speaker) [\(cue.timeLabel)]"
+        activeCuePartIndex = partIndex
         guard prepareTrack(preferred) else { return }
         let target = MeetingAudioResolver.offsetSeconds(
             cueSeconds: cue.secondsOfDay,
@@ -139,6 +142,7 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
         isPlaying = false
         currentTime = 0
         activeCueLabel = nil
+        activeCuePartIndex = nil
         errorMessage = nil
     }
 
@@ -159,6 +163,9 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
             errorMessage = nil
             return true
         } catch {
+            duration = 0
+            currentTime = 0
+            activeCuePartIndex = nil
             errorMessage = L.t(
                 "Не удалось открыть аудиозапись: \(error.localizedDescription)",
                 "Could not open recording: \(error.localizedDescription)",
@@ -183,7 +190,11 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
 
     private func startTimer() {
         stopTimer()
-        timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] t in
+            guard self != nil else {
+                t.invalidate()
+                return
+            }
             Task { @MainActor [weak self] in
                 guard let self, let player = self.player else { return }
                 self.currentTime = player.currentTime
@@ -201,8 +212,11 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
     }
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        let finishedID = ObjectIdentifier(player)
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self,
+                  let current = self.player,
+                  ObjectIdentifier(current) == finishedID else { return }
             self.isPlaying = false
             self.stopTimer()
             if flag {

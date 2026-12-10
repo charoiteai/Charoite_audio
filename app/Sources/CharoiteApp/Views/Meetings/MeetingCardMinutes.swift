@@ -298,10 +298,10 @@ extension MeetingCardView {
             LazyVStack(alignment: .leading, spacing: 6) {
                 ForEach(Array(fileParts.enumerated()), id: \.offset) { index, part in
                     if depth == .transcript, audioPlayer.hasAudio, let cue = fileCues[index] {
-                        let isActive = audioPlayer.activeCueLabel == "\(cue.speaker) [\(cue.timeLabel)]"
+                        let isActive = audioPlayer.activeCuePartIndex == index
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
                             Button {
-                                audioPlayer.playCue(cue)
+                                audioPlayer.playCue(cue, partIndex: index)
                             } label: {
                                 Image(systemName: isActive && audioPlayer.isPlaying ? "speaker.wave.2.fill" : "play.circle")
                                     .font(.caption)
