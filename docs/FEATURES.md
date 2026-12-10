@@ -43,7 +43,7 @@
 - **Global dictation (`⌥⌘D`)** — local STT pasted back into the originating app/window while restoring the clipboard (including images). Never pastes into password fields (detected via Accessibility); on macOS 26+ shows a non-focus-stealing live draft strip while GigaAM produces the final text.
 - **Voice notes (`⌥⌘N`) and diary (`⌥⌘J`)** — quick spoken thoughts cleaned up by the local model and filed into the graph or personal diary.
 - **Meeting import (`scripts/import_meeting.py`)** — imports audio (`m4a`/`wav`/`mp3`), transcripts (`txt`/`md`) or Zoom/Teams subtitles (`vtt`/`srt`) via CLI, the External recording tab, a watched folder, or the opt-in iPhone Voice Memos bridge (`audio.voice_memos_bridge`). Recording timestamps come from media metadata before file mtime.
-- **Replacement dictionary (`sufler.vocabulary`)** — fixes recurring STT domain terms and proper names across all outputs.
+- **Replacement dictionary (`sufler.vocabulary`)** — fixes recurring STT domain terms and proper names across all outputs; editable in Settings → Replacement dictionary (`config/config.yaml` verified before write).
 - **Multilingual STT** — GigaAM (Russian), SenseVoice (Chinese and four other languages), plus Parakeet and Whisper from source.
 
 ### Mobile companions

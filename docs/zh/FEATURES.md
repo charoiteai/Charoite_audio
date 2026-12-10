@@ -39,7 +39,7 @@
 
 - **全局听写（`⌥⌘D`）**：本地识别并粘贴回原窗口，自动恢复剪贴板；通过辅助功能识别密码框并拒绝粘贴；macOS 26+ 提供不抢焦点的实时草稿条。
 - **语音笔记（`⌥⌘N`）与日记（`⌥⌘J`）**：本地模型整理后写入图谱或个人日记。
-- **会议导入（`scripts/import_meeting.py`）**：支持导入音视频、文本与 Zoom/Teams 字幕，支持命令行、监控文件夹与 iPhone 语音备忘录桥接（`audio.voice_memos_bridge`）；支持自定义词典 `sufler.vocabulary` 与多语言 STT（GigaAM、SenseVoice、Parakeet、Whisper）。
+- **会议导入（`scripts/import_meeting.py`）**：支持导入音视频、文本与 Zoom/Teams 字幕，支持命令行、监控文件夹与 iPhone 语音备忘录桥接（`audio.voice_memos_bridge`）；支持自定义词典 `sufler.vocabulary`（可在「设置 → 替换词典」中直接编辑并在写入前校验 `config/config.yaml`）与多语言 STT（GigaAM、SenseVoice、Parakeet、Whisper）。
 - **iPhone（`app-ios/`）与 Android（`app-android/`）伴侣**：后台录音、队列投递（iCloud Drive 或任意文件夹同步工具；Android 无网络权限）、只读会议列表与任务复选框。
 - **免终端安装、健康汇总与安全更新**：内置 CPython 运行时、按内存匹配模型预设（`scripts/get_models.py`、`scripts/install_engine.py`、`scripts/doctor.py`）、菜单栏健康汇总与带签名校验的应用内更新；统一界面设计规范见 [DESIGN.md](DESIGN.md)。
 

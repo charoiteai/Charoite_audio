@@ -27,8 +27,30 @@ struct ConfigEditCheck: Sendable {
                  root: URL) async -> String? {
         let body: [String: Any] = ["old": old, "new": new, "key": key,
                                    "expected": expected ?? NSNull(), "value": value]
+        return await verify(body: body, root: root)
+    }
+
+    /// Проверка правки словаря `sufler.vocabulary` тем же скриптом `install_engine.py`.
+    func refusalForVocabulary(
+        old: String,
+        new: String,
+        expected: [String: String],
+        value: [String: String],
+        root: URL
+    ) async -> String? {
+        let body: [String: Any] = [
+            "old": old,
+            "new": new,
+            "key": "vocabulary",
+            "expected": expected,
+            "value": value,
+        ]
+        return await verify(body: body, root: root)
+    }
+
+    private func verify(body: [String: Any], root: URL) async -> String? {
         guard let payload = try? JSONSerialization.data(withJSONObject: body) else {
-            return Self.prefix + "не собран вход"
+            return Self.prefix + L.t("не собран вход", "failed to encode payload", "无法编码校验输入")
         }
         let process = Process()
         AppSettings.preparePython(process, root: root, executable: python)
@@ -42,8 +64,34 @@ struct ConfigEditCheck: Sendable {
         }
     }
 
-    private static let prefix = L.t("проверка записи config.yaml: ", "config.yaml write check: ",
-                                    "config.yaml 写入检查：")
+    private static var prefix: String {
+        L.t("проверка записи config.yaml: ", "config.yaml write check: ", "config.yaml 写入检查：")
+    }
+
+    private static func localizedReason(_ raw: Substring) -> String {
+        switch raw {
+        case "vocab:invalid_payload":
+            return L.t("неверный формат данных словаря", "invalid dictionary payload", "词典数据格式无效")
+        case "vocab:old_invalid_yaml":
+            return L.t("старый config.yaml не читается как YAML", "existing config.yaml is not valid YAML", "现有 config.yaml 不是有效的 YAML")
+        case "vocab:old_not_dict":
+            return L.t("корень config.yaml не является словарём", "config.yaml root is not a mapping", "config.yaml 根不是映射")
+        case "vocab:sufler_not_dict":
+            return L.t("секция sufler не является словарём", "sufler section is not a mapping", "sufler 段不是映射")
+        case "vocab:stale_or_mismatch":
+            return L.t("словарь в config.yaml отличается от открытого в окне", "vocabulary in config.yaml differs from the loaded view", "config.yaml 中的词典与窗口加载的内容不一致")
+        case "vocab:new_invalid_yaml":
+            return L.t("после правки config.yaml не читается как YAML", "updated config.yaml is not valid YAML", "修改后的 config.yaml 不是有效的 YAML")
+        case "vocab:duplicate_key":
+            return L.t("обнаружен дублирующийся ключ vocabulary", "duplicate vocabulary key detected", "检测到重复的 vocabulary 键")
+        case "vocab:other_keys_changed":
+            return L.t("правка задела другие ключи config.yaml", "edit modified other config.yaml keys", "修改影响了 config.yaml 中的其他键")
+        case "vocab:apply_failed":
+            return L.t("правило не прошло проверку словаря", "rule failed dictionary validation", "规则未通过词典校验")
+        default:
+            return String(raw)
+        }
+    }
 
     /// Блокирующий прогон — вне главного потока.
     private static func run(_ process: Process, payload: Data, timeout: TimeInterval) -> String? {
@@ -83,7 +131,9 @@ struct ConfigEditCheck: Sendable {
         _ = readers.wait(timeout: .now() + 2)
         let line = (String(bytes: out.get(), encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if process.terminationReason == .exit, process.terminationStatus == 0, line == "ok" { return nil }
-        if line.hasPrefix("отказ: ") { return prefix + line.dropFirst("отказ: ".count) }
+        if line.hasPrefix("отказ: ") {
+            return prefix + localizedReason(line.dropFirst("отказ: ".count))
+        }
         let tail = (String(bytes: err.get(), encoding: .utf8) ?? "")
             .split(whereSeparator: \.isNewline).last.map(String.init) ?? ""
         return prefix + L.t("процесс вышел с кодом ", "process exited with code ", "进程退出码 ")

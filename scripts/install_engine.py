@@ -884,6 +884,102 @@ def _matches_raw(current: object, expected: str | None) -> bool:
         return False
 
 
+def _has_duplicate_vocabulary_keys(text: str) -> bool:
+    """Проверить через YAML AST, что в последнем `sufler:` ключ `vocabulary`
+    встречается не более одного раза и внутри него нет дублирующихся ключей."""
+    import yaml
+    node = yaml.compose(text, Loader=yaml.SafeLoader)
+    if not isinstance(node, yaml.MappingNode):
+        return False
+    loader = yaml.SafeLoader("")
+    loader.flatten_mapping(node)
+    sufler_nodes = [
+        v for k, v in node.value
+        if k.tag != "tag:yaml.org,2002:merge" and loader.construct_object(k, deep=True) == "sufler"
+    ]
+    if not sufler_nodes:
+        return False
+    sufler_node = sufler_nodes[-1]
+    if not isinstance(sufler_node, yaml.MappingNode):
+        return False
+    explicit_vocab = [
+        v for k, v in sufler_node.value
+        if k.tag != "tag:yaml.org,2002:merge" and loader.construct_object(k, deep=True) == "vocabulary"
+    ]
+    if len(explicit_vocab) > 1:
+        return True
+    loader.flatten_mapping(sufler_node)
+    vocab_nodes = [
+        v for k, v in sufler_node.value
+        if k.tag != "tag:yaml.org,2002:merge" and loader.construct_object(k, deep=True) == "vocabulary"
+    ]
+    if len(vocab_nodes) > 1:
+        return True
+    if len(vocab_nodes) == 1 and isinstance(vocab_nodes[0], yaml.MappingNode):
+        vocab_node = vocab_nodes[0]
+        seen: set[object] = set()
+        for k, _ in vocab_node.value:
+            if k.tag == "tag:yaml.org,2002:merge":
+                continue
+            key = loader.construct_object(k, deep=True)
+            try:
+                if key in seen:
+                    return True
+                seen.add(key)
+            except TypeError:
+                return True
+    return False
+
+
+def _is_str_dict(obj: object) -> bool:
+    return isinstance(obj, dict) and all(
+        isinstance(k, str) and isinstance(v, str) for k, v in obj.items()
+    )
+
+
+def _verify_vocabulary_edit(old_text: str, new_text: str,
+                            expected: object, value: object) -> str | None:
+    """Проверка правки `sufler.vocabulary` тем же `yaml.safe_load` + `vocabulary` (№1211)."""
+    import vocabulary
+    import yaml
+    if not _is_str_dict(expected) or not _is_str_dict(value):
+        return "vocab:invalid_payload"
+    try:
+        old = yaml.safe_load(old_text)
+    except yaml.YAMLError:
+        return "vocab:old_invalid_yaml"
+    old = {} if old is None else old
+    if not isinstance(old, dict):
+        return "vocab:old_not_dict"
+    section = old.get("sufler")
+    if section is not None and not isinstance(section, dict):
+        return "vocab:sufler_not_dict"
+    current = (section or {}).get("vocabulary")
+    if current is None:
+        if expected != {}:
+            return "vocab:stale_or_mismatch"
+    elif not _is_str_dict(current) or not _same(current, expected):
+        return "vocab:stale_or_mismatch"
+    try:
+        new = yaml.safe_load(new_text)
+        dup = _has_duplicate_vocabulary_keys(new_text)
+    except yaml.YAMLError:
+        return "vocab:new_invalid_yaml"
+    if dup:
+        return "vocab:duplicate_key"
+    want = dict(old)
+    want["sufler"] = {**(section or {}), "vocabulary": value}
+    if not _same(new, want):
+        return "vocab:other_keys_changed"
+    try:
+        rules = vocabulary.compile_rules(new)
+        for wrong in value:
+            vocabulary.apply(wrong, rules)
+    except Exception:  # noqa: BLE001 — любой сбой словаря обязан остановить запись
+        return "vocab:apply_failed"
+    return None
+
+
 def verify_config_edit(payload: object) -> str | None:
     """Правка конфига кнопкой — ровно замена `sufler.<key>` на `value`.
 
@@ -900,6 +996,8 @@ def verify_config_edit(payload: object) -> str | None:
     key, expected, value = payload.get("key"), payload.get("expected"), payload.get("value")
     if not isinstance(old_text, str) or not isinstance(new_text, str):
         return "нет текста old или new"
+    if key == "vocabulary":
+        return _verify_vocabulary_edit(old_text, new_text, expected, value)
     if value not in _CONFIG_EDIT_VALUES.get(key, ()):
         return f"кнопка не пишет {key!r} = {value!r}"
     if expected is not None and not isinstance(expected, str):
