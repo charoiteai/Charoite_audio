@@ -716,6 +716,15 @@ def test_resolve_transcript_exact_second_stamp_and_utf8_json_output(tmp_path):
     found, _ = rename_speaker.resolve_transcript("2026-08-03_120025", tdir, graph)
     assert found == s2
 
+    # Путь без .md (но с разделителем) распознаётся как путь, а не как штамп.
+    non_md = tdir / "notes.txt"
+    non_md.write_text("x", encoding="utf-8")
+    try:
+        rename_speaker.resolve_transcript(str(non_md), tdir, graph)
+        raise AssertionError("non-.md path must be rejected")
+    except SystemExit as exc:
+        assert "не похож на главную стенограмму" in str(exc)
+
     listed = _run([str(live), "--graph", str(graph), "--list-json"], env)
     assert listed.returncode == 0, listed.stderr
     assert "Собеседник 1" in listed.stdout
@@ -821,12 +830,12 @@ def test_apply_plan_archive_unhide_exact_items_and_symlink_guards(tmp_path, monk
     monkeypatch.setattr(rename_speaker, "_root", lambda: data_root)
     cfg = {"sufler": {"user_name": "Владелец Тестов"}, "log": {"transcripts_dir": "transcripts", "recordings_dir": "recordings"}}
 
-    # Заменяем «Собеседник 1» на составном списке в архивных минутках: «Собеседник 10» не должен пострадать.
+    # Заменяем «Собеседник 1» на составном списке в архивных минутках: «Собеседник 1 Петров» не должен пострадать.
     folder = graph / meeting_archive.ARCHIVE_DIR / "2026-08-03 11-30 — Планёрка"
     alt_folder = graph / meeting_archive.ARCHIVE_DIR / "2026-08-03 11-30 — Другая"
     alt_folder.mkdir(parents=True)
     canon_alt = alt_folder / meeting_archive.CANON_NAME
-    canon_alt.write_text("# Минутки\n**Участники:** Собеседник 10, Собеседник 1\n", encoding="utf-8")
+    canon_alt.write_text("# Минутки\n**Участники:** Собеседник 1 Петров, Собеседник 1\n", encoding="utf-8")
 
     archive_calls: list[dict] = []
 
@@ -841,7 +850,7 @@ def test_apply_plan_archive_unhide_exact_items_and_symlink_guards(tmp_path, monk
     res = rename_speaker.apply_plan(live, "2026-08-03_1130", graph, [("Собеседник 1", "Участник А")], cfg)
     assert archive_calls and archive_calls[0]["unhide"] is False
     assert res["archive_updated"] is True
-    assert "**Участники:** Собеседник 10, Участник А\n" in canon_alt.read_text(encoding="utf-8")
+    assert "**Участники:** Собеседник 1 Петров, Участник А\n" in canon_alt.read_text(encoding="utf-8")
 
     # Если archive_meeting вернул None, но canon_path в folder обновился, archive_updated всё равно True,
     # а симлинк canon_path пропускается без чтения внешней цели.
@@ -865,5 +874,6 @@ def test_apply_plan_archive_unhide_exact_items_and_symlink_guards(tmp_path, monk
     docs_before = docs_minutes.read_text(encoding="utf-8")
     res3 = rename_speaker.apply_plan(live, "2026-08-03_1130", graph, [("Участник Б", "Участник В")], cfg)
     assert res3["archive_updated"] is False
+    assert res3["warnings"] == []
     assert outside.read_text(encoding="utf-8") == "**Участники:** Участник Б\n"
     assert docs_minutes.read_text(encoding="utf-8") == docs_before

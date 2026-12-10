@@ -727,9 +727,9 @@ def test_restamp_manual_preserves_transcript_human_flag_and_updates_machine_minu
 
     # preserve_manual_hash не пишет transcript_sha256, если edit == 0 (например, только скраб пути).
     scrub_only = tmp_path / "2026-08-03_1145.md"
-    fake_home = "/" + "Users/" + "alice/secret.txt"
-    scrub_only.write_text(f"Участники: А\nПуть {fake_home}\n", encoding="utf-8")
-    nf.rewrite_meeting_text(
+    home_file = type(tmp_path).home() / "demo_scrub_test.txt"
+    scrub_only.write_text(f"Участники: А\nПуть {home_file}\n", encoding="utf-8")
+    edit_n, wrote = nf.rewrite_meeting_text(
         scrub_only,
         lambda t: (t, 0),
         live=scrub_only,
@@ -739,6 +739,7 @@ def test_restamp_manual_preserves_transcript_human_flag_and_updates_machine_minu
         restamp_sha=False,
         preserve_manual_hash=True,
     )
+    assert edit_n == 0 and wrote is True
     assert (live_sidecar.read(scrub_only) or {}).get("transcript_sha256") is None
 
     mpath.unlink()

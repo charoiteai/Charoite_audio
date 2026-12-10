@@ -222,7 +222,7 @@ def _plan_token(
         "live_snap": _snap_list(live),
         "minutes_snap": _snap_list(mpath),
     }
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -302,7 +302,7 @@ def _compute_plan(
     pairs: list[tuple[str, str]],
     cfg: dict,
     *,
-    check_lock: bool = True,
+    check_lock: bool,
 ) -> tuple[dict, pathlib.Path | None]:
     """Внутренний расчёт плана без лишних сканов архива."""
     busy = _busy_reason(live, cfg, check_lock=check_lock)
