@@ -8,12 +8,15 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "rename_speaker.py"
+sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "src"))
 
 import live_sidecar  # noqa: E402
 import meeting_archive  # noqa: E402
 from meeting_processing import MeetingStatusStore  # noqa: E402
+import name_fixes  # noqa: E402
 import rebuild_transcript  # noqa: E402
+import rename_speaker  # noqa: E402
 import transcript  # noqa: E402
 
 
@@ -680,3 +683,16 @@ def test_human_edited_archived_minutes_updates_participants_preserving_edits(tmp
     docs_minutes = graph / "Документация" / "Стенограммы встреч" / mpath.name
     assert "Участник А" in docs_minutes.read_text(encoding="utf-8")
     assert "- [x] Проверенная вручную задача" in docs_minutes.read_text(encoding="utf-8")
+
+
+def test_recordings_dir_reads_log_section_and_direct_restamp_helpers(tmp_path, monkeypatch):
+    """Прямая проверка _recordings_dir из log и прямого вызова name_fixes.restamp_transcript_manual."""
+    monkeypatch.delenv("SUFLER_RECORDINGS_DIR", raising=False)
+    monkeypatch.setattr(rename_speaker, "_root", lambda: tmp_path)
+    assert rename_speaker._recordings_dir({"log": {"recordings_dir": "custom_rec"}}) == tmp_path / "custom_rec"
+    assert rename_speaker._recordings_dir({}) == tmp_path / "recordings"
+
+    tr = tmp_path / "2026-08-03_1130.md"
+    tr.write_text("**Собеседник 1** [11:30]:\nПривет.\n", encoding="utf-8")
+    assert name_fixes.restamp_transcript_manual(tr, {"Собеседник 1": "Участник А"}) == 1
+    assert "**Участник А** [11:30]:" in tr.read_text(encoding="utf-8")
