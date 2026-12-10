@@ -712,6 +712,35 @@ def test_restamp_manual_preserves_transcript_human_flag_and_updates_machine_minu
     assert live_sidecar.read(live)["minutes_sha256"] == saved_sha
 
     # Отсутствующие минутки → False; симлинк минуток → OSError без изменения цели.
+    # Также: при отсутствии замен в минутках restamp_minutes_manual возвращает False,
+    # а при exact_items=True составные имена в минутках не задеваются.
+    mpath.write_text("**Участники:** Иван Петров, Иван\n", encoding="utf-8")
+    assert nf.restamp_minutes_manual(live, {"НетТакого": "Икс"}) is False
+    assert nf.restamp_minutes_manual(live, {"Иван": "Олег"}) is True
+    assert "**Участники:** Иван Петров, Олег\n" in mpath.read_text(encoding="utf-8")
+
+    # Дефолты exact_participants=False / exact_items=False (обратная совместимость облачной ревизии).
+    h_text = "Участники: Иван Петров\n\n**Иван** [11:30]:\nПривет.\n"
+    h_out, _ = nf.rename_headers(h_text, {"Иван": "Олег"})
+    assert "Участники: Олег Петров" in h_out
+    assert "Участники: Олег Петров" in nf.rename_participants("Участники: Иван Петров\n", {"Иван": "Олег"})
+
+    # preserve_manual_hash не пишет transcript_sha256, если edit == 0 (например, только скраб пути).
+    scrub_only = tmp_path / "2026-08-03_1145.md"
+    fake_home = "/" + "Users/" + "alice/secret.txt"
+    scrub_only.write_text(f"Участники: А\nПуть {fake_home}\n", encoding="utf-8")
+    nf.rewrite_meeting_text(
+        scrub_only,
+        lambda t: (t, 0),
+        live=scrub_only,
+        sha_key="transcript_sha256",
+        what="noop",
+        keep_prev=True,
+        restamp_sha=False,
+        preserve_manual_hash=True,
+    )
+    assert (live_sidecar.read(scrub_only) or {}).get("transcript_sha256") is None
+
     mpath.unlink()
     assert nf.restamp_minutes_manual(live, {"Участник В": "Участник Д"}) is False
     outside = tmp_path / "outside.md"

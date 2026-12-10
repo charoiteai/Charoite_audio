@@ -95,7 +95,7 @@ def resolve_transcript(
 
     # Явный путь к .md файлу внутри transcripts/ (использует macOS UI по snapshot.transcriptPath).
     cand = pathlib.Path(raw).expanduser()
-    if raw.endswith(".md") or os.sep in raw or (os.altsep and os.altsep in raw):
+    if raw.endswith(".md") or os.sep in raw:
         if cand.is_symlink():
             raise SystemExit(f"симлинк стенограммы отклонён: {cand.name}")
         if not cand.is_file():
@@ -142,7 +142,7 @@ def resolve_transcript(
         raise SystemExit(
             f"в минуте {stamp} несколько встреч ({', '.join(sorted(by_key))}) — укажите штамп с секундами"
         )
-    live = by_key.get(stamp) or next(iter(by_key.values()))
+    live = next(iter(by_key.values()))
     return live, meeting_stamp.graph_key(tdir, live.stem, graph)
 
 
@@ -222,7 +222,7 @@ def _plan_token(
         "live_snap": _snap_list(live),
         "minutes_snap": _snap_list(mpath),
     }
-    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -303,9 +303,8 @@ def _compute_plan(
     cfg: dict,
     *,
     check_lock: bool = True,
-    render_text: bool = True,
 ) -> tuple[dict, pathlib.Path | None]:
-    """Внутренний расчёт плана без лишних сканов архива и лишнего рендера текста."""
+    """Внутренний расчёт плана без лишних сканов архива."""
     busy = _busy_reason(live, cfg, check_lock=check_lock)
     if busy:
         raise SystemExit(busy)
@@ -314,7 +313,7 @@ def _compute_plan(
     except UnicodeDecodeError as e:
         raise SystemExit(f"{live.name} не в UTF-8 ({e.reason})") from None
     except OSError as e:
-        raise SystemExit(f"не удалось прочитать {live.name}: {e.strerror or type(e).__name__}") from None
+        raise SystemExit(f"не удалось прочитать {live.name}: {e}") from None
 
     inventory = _speaker_inventory(speech)
     counts = {item["name"]: item["utterances"] for item in inventory}
@@ -329,18 +328,14 @@ def _compute_plan(
     folder = _existing_archive_folder(graph, key)
     stale = _stale_artifacts(live, graph, key, folder=folder)
     token = _plan_token(_root(), graph, live, mp.mapping, mpath)
-    text = (
-        _format_plan_text(
-            live,
-            mp.mapping,
-            counts,
-            mp.warnings,
-            stale,
-            has_minutes=mpath.is_file(),
-            has_archive=folder is not None,
-        )
-        if render_text
-        else ""
+    text = _format_plan_text(
+        live,
+        mp.mapping,
+        counts,
+        mp.warnings,
+        stale,
+        has_minutes=mpath.is_file(),
+        has_archive=folder is not None,
     )
     return {
         "token": token,
@@ -363,9 +358,7 @@ def build_plan(
     check_lock: bool = True,
 ) -> dict:
     """Построить и проверить план ручного переименования без записи на диск."""
-    plan_data, _folder = _compute_plan(
-        live, key, graph, pairs, cfg, check_lock=check_lock, render_text=True
-    )
+    plan_data, _folder = _compute_plan(live, key, graph, pairs, cfg, check_lock=check_lock)
     return plan_data
 
 
@@ -385,19 +378,17 @@ def apply_plan(
         except rebuild_transcript.RunningElsewhere as e:
             raise SystemExit(f"нельзя переименовать: {e} — дождитесь окончания") from None
         except OSError as e:
-            raise SystemExit(f"замок встречи недоступен: {e.strerror or type(e).__name__}") from None
+            raise SystemExit(f"замок встречи недоступен: {e}") from None
 
         if graph is not None and graph.is_dir():
             try:
                 taken = stack.enter_context(file_locks.graph_locks([graph], LOCK_WAIT))
             except OSError as e:
-                raise SystemExit(f"замок графа не взять: {e.strerror or type(e).__name__}") from None
+                raise SystemExit(f"замок графа не взять: {e}") from None
             if not taken:
                 raise SystemExit("граф занят разбором встречи или ночной задачей — повторите позже")
 
-        current, folder = _compute_plan(
-            live, key, graph, pairs, cfg, check_lock=False, render_text=False
-        )
+        current, folder = _compute_plan(live, key, graph, pairs, cfg, check_lock=False)
         if expected_plan is not None and current["token"] != expected_plan:
             raise SystemExit(
                 "файлы встречи изменились после построения плана — откройте диалог и повторите"
@@ -415,7 +406,7 @@ def apply_plan(
         except UnicodeDecodeError as e:
             raise SystemExit(f"{live.name} не в UTF-8 ({e.reason})") from None
         except OSError as e:
-            raise SystemExit(f"не удалось записать {live.name}: {e.strerror or type(e).__name__}") from None
+            raise SystemExit(f"не удалось записать {live.name}: {e}") from None
 
         warnings = list(current["warnings"])
         minutes_updated = False
@@ -426,7 +417,7 @@ def apply_plan(
         except UnicodeDecodeError as e:
             warnings.append(f"{mpath.name} не в UTF-8 — участники минуток не обновлены ({e.reason})")
         except OSError as e:
-            warnings.append(f"{mpath.name}: участники минуток не обновлены ({e.strerror or type(e).__name__})")
+            warnings.append(f"{mpath.name}: участники минуток не обновлены ({e})")
 
         archive_updated = False
         archived_folder = folder
@@ -469,9 +460,7 @@ def apply_plan(
                 try:
                     safe_write.copy_if_changed(live, docs_copy)
                 except OSError as e:
-                    warnings.append(
-                        f"копия в Документации не обновилась: {e.strerror or type(e).__name__}"
-                    )
+                    warnings.append(f"копия в Документации не обновилась: {e}")
 
             docs_minutes = docs_root / mpath.name
             if docs_minutes.is_file() and not docs_minutes.is_symlink():
@@ -489,9 +478,7 @@ def apply_plan(
                     try:
                         safe_write.copy_if_changed(src_minutes, docs_minutes)
                     except OSError as e:
-                        warnings.append(
-                            f"копия минуток в Документации не обновилась: {e.strerror or type(e).__name__}"
-                        )
+                        warnings.append(f"копия минуток в Документации не обновилась: {e}")
 
         try:
             MeetingStatusStore(_root()).refresh_names(live)
@@ -566,7 +553,7 @@ def main(argv: list[str] | None = None) -> None:
             "speakers": _speaker_inventory(speech),
             "busy_reason": _busy_reason(live, cfg),
             "has_debrief_binding": debrief_pipeline.binding_path(live).is_file(),
-            "owner_name": str((cfg.get("sufler") or {}).get("user_name") or "").strip(),
+            "owner_name": str(cfg.get("sufler", {}).get("user_name", "")).strip(),
         }
         print(json.dumps(payload, ensure_ascii=False))
         return

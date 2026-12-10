@@ -686,13 +686,184 @@ def test_human_edited_archived_minutes_updates_participants_preserving_edits(tmp
 
 
 def test_recordings_dir_reads_log_section_and_direct_restamp_helpers(tmp_path, monkeypatch):
-    """Прямая проверка _recordings_dir из log и прямого вызова name_fixes.restamp_transcript_manual."""
+    """Прямая проверка _recordings_dir/_transcripts_dir и прямого вызова name_fixes.restamp_transcript_manual."""
     monkeypatch.delenv("SUFLER_RECORDINGS_DIR", raising=False)
+    monkeypatch.delenv("SUFLER_TRANSCRIPTS_DIR", raising=False)
     monkeypatch.setattr(rename_speaker, "_root", lambda: tmp_path)
     assert rename_speaker._recordings_dir({"log": {"recordings_dir": "custom_rec"}}) == tmp_path / "custom_rec"
     assert rename_speaker._recordings_dir({}) == tmp_path / "recordings"
+
+    monkeypatch.setenv("SUFLER_TRANSCRIPTS_DIR", str(tmp_path / "env_tr"))
+    monkeypatch.setenv("SUFLER_RECORDINGS_DIR", str(tmp_path / "env_rec"))
+    assert rename_speaker._transcripts_dir({"log": {"transcripts_dir": "x"}}) == tmp_path / "env_tr"
+    assert rename_speaker._recordings_dir({"log": {"recordings_dir": "x"}}) == tmp_path / "env_rec"
 
     tr = tmp_path / "2026-08-03_1130.md"
     tr.write_text("**Собеседник 1** [11:30]:\nПривет.\n", encoding="utf-8")
     assert name_fixes.restamp_transcript_manual(tr, {"Собеседник 1": "Участник А"}) == 1
     assert "**Участник А** [11:30]:" in tr.read_text(encoding="utf-8")
+
+
+def test_resolve_transcript_exact_second_stamp_and_utf8_json_output(tmp_path):
+    """Посекундный штамп выбирает точный файл из двух в одной минуте; JSON печатает UTF-8 без \\uXXXX."""
+    data_root, graph, live, _mpath, _note, _docs, env = _setup_env(tmp_path)
+    tdir = live.parent
+    s1 = tdir / "2026-08-03_120010.md"
+    s2 = tdir / "2026-08-03_120025.md"
+    s1.write_text("**Собеседник 1** [12:00]:\nОдин.\n", encoding="utf-8")
+    s2.write_text("**Собеседник 1** [12:00]:\nДва.\n", encoding="utf-8")
+
+    found, _ = rename_speaker.resolve_transcript("2026-08-03_120025", tdir, graph)
+    assert found == s2
+
+    listed = _run([str(live), "--graph", str(graph), "--list-json"], env)
+    assert listed.returncode == 0, listed.stderr
+    assert "Собеседник 1" in listed.stdout
+    assert json.loads(listed.stdout)["owner_name"] == "Владелец Тестов"
+
+    planned = _run([str(live), "--graph", str(graph), "--map", "Собеседник 1=Участник А", "--plan-json"], env)
+    assert planned.returncode == 0, planned.stderr
+    assert "Участник А" in planned.stdout
+    plan_obj = json.loads(planned.stdout)
+    assert "архив встречи" in plan_obj["text"]
+    assert "Разбор относится к версии стенограммы до правки имён." in plan_obj["text"]
+
+    # Отклонённый --map формирует читаемый список с "- "
+    bad = _run([str(live), "--graph", str(graph), "--map", "НетТакого=Икс", "--plan-json"], env)
+    assert bad.returncode != 0
+    assert "отклонено:\n- " in bad.stderr
+
+    applied = _run(
+        [str(live), "--graph", str(graph), "--map", "Собеседник 1=Участник А", "--yes", "--json"],
+        env,
+    )
+    assert applied.returncode == 0, applied.stderr
+    assert "Участник А" in applied.stdout
+
+
+def test_busy_lock_stale_artifacts_plan_token_and_no_graph_paths(tmp_path, monkeypatch):
+    """Покрытие веток _busy_reason, _plan_token, _existing_archive_folder, _stale_artifacts и apply_plan."""
+    import contextlib
+
+    data_root, graph, live, mpath, note, _docs, _env = _setup_env(tmp_path, with_archive=True, with_debrief=False)
+    monkeypatch.setattr(rename_speaker, "_root", lambda: data_root)
+    cfg = {"sufler": {"user_name": "Владелец Тестов"}, "log": {"transcripts_dir": "transcripts", "recordings_dir": "recordings"}}
+
+    # running_elsewhere(live, quiet=True) проверяется при check_lock=True и пропускается при check_lock=False
+    seen_quiet: list[bool] = []
+
+    def fake_running(path, *, quiet=False):
+        seen_quiet.append(quiet)
+        return 4242
+
+    monkeypatch.setattr(rebuild_transcript, "running_elsewhere", fake_running)
+    reason = rename_speaker._busy_reason(live, cfg)
+    assert reason is not None and "4242" in reason
+    assert seen_quiet == [True]
+    assert rename_speaker._busy_reason(live, cfg, check_lock=False) is None
+
+    # build_plan по умолчанию тоже держит check_lock=True
+    try:
+        rename_speaker.build_plan(live, "2026-08-03_1130", graph, [("Собеседник 1", "Участник А")], cfg)
+        raise AssertionError("build_plan must refuse when running_elsewhere returns PID")
+    except SystemExit as exc:
+        assert "4242" in str(exc)
+
+    monkeypatch.setattr(rebuild_transcript, "running_elsewhere", lambda *_a, **_k: None)
+
+    # _plan_token различает graph=None и конкретный graph, и устойчив к порядку ключей
+    tok_with_graph = rename_speaker._plan_token(data_root, graph, live, {"Собеседник 1": "А", "Собеседник 2": "Б"}, mpath)
+    tok_reordered = rename_speaker._plan_token(data_root, graph, live, {"Собеседник 2": "Б", "Собеседник 1": "А"}, mpath)
+    tok_no_graph = rename_speaker._plan_token(data_root, None, live, {"Собеседник 1": "А", "Собеседник 2": "Б"}, mpath)
+    assert tok_with_graph == tok_reordered
+    assert tok_with_graph != tok_no_graph
+
+    # _existing_archive_folder с graph=None и несуществующим каталогом
+    missing_graph = tmp_path / "no_such_graph"
+    assert rename_speaker._existing_archive_folder(None, "2026-08-03_1130") is None
+    assert rename_speaker._existing_archive_folder(missing_graph, "2026-08-03_1130") is None
+
+    # _stale_artifacts: Разбор.md в архиве (без .debrief-binding.json), и отсутствие графа/заметки
+    folder = graph / meeting_archive.ARCHIVE_DIR / "2026-08-03 11-30 — Планёрка"
+    (folder / "Разбор.md").write_text("# Разбор\n", encoding="utf-8")
+    stale_full = rename_speaker._stale_artifacts(live, graph, "2026-08-03_1130", folder=folder)
+    assert "debrief" in stale_full and "summary" in stale_full and "graph_note" in stale_full
+    stale_no_graph = rename_speaker._stale_artifacts(live, None, "2026-08-03_1130", folder=None)
+    assert stale_no_graph == []
+    note.unlink()
+    stale_no_note = rename_speaker._stale_artifacts(live, graph, "2026-08-03_1130", folder=None)
+    assert "graph_note" not in stale_no_note
+
+    # build_plan без архива не упоминает «архив встречи»
+    plan_no_arch = rename_speaker.build_plan(live, "2026-08-03_1130", None, [("Собеседник 1", "Участник А")], cfg)
+    assert "архив встречи" not in plan_no_arch["text"]
+    assert "Разбор относится" not in plan_no_arch["text"]
+
+    # apply_plan: strict=True на hold_meeting_lock, graph=None не трогает graph_locks
+    strict_flags: list[bool] = []
+    real_hold = rebuild_transcript.hold_meeting_lock
+
+    @contextlib.contextmanager
+    def spy_hold(path, *, strict=False):
+        strict_flags.append(strict)
+        with real_hold(path, strict=strict):
+            yield
+
+    monkeypatch.setattr(rebuild_transcript, "hold_meeting_lock", spy_hold)
+    res_no_graph = rename_speaker.apply_plan(live, "2026-08-03_1130", None, [("Собеседник 1", "Участник А")], cfg)
+    assert strict_flags == [True]
+    assert res_no_graph["archive_updated"] is False
+
+
+def test_apply_plan_archive_unhide_exact_items_and_symlink_guards(tmp_path, monkeypatch):
+    """Проверка unhide=False, exact_items=True в архивных минутках, shifted archived.folder и симлинков."""
+    data_root, graph, live, mpath, _note, _docs, _env = _setup_env(tmp_path, with_archive=True, with_debrief=False)
+    monkeypatch.setattr(rename_speaker, "_root", lambda: data_root)
+    cfg = {"sufler": {"user_name": "Владелец Тестов"}, "log": {"transcripts_dir": "transcripts", "recordings_dir": "recordings"}}
+
+    # Заменяем «Собеседник 1» на составном списке в архивных минутках: «Собеседник 10» не должен пострадать.
+    folder = graph / meeting_archive.ARCHIVE_DIR / "2026-08-03 11-30 — Планёрка"
+    alt_folder = graph / meeting_archive.ARCHIVE_DIR / "2026-08-03 11-30 — Другая"
+    alt_folder.mkdir(parents=True)
+    canon_alt = alt_folder / meeting_archive.CANON_NAME
+    canon_alt.write_text("# Минутки\n**Участники:** Собеседник 10, Собеседник 1\n", encoding="utf-8")
+
+    archive_calls: list[dict] = []
+
+    class FakeArchived:
+        folder = alt_folder
+
+    def fake_archive(*args, **kwargs):
+        archive_calls.append(kwargs)
+        return FakeArchived()
+
+    monkeypatch.setattr(meeting_archive, "archive_meeting", fake_archive)
+    res = rename_speaker.apply_plan(live, "2026-08-03_1130", graph, [("Собеседник 1", "Участник А")], cfg)
+    assert archive_calls and archive_calls[0]["unhide"] is False
+    assert res["archive_updated"] is True
+    assert "**Участники:** Собеседник 10, Участник А\n" in canon_alt.read_text(encoding="utf-8")
+
+    # Если archive_meeting вернул None, но canon_path в folder обновился, archive_updated всё равно True,
+    # а симлинк canon_path пропускается без чтения внешней цели.
+    import shutil
+
+    shutil.rmtree(alt_folder)
+    monkeypatch.setattr(meeting_archive, "archive_meeting", lambda *_a, **_k: None)
+    canon_orig = folder / meeting_archive.CANON_NAME
+    canon_orig.write_text("# Минутки\n**Участники:** Собеседник 2\n", encoding="utf-8")
+    res2 = rename_speaker.apply_plan(live, "2026-08-03_1130", graph, [("Собеседник 2", "Участник Б")], cfg)
+    assert res2["archive_updated"] is True
+    assert "**Участники:** Участник Б\n" in canon_orig.read_text(encoding="utf-8")
+
+    # Симлинк на внешний файл вместо canon_path и отсутствие mpath при docs_minutes
+    outside = tmp_path / "ext_canon.md"
+    outside.write_text("**Участники:** Участник Б\n", encoding="utf-8")
+    canon_orig.unlink()
+    canon_orig.symlink_to(outside)
+    mpath.unlink()
+    docs_minutes = graph / "Документация" / "Стенограммы встреч" / mpath.name
+    docs_before = docs_minutes.read_text(encoding="utf-8")
+    res3 = rename_speaker.apply_plan(live, "2026-08-03_1130", graph, [("Участник Б", "Участник В")], cfg)
+    assert res3["archive_updated"] is False
+    assert outside.read_text(encoding="utf-8") == "**Участники:** Участник Б\n"
+    assert docs_minutes.read_text(encoding="utf-8") == docs_before
