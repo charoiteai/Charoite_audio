@@ -12,16 +12,19 @@ struct MeetingCardView: View {
     let meeting: MeetingProcessingSnapshot
     var embedded = false
     var preloadedCard: MeetingCard?
-    @ObservedObject private var processing = MeetingProcessingService.shared
+    @ObservedObject var processing = MeetingProcessingService.shared
     @ObservedObject private var navigation = WorkspaceNavigation.shared
     @ObservedObject private var tasks = TasksService.shared
     @Environment(\.dismiss) private var dismiss
     @State private var loadedCard = MeetingCard()
     @State var loadedSnapshot: MeetingProcessingSnapshot?
+    @State var reloadGeneration = 0
+    @State var fileGeneration = 0
+    @State private var skipPreloadedCard = false
     @State private var conversation: (url: URL, text: String)?
     @State private var sourceRootDir: URL?
     @State private var sourceGraphDir: URL?
-    @StateObject private var cardActions = MeetingCardActionController()
+    @StateObject var cardActions = MeetingCardActionController()
     @State private var renaming = false
     @State private var newTitle = ""
     @State private var renameID: UUID?
@@ -44,7 +47,11 @@ struct MeetingCardView: View {
     @State var fileURL: URL?
 
     var card: MeetingCard {
-        Self.cardForSnapshot(loadedCard, loaded: loadedSnapshot, current: meeting, preloaded: preloadedCard)
+        Self.cardForSnapshot(
+            loadedCard,
+            loaded: loadedSnapshot,
+            current: meeting,
+            preloaded: skipPreloadedCard ? nil : preloadedCard)
     }
 
     static func cardForSnapshot(_ card: MeetingCard, loaded: MeetingProcessingSnapshot?,
@@ -110,17 +117,18 @@ struct MeetingCardView: View {
         .padding(14)
         .frame(minWidth: 420, minHeight: 400)
         .frame(width: embedded ? nil : 500, height: embedded ? nil : 460)
-        // task(id:) — обновление содержимого при смене снимка встречи; при
-        // фоновом обновлении той же встречи actionMessage и открытый лист не сбрасываются.
-        .task(id: meeting) {
+        // task(id:) — обновление содержимого при смене снимка встречи или
+        // после локальной правки (например, переименования спикеров, №1209).
+        .task(id: CardReloadID(snapshot: meeting, generation: reloadGeneration)) {
             let previousID = loadedSnapshot?.meetingID
             let snapshot = meeting
-            let preloaded = preloadedCard
+            let generation = reloadGeneration
+            let preloaded = skipPreloadedCard ? nil : preloadedCard
             let (loaded, verified) = await Task.detached(priority: .userInitiated) {
                 let loaded = preloaded ?? MeetingCardLoader.load(for: snapshot)
                 return (loaded, MeetingCardDepth.verifiedConversation(card: loaded, meeting: snapshot))
             }.value
-            guard !Task.isCancelled, meeting == snapshot else { return }
+            guard !Task.isCancelled, meeting == snapshot, reloadGeneration == generation else { return }
             loadedCard = loaded
             conversation = verified
             loadedSnapshot = snapshot
@@ -131,7 +139,7 @@ struct MeetingCardView: View {
                 tasks.rescan()
             }
         }
-        .task(id: DepthTaskID(depth: activeDepth, snapshot: meeting, url: activeFile)) {
+        .task(id: DepthTaskID(depth: activeDepth, snapshot: meeting, url: activeFile, generation: reloadGeneration)) {
             await loadDepthFile()
         }
         // Привычка «Подробно» из прежнего ключа — в «Минутки», один раз.
@@ -143,11 +151,13 @@ struct MeetingCardView: View {
             let sameMeeting = cardActions.displayedMeeting?.meetingID == snapshot.meetingID
             cardActions.meetingChanged(to: snapshot)
             if !sameMeeting {
+                skipPreloadedCard = false
                 resetRenameState()
             }
         }
         .onDisappear {
             cardActions.disappear()
+            skipPreloadedCard = false
             resetRenameState()
         }
         .sheet(isPresented: Binding(
@@ -155,6 +165,24 @@ struct MeetingCardView: View {
             set: { if !$0 { cardActions.dismissForgetSheet() } })) {
             if let planned = cardActions.plannedForget {
                 forgetSheet(for: planned)
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { cardActions.isSpeakersSheetPresented(for: meeting) },
+            set: { if !$0 { cardActions.dismissSpeakersSheet() } })) {
+            if let inv = cardActions.speakerInventory {
+                SpeakerRenameSheet(
+                    meeting: meeting,
+                    inventory: inv,
+                    controller: cardActions,
+                    isRebuilding: processing.rebuildingID == meeting.meetingID,
+                    onApplied: { _ in
+                        skipPreloadedCard = true
+                        reloadGeneration += 1
+                        MeetingRepository.shared.invalidate(meetingID: meeting.meetingID)
+                        processing.reload()
+                        tasks.rescan()
+                    })
             }
         }
     }
@@ -169,6 +197,14 @@ struct MeetingCardView: View {
                 Label(note, systemImage: "exclamationmark.circle")
                     .font(.caption).foregroundStyle(Theme.warning)
                     .fixedSize(horizontal: false, vertical: true)
+                if meeting.namesPending == true, canEditSpeakers {
+                    Button(L.t("Исправить имена…", "Fix names…", "修正名称…")) {
+                        renaming = false
+                        cardActions.openSpeakers(for: meeting)
+                    }
+                    .charoite(.quiet, .s)
+                    .disabled(cardActions.actionBusy || renameBusy || processing.rebuildingID == meeting.meetingID)
+                }
                 if MeetingProcessingPolicy.offersRebuild(for: meeting) {
                     Button(L.t("Пересобрать результат", "Rebuild result", "重建结果")) {
                         cardActions.actionMessage = MeetingProcessingPolicy.rebuildMessage(processing.rebuild(meeting))
@@ -248,10 +284,30 @@ struct MeetingCardView: View {
             .font(.caption).foregroundStyle(.secondary)
             readyNoteRow
             if !card.participants.isEmpty {
-                Text(L.t("Участники: ", "Participants: ", "参会者：")
-                     + card.participants.joined(separator: ", "))
-                    .font(.caption).foregroundStyle(.secondary)
-                    .lineLimit(2)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(L.t("Участники: ", "Participants: ", "参会者：")
+                         + card.participants.joined(separator: ", "))
+                        .font(.caption).foregroundStyle(.secondary)
+                        .lineLimit(2)
+                    if canEditSpeakers {
+                        Button {
+                            renaming = false
+                            cardActions.openSpeakers(for: meeting)
+                        } label: {
+                            Image(systemName: "person.2.badge.gearshape")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                        .disabled(cardActions.actionBusy || renameBusy || processing.rebuildingID == meeting.meetingID)
+                        .help(L.t("Переименовать или объединить спикеров",
+                                  "Rename or merge speakers",
+                                  "重命名或合并说话人"))
+                        .accessibilityLabel(L.t("Переименовать или объединить спикеров",
+                                                "Rename or merge speakers",
+                                                "重命名或合并说话人"))
+                    }
+                }
             }
             // Облачная ревизия работала невидимкой: правки графа делались,
             // а человек узнавал о них только из лога. Одна честная строка —
@@ -375,6 +431,13 @@ struct MeetingCardView: View {
                         title: meeting.title, dateText: dateText, card: card))
                 }
                 Divider()
+                if canEditSpeakers {
+                    Button(L.t("Переименовать спикеров…", "Rename speakers…", "重命名说话人…")) {
+                        renaming = false
+                        cardActions.openSpeakers(for: meeting)
+                    }
+                    .disabled(processing.rebuildingID == meeting.meetingID)
+                }
                 // Сообщение — по факту запуска, не по нажатию: молчаливый
                 // отказ (повтор ещё идёт, файла нет, python не стартовал)
                 // раньше выглядел как «запущена» (№131).
@@ -442,6 +505,11 @@ struct MeetingCardView: View {
         .padding(16)
         .frame(width: 600, height: 430)
         .interactiveDismissDisabled(cardActions.actionBusy)
+    }
+
+    private var canEditSpeakers: Bool {
+        meeting.state != .processing
+            && FileManager.default.fileExists(atPath: meeting.transcriptPath)
     }
 
     private var dateText: String {
@@ -524,5 +592,10 @@ struct MeetingCardView: View {
             }
         }
     }
+}
+
+private struct CardReloadID: Equatable {
+    let snapshot: MeetingProcessingSnapshot
+    let generation: Int
 }
 #endif

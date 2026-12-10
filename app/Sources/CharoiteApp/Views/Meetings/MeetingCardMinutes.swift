@@ -86,11 +86,28 @@ enum MeetingCardDepth: String, CaseIterable, Identifiable {
         if let analysis = MeetingCardDepth.analysis.file(card: card, meeting: meeting, conversation: conversation, resolutionComplete: resolutionComplete),
            FileManager.default.fileExists(atPath: analysis.path) {
             out.append(.analysis)
+        } else if resolutionComplete,
+                  hasStaleDebriefBinding(meeting: meeting, verifiedConversation: conversation) {
+            // Привязка Разбора есть, но стенограмма изменилась (например,
+            // переименовали спикеров): не прячем вкладку молча, а честно
+            // показываем рассинхрон с кнопкой пересборки (входной круг №1209, C2).
+            out.append(.analysis)
         }
         if FileManager.default.fileExists(atPath: meeting.transcriptPath) {
             out.append(.transcript)
         }
         return out
+    }
+
+    /// Есть файл `.debrief-binding.json`, но проверка целостности с текущей
+    /// стенограммой не прошла — значит, стенограмма менялась после сборки разбора.
+    static func hasStaleDebriefBinding(
+        meeting: MeetingProcessingSnapshot,
+        verifiedConversation: URL?
+    ) -> Bool {
+        guard verifiedConversation == nil else { return false }
+        return FileManager.default.fileExists(
+            atPath: meeting.transcriptPath + ".debrief-binding.json")
     }
 
     /// Resolve once off the main actor. The binding is authoritative even when
@@ -153,6 +170,7 @@ struct DepthTaskID: Equatable {
     let depth: MeetingCardDepth
     let snapshot: MeetingProcessingSnapshot
     let url: URL?
+    let generation: Int
 }
 
 extension MeetingCardView {
@@ -222,13 +240,35 @@ extension MeetingCardView {
                 fileView(depth: depth, targetURL: targetURL)
             }
         case .analysis:
+            let staleBinding = loadedSnapshot == meeting
+                && MeetingCardDepth.hasStaleDebriefBinding(
+                    meeting: meeting,
+                    verifiedConversation: resolvedConversation?.url)
             if meeting.state == .error {
                 Text(L.t("Обработка не завершена. Сохранённый разбор может относиться к предыдущей версии стенограммы.",
                          "Processing is incomplete. The saved analysis may refer to an earlier transcript version.",
                          "处理尚未完成。已保存的分析可能对应较早的逐字稿版本。"))
                     .font(.caption).foregroundStyle(Theme.warning)
+            } else if staleBinding {
+                HStack(spacing: 8) {
+                    Label(
+                        L.t("Стенограмма изменилась после сборки разбора — сохранённый разбор относится к прежней версии. «Пересобрать результат» обновит минутки, саммари и граф.",
+                            "The transcript changed after this analysis was built — the saved analysis reflects the earlier version. “Rebuild result” will refresh minutes, summary and graph.",
+                            "分析生成后逐字稿已更改——已保存的分析对应较早版本。「重建结果」将更新纪要、摘要和图谱。"),
+                        systemImage: "exclamationmark.triangle"
+                    )
+                    .font(.caption).foregroundStyle(Theme.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+                    Button(L.t("Пересобрать результат", "Rebuild result", "重建结果")) {
+                        cardActions.actionMessage = MeetingProcessingPolicy.rebuildMessage(processing.rebuild(meeting))
+                    }
+                    .charoite(.quiet, .s)
+                    .disabled(processing.rebuildingID == meeting.meetingID)
+                }
             }
-            fileView(depth: depth, targetURL: targetURL)
+            if targetURL != nil {
+                fileView(depth: depth, targetURL: targetURL)
+            }
         case .transcript:
             fileView(depth: depth, targetURL: targetURL)
         }
@@ -238,6 +278,7 @@ extension MeetingCardView {
         fileDepth == depth
             && fileSnapshot == meeting
             && fileURL == targetURL
+            && fileGeneration == reloadGeneration
     }
 
     /// Разбор и стенограмма читаются с диска лениво и показываются на месте.
@@ -273,6 +314,7 @@ extension MeetingCardView {
     func loadDepthFile() async {
         let wanted = depth
         let snapshot = meeting
+        let generation = reloadGeneration
         let needsMinutesFile = wanted == .minutes
             && (card.minutes?.isEmpty ?? true)
         guard wanted == .analysis || wanted == .transcript || needsMinutesFile,
@@ -291,12 +333,14 @@ extension MeetingCardView {
         guard !Task.isCancelled,
               depth == wanted,
               meeting == snapshot,
+              reloadGeneration == generation,
               depthFile(wanted) == url else { return }
         fileParts = parts
         fileMinutes = minutes
         fileDepth = wanted
         fileSnapshot = snapshot
         fileURL = url
+        fileGeneration = generation
     }
 
     /// Прежний ключ meetingCardDetailed (Bool, «Подробно») — в глубину

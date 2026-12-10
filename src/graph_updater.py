@@ -3790,6 +3790,7 @@ def main():
     _open_progress(tpath)
     refined = "--skip-legacy-debrief" in options
     refine_before_archive = "--refine-before-archive" in options
+    debrief_human_skip = "--debrief-human-skip" in options
     refinement_errors = ["уточнение разбора отклонено до графа"] if "--refinement-refused" in options else []
     if refined:
         import debrief_pipeline
@@ -3839,6 +3840,8 @@ def main():
             if speech_of(speech).strip():
                 if refinement_errors:
                     raise RuntimeError("; ".join(refinement_errors))
+                if debrief_human_skip:
+                    sys.exit(EXIT_SHORT_REFINED)
                 if refine_before_archive:
                     _finish_refinement(tpath, cfg, options)
                     sys.exit(EXIT_SHORT_REFINED)
@@ -3861,7 +3864,7 @@ def main():
             run_post_hook(cfg, tpath, parse_stem(tpath.stem)[0])
 
         try:
-            if refined and not refinement_errors:
+            if refined and not debrief_human_skip and not refinement_errors:
                 _finish_refinement(tpath, cfg, options, before_commit=post_hook)
         finally:
             if not hook_ran:
@@ -3932,8 +3935,11 @@ def main():
         tw.pop()  # обрезка не должна кончаться висящим союзом/предлогом
     title = " ".join(tw).rstrip(",;:")
     if title and not already_titled:  # переименовать логи: дата + о чём общались
+        before_retitle_errors = len(refinement_errors)
         tpath = retitle(tpath, stamp, bare, title, refinement_errors=refinement_errors)
         _repath(tpath)
+        if debrief_human_skip:
+            del refinement_errors[before_retitle_errors:]
     meeting_link = f"Встречи/{stamp}"
     # 26b на длинных встречах иногда роняет ключи в JSON — битые записи пропускаем,
     # а не валим весь прогон (KeyError на часовой встрече 17.07)
@@ -4229,7 +4235,7 @@ def main():
         run_post_hook(cfg, tpath, stamp)
 
     graph_failed = not graph_ok and not graph_off and refine_before_archive
-    if refined and not refinement_errors and not graph_failed:
+    if refined and not debrief_human_skip and not refinement_errors and not graph_failed:
         try:
             _finish_refinement(tpath, cfg, options, before_commit=final_hook)
         except Exception as error:  # noqa: BLE001 — failure is terminal only after preserving the archive
@@ -4239,7 +4245,7 @@ def main():
     else:
         archive_options = (
             {"exclude_debrief": True}
-            if ("--debrief-parent-ack" in options or "--debrief-empty" in options)
+            if ("--debrief-parent-ack" in options or "--debrief-empty" in options or debrief_human_skip)
             else {}
         )
         # A failed child exits here; the parent owns rejection of its pending publication.

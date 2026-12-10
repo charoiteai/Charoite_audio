@@ -544,3 +544,212 @@ def test_unread_transcript_is_an_event_appended_after_the_model_text(tmp_path):
     assert "старая причина" in text and "не прочитана" in text
     assert text.count("## Не применено") == 2
     assert nf.name_fixes(text) == nf.name_fixes(names)
+
+
+def test_plan_manual_allows_merge_and_owner_while_preserving_format_guards():
+    guard = nf.guard_for({"sufler": {"user_name": "Имя Фамилия"}})
+    headers = {"Собеседник 1", "Собеседник 2", "Участник А", "Имя Фамилия"}
+    mp = nf.plan_manual(
+        [("Собеседник 1", "Участник А"), ("Собеседник 2", "Имя")],
+        headers,
+        guard,
+    )
+    assert mp.mapping == {"Собеседник 1": "Участник А", "Собеседник 2": "Имя"}
+    assert mp.merges == [("Собеседник 1", "Участник А")]
+    assert mp.dropped == []
+    assert any("слияние" in w for w in mp.warnings)
+    assert any("коротким именем владельца" in w for w in mp.warnings)
+
+    # Два спикера, сливаемые в одно новое имя, тоже считаются слиянием.
+    mp2 = nf.plan_manual(
+        [("Собеседник 1", "Участник Б"), ("Собеседник 2", "Участник Б")],
+        headers,
+        guard,
+    )
+    assert mp2.merges == [("Собеседник 1", "Участник Б"), ("Собеседник 2", "Участник Б")]
+    assert any("Участник Б" in w for w in mp2.warnings)
+
+    # Обмен A ↔ B не является слиянием и не даёт предупреждений.
+    mp_swap = nf.plan_manual(
+        [("Собеседник 1", "Собеседник 2"), ("Собеседник 2", "Собеседник 1")],
+        headers,
+        guard,
+    )
+    # Цели-заглушки по-прежнему запрещены форматным гвардом.
+    assert mp_swap.mapping == {}
+    assert len(mp_swap.dropped) == 2
+
+    mp_real_swap = nf.plan_manual(
+        [("Участник А", "Участник Б"), ("Участник Б", "Участник А")],
+        {"Участник А", "Участник Б"},
+        guard,
+    )
+    assert mp_real_swap.mapping == {"Участник А": "Участник Б", "Участник Б": "Участник А"}
+    assert mp_real_swap.merges == []
+    assert mp_real_swap.warnings == []
+
+    # Форматные гварды: пустая метка, то же имя, пустое имя, разметка, длина (>60 vs ==60), битый байт, неизвестная метка, дубликат.
+    dropped: list[str] = []
+    exact_60 = "Б" * nf.MAX_NAME
+    bad = nf.plan_manual(
+        [
+            ("", "Участник Б"),
+            ("Участник А", "Участник А"),
+            ("Собеседник 1", ""),
+            ("Собеседник 1", "Имя [PM]"),
+            ("Собеседник 1", "A" * (nf.MAX_NAME + 1)),
+            ("Собеседник 1", "Имя\ufffd"),
+            ("Неизвестный", "Участник Б"),
+            ("Собеседник 2", exact_60),
+            ("Собеседник 2", "Участник В"),
+        ],
+        headers,
+        guard,
+        dropped=dropped,
+    )
+    assert bad.mapping == {"Собеседник 2": exact_60}
+    assert len(bad.dropped) == 8
+    assert dropped == bad.dropped
+
+    # «Я» как первое слово полного имени владельца — метка микрофона, предупреждение про короткое имя не выдаётся.
+    odd_guard = nf.guard_for({"sufler": {"user_name": "Я Фамилия"}})
+    mp_mic = nf.plan_manual([("Собеседник 1", "Я")], {"Собеседник 1"}, odd_guard)
+    assert mp_mic.mapping == {"Собеседник 1": "Я"}
+    assert not any("коротким именем владельца" in w for w in mp_mic.warnings)
+
+
+def test_rename_participants_exact_items_dedups_and_avoids_partial_match():
+    text = (
+        "# Встреча 2026-08-03_1130\n"
+        "Участники (звучали в разговоре): Ольга Орлова, Ольга, , Собеседник 2, Участник А\n"
+    )
+    out = nf.rename_participants(
+        text,
+        {"Ольга": "Участник А", "Собеседник 2": "Участник А"},
+        exact_items=True,
+    )
+    assert "Участники (звучали в разговоре): Ольга Орлова, Участник А\n" in out
+    assert out.count("Участник А") == 1
+
+    # Без изменений исходная строка (включая нестандартные пробелы) возвращается как есть.
+    unchanged = "Участники:  Анна,   Борис\n"
+    assert nf.rename_participants(unchanged, {"НетТакого": "В"}, exact_items=True) == unchanged
+
+    # Английская и китайская шапки тоже поддерживаются.
+    en = "Participants: Speaker 1, Alice\n"
+    assert nf.rename_participants(en, {"Speaker 1": "Alice"}, exact_items=True) == "Participants: Alice\n"
+    zh = "参会者：Speaker 1, 张三\n"
+    assert nf.rename_participants(zh, {"Speaker 1": "张三"}, exact_items=True) == "参会者：张三\n"
+
+
+def test_restamp_manual_preserves_transcript_human_flag_and_updates_machine_minutes(tmp_path):
+    import live_sidecar
+    import rebuild_transcript
+    import transcript
+
+    live = tmp_path / "2026-08-03_1130_План.md"
+    mpath = tmp_path / "2026-08-03_1130_План_minutes.md"
+    raw_transcript = (
+        "# Встреча 2026-08-03_1130 — План\n"
+        "Участники (звучали в разговоре): Участник А, Собеседник 1\n"
+        f"{transcript.names_pending_line(transcript.NAMES_PENDING_NOTE, ['Собеседник 1'])}\n\n"
+        "**Собеседник 1** [11:30]:\nПривет всем.\n\n"
+        "**Участник А** [11:31]:\nДобрый день.\n"
+    )
+    raw_minutes = (
+        "# Минутки\n"
+        "**Участники:** Участник А, Собеседник 1\n\n"
+        "- [ ] **Участник А** — подготовить план\n"
+    )
+    live.write_text(raw_transcript, encoding="utf-8")
+    mpath.write_text(raw_minutes, encoding="utf-8")
+    orig_tr_sha = live_sidecar.sha(raw_transcript)
+    orig_min_sha = live_sidecar.sha(raw_minutes)
+    live_sidecar.remember(live, "transcript_sha256", orig_tr_sha)
+    live_sidecar.remember(live, "minutes_sha256", orig_min_sha)
+
+    n = nf.restamp_transcript_manual(live, {"Собеседник 1": "Участник Б"})
+    assert n == 1
+    after_tr = live.read_text(encoding="utf-8")
+    assert "**Участник Б** [11:30]:" in after_tr
+    assert "Участники (звучали в разговоре): Участник А, Участник Б" in after_tr
+    # Плашка «Имена участников не определены» снята, т.к. безымянных не осталось.
+    assert transcript.NAMES_PENDING_PREFIX not in after_tr
+    # Бэкап оригинала сохранён в .prev/
+    assert (tmp_path / ".prev" / live.name).read_text(encoding="utf-8") == raw_transcript
+    # transcript_sha256 НЕ обновился → human_edited_transcript видит ручную правку.
+    meta = live_sidecar.read(live)
+    assert meta["transcript_sha256"] == orig_tr_sha
+    assert rebuild_transcript.human_edited_transcript(live, meta) == after_tr
+
+    # Повторная ручная правка на уже НЕ-машинной стенограмме (owned=False) тоже обязана снять плашку (always_fixup=True).
+    human_tr = (
+        "# Встреча 2026-08-03_1130 — План\n"
+        "Участники (звучали в разговоре): Участник А, Собеседник 2\n"
+        f"{transcript.names_pending_line(transcript.NAMES_PENDING_NOTE, ['Собеседник 2'])}\n\n"
+        "**Собеседник 2** [11:30]:\nРучная правка.\n"
+    )
+    live.write_text(human_tr, encoding="utf-8")
+    assert nf.restamp_transcript_manual(live, {"Собеседник 2": "Участник Г"}) == 1
+    assert transcript.NAMES_PENDING_PREFIX not in live.read_text(encoding="utf-8")
+    assert live_sidecar.read(live)["transcript_sha256"] == orig_tr_sha
+
+    # Машинные минутки: участники обновлены И minutes_sha256 обновлён.
+    assert nf.restamp_minutes_manual(live, {"Собеседник 1": "Участник Б"}) is True
+    after_min = mpath.read_text(encoding="utf-8")
+    assert "**Участники:** Участник А, Участник Б" in after_min
+    assert (tmp_path / ".prev" / mpath.name).read_text(encoding="utf-8") == raw_minutes
+    meta_after = live_sidecar.read(live)
+    assert meta_after["minutes_sha256"] == live_sidecar.sha(after_min)
+    assert meta_after["minutes_sha256"] != orig_min_sha
+
+    # Правленые руками минутки: участники обновляются, но minutes_sha256 остаётся чужим (защита "human").
+    hand_min = after_min + "\nРучная заметка.\n"
+    mpath.write_text(hand_min, encoding="utf-8")
+    saved_sha = meta_after["minutes_sha256"]
+    assert nf.restamp_minutes_manual(live, {"Участник Б": "Участник В"}) is True
+    assert "**Участники:** Участник А, Участник В" in mpath.read_text(encoding="utf-8")
+    assert live_sidecar.read(live)["minutes_sha256"] == saved_sha
+
+    # Отсутствующие минутки → False; симлинк минуток → OSError без изменения цели.
+    # Также: при отсутствии замен в минутках restamp_minutes_manual возвращает False,
+    # а при exact_items=True составные имена в минутках не задеваются.
+    mpath.write_text("**Участники:** Иван Петров, Иван\n", encoding="utf-8")
+    assert nf.restamp_minutes_manual(live, {"НетТакого": "Икс"}) is False
+    assert nf.restamp_minutes_manual(live, {"Иван": "Олег"}) is True
+    assert "**Участники:** Иван Петров, Олег\n" in mpath.read_text(encoding="utf-8")
+
+    # Дефолты exact_participants=False / exact_items=False (обратная совместимость облачной ревизии).
+    h_text = "Участники: Иван Петров\n\n**Иван** [11:30]:\nПривет.\n"
+    h_out, _ = nf.rename_headers(h_text, {"Иван": "Олег"})
+    assert "Участники: Олег Петров" in h_out
+    assert "Участники: Олег Петров" in nf.rename_participants("Участники: Иван Петров\n", {"Иван": "Олег"})
+
+    # preserve_manual_hash не пишет transcript_sha256, если edit == 0 (например, только скраб пути).
+    scrub_only = tmp_path / "2026-08-03_1145.md"
+    home_file = type(tmp_path).home() / "demo_scrub_test.txt"
+    scrub_only.write_text(f"Участники: А\nПуть {home_file}\n", encoding="utf-8")
+    edit_n, wrote = nf.rewrite_meeting_text(
+        scrub_only,
+        lambda t: (t, 0),
+        live=scrub_only,
+        sha_key="transcript_sha256",
+        what="noop",
+        keep_prev=True,
+        restamp_sha=False,
+        preserve_manual_hash=True,
+    )
+    assert edit_n == 0 and wrote is True
+    assert (live_sidecar.read(scrub_only) or {}).get("transcript_sha256") is None
+
+    mpath.unlink()
+    assert nf.restamp_minutes_manual(live, {"Участник В": "Участник Д"}) is False
+    outside = tmp_path / "outside.md"
+    outside.write_text("**Участники:** Участник В\n", encoding="utf-8")
+    mpath.symlink_to(outside)
+    try:
+        nf.restamp_minutes_manual(live, {"Участник В": "Участник Д"})
+        raise AssertionError("symlink minutes must raise OSError")
+    except OSError as exc:
+        assert exc.errno == errno.ELOOP
+    assert outside.read_text(encoding="utf-8") == "**Участники:** Участник В\n"

@@ -292,27 +292,48 @@ final class MeetingCardActionController: ObservableObject {
     @Published var actionMessage = ""
     @Published private(set) var plannedForget: PlannedForget?
     @Published private(set) var showForget = false
+    @Published var speakerInventory: MeetingSpeakerInventory?
+    @Published var speakerInventoryMeetingID: String?
+    @Published var plannedSpeakerRename: PlannedSpeakerRename?
+    @Published var showSpeakersSheet = false
+    @Published var speakerError = ""
 
     private(set) var displayedMeeting: MeetingProcessingSnapshot?
     private var actionID: UUID?
 
     private let scopeProvider: @MainActor () -> MeetingForgetScope?
-    private let runner: @Sendable (MeetingActionCommand) async -> MeetingActionResult
+    let speakerScopeProvider: @MainActor (MeetingProcessingSnapshot) -> MeetingSpeakerScope
+    let runner: @Sendable (MeetingActionCommand) async -> MeetingActionResult
     private let protocolRunner: (@MainActor (MeetingProcessingSnapshot) async -> MeetingActionResult)?
 
     convenience init() {
         self.init(
             scopeProvider: { MeetingForgetScope.current() },
+            speakerScopeForMeeting: { MeetingSpeakerScope.current(for: $0) },
             runner: { await MeetingActionsService.execute($0) },
             protocolRunner: nil)
     }
 
     init(
         scopeProvider: @escaping @MainActor () -> MeetingForgetScope?,
+        speakerScopeProvider: (@MainActor () -> MeetingSpeakerScope)? = nil,
+        speakerScopeForMeeting: (@MainActor (MeetingProcessingSnapshot) -> MeetingSpeakerScope)? = nil,
         runner: @escaping @Sendable (MeetingActionCommand) async -> MeetingActionResult,
         protocolRunner: (@MainActor (MeetingProcessingSnapshot) async -> MeetingActionResult)? = nil
     ) {
         self.scopeProvider = scopeProvider
+        if let speakerScopeForMeeting {
+            self.speakerScopeProvider = speakerScopeForMeeting
+        } else if let speakerScopeProvider {
+            self.speakerScopeProvider = { _ in speakerScopeProvider() }
+        } else {
+            self.speakerScopeProvider = { snapshot in
+                if let forget = scopeProvider() {
+                    return MeetingSpeakerScope(python: forget.python, graph: forget.graph)
+                }
+                return MeetingSpeakerScope.current(for: snapshot)
+            }
+        }
         self.runner = runner
         self.protocolRunner = protocolRunner
     }
@@ -355,9 +376,7 @@ final class MeetingCardActionController: ObservableObject {
         onCopy: @escaping @MainActor (String) -> Void
     ) {
         guard !actionBusy, displayedMeeting?.meetingID == snapshot.meetingID else { return }
-        let id = UUID()
-        actionID = id
-        actionBusy = true
+        let id = beginAction()
         actionMessage = ""
         let runProtocol = protocolRunner
         Task {
@@ -368,8 +387,7 @@ final class MeetingCardActionController: ObservableObject {
                 result = await MeetingActionsService.participantProtocol(snapshot)
             }
             guard accepts(id, for: snapshot.meetingID) else { return }
-            actionID = nil
-            actionBusy = false
+            finishAction()
             if result.succeeded {
                 onCopy(result.text)
                 actionMessage = L.t(
@@ -384,9 +402,7 @@ final class MeetingCardActionController: ObservableObject {
 
     func prepareForget(for snapshot: MeetingProcessingSnapshot) {
         guard !actionBusy, displayedMeeting?.meetingID == snapshot.meetingID else { return }
-        let id = UUID()
-        actionID = id
-        actionBusy = true
+        let id = beginAction()
         actionMessage = ""
         plannedForget = nil
         showForget = false
@@ -397,8 +413,7 @@ final class MeetingCardActionController: ObservableObject {
                 scope: scope,
                 runner: runner)
             guard accepts(id, for: snapshot.meetingID) else { return }
-            actionID = nil
-            actionBusy = false
+            finishAction()
             switch outcome {
             case .ready(let planned):
                 plannedForget = planned
@@ -429,17 +444,14 @@ final class MeetingCardActionController: ObservableObject {
             plannedForget = nil
             actionMessage = message
         case .proceed(let planned):
-            let id = UUID()
-            actionID = id
-            actionBusy = true
+            let id = beginAction()
             Task {
                 let result = await MeetingActionsService.forget(planned, runner: runner)
                 if result.succeeded {
                     onDeleted(planned.meeting)
                 }
                 guard accepts(id, for: planned.meeting.meetingID) else { return }
-                actionID = nil
-                actionBusy = false
+                finishAction()
                 showForget = false
                 plannedForget = nil
                 if result.succeeded {
@@ -451,7 +463,19 @@ final class MeetingCardActionController: ObservableObject {
         }
     }
 
-    private func accepts(_ id: UUID, for meetingID: String) -> Bool {
+    func beginAction() -> UUID {
+        let id = UUID()
+        actionID = id
+        actionBusy = true
+        return id
+    }
+
+    func finishAction() {
+        actionID = nil
+        actionBusy = false
+    }
+
+    func accepts(_ id: UUID, for meetingID: String) -> Bool {
         actionID == id && displayedMeeting?.meetingID == meetingID
     }
 
@@ -461,6 +485,11 @@ final class MeetingCardActionController: ObservableObject {
         actionMessage = ""
         plannedForget = nil
         showForget = false
+        speakerInventory = nil
+        speakerInventoryMeetingID = nil
+        plannedSpeakerRename = nil
+        showSpeakersSheet = false
+        speakerError = ""
     }
 }
 

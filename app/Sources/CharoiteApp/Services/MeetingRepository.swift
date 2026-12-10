@@ -64,7 +64,15 @@ final class MeetingRepository: ObservableObject {
         return records.first { TasksService.meetingKey($0.id) == key }
     }
 
-    private func apply(_ snapshots: [MeetingProcessingSnapshot]) {
+    /// Принудительно перечитать карточку встречи с диска (например, после
+    /// переименования спикеров, когда JSON статуса не менялся, №1209).
+    func invalidate(meetingID: String) {
+        cache.removeValue(forKey: meetingID)
+        let snapshots = records.isEmpty ? MeetingProcessingService.shared.history : records.map(\.snapshot)
+        apply(snapshots)
+    }
+
+    func apply(_ snapshots: [MeetingProcessingSnapshot]) {
         var next: [MeetingRecord] = []
         var nextCache: [String: MeetingRecord] = [:]
         for snapshot in snapshots {

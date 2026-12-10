@@ -17,6 +17,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import live_sidecar
 import json
@@ -2699,7 +2700,7 @@ def _refusal_line(live: pathlib.Path, holder: str) -> str:
     return f"пересборка этой встречи уже идёт ({holder}; замок {key}{note}) — выхожу"
 
 
-def running_elsewhere(live: pathlib.Path) -> int | None:
+def running_elsewhere(live: pathlib.Path, *, quiet: bool = False) -> int | None:
     """Pid живой пересборки этой же встречи, если она уже идёт.
 
     12.08: обновление приложения посреди разбора дало два прогона на одну
@@ -2740,7 +2741,8 @@ def running_elsewhere(live: pathlib.Path) -> int | None:
     except OSError as e:
         # том без flock (SMB/NFS/FUSE): работаем без защиты, но не молча —
         # иначе двойной прогон 12.08 вернулся бы незаметно (DS r2 по #455)
-        log(f"замок пересборки недоступен ({e}): защита от двойного прогона снята")
+        if not quiet:
+            log(f"замок пересборки недоступен ({e}): защита от двойного прогона снята")
         return None
     return None
 
@@ -2776,6 +2778,51 @@ def mark_running(live: pathlib.Path) -> pathlib.Path | None:
         return None
     _RUNNING_LOCKS.append(fh)   # держим открытым — замок живёт, пока жив процесс
     return f
+
+
+@contextlib.contextmanager
+def hold_meeting_lock(live: pathlib.Path, *, strict: bool = False):
+    """Удерживать по-встречный flock пересборки на время блока (№1209).
+
+    Использует тот же pid-файл, что `mark_running`/`running_elsewhere`, и не
+    удаляет его при выходе (см. `mark_running`). Бросает `RunningElsewhere`,
+    если встречу уже держит пересборка или другая операция.
+    При `strict=True` пробрасывает `OSError` вместо молчаливого вывода в stdout
+    и работы без замка (выходной круг №1209, Minor #1).
+    """
+    stamp = _lock_key(live)
+    if not stamp:
+        yield None
+        return
+    f = _pid_file(stamp)
+    fh = None
+    try:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        fh = f.open("a")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fh.close()
+            fh = None
+            raise RunningElsewhere("замок пересборки держит другой процесс") from None
+        fh.truncate(0)
+        fh.seek(0)
+        fh.write(str(os.getpid()))
+        fh.flush()
+    except OSError as e:
+        if fh is not None:
+            fh.close()
+            fh = None
+        if strict:
+            raise
+        log(f"отметка пересборки не взята ({e}): защита от двойного прогона снята")
+        yield None
+        return
+    try:
+        yield f
+    finally:
+        if fh is not None:
+            fh.close()
 
 
 def main():
@@ -2830,6 +2877,10 @@ def main():
         cfg = yaml.safe_load((_root() / "config" / "config.yaml").read_text(encoding="utf-8"))
         publish(status.processing, live, "rebuilding_transcript")
         try:
+            edited_before = human_edited_transcript(live, live_meta(live))
+        except OSError:
+            edited_before = None
+        try:
             with debrief_pipeline.capture_final(live) as final_proof:
                 outcome = rebuild(live, cfg)
         except Exception as e:  # noqa: BLE001 — граф важнее идеальной пересборки
@@ -2842,19 +2893,44 @@ def main():
                    if isinstance(outcome, RebuildSkipped) and not live_sidecar.machine_final(live)
                    else None)
         graph_refinement_args = ["--skip-legacy-debrief", "--refinement-refused"] if refine_attempted else []
-        if refine_attempted and refinement_error is None:
+        # Повторная пересборка правленной вручную стенограммы (например, после
+        # переименования спикеров в UI, №1209): `debrief_pipeline` намеренно
+        # отказывает в Stop-разборе на не-машинном финале (`canonical_final_unproven`).
+        # Пропускаем Stop-разбор ТОЛЬКО когда: это не Stop-handoff и не --refinement-unbound,
+        # .debrief-handoff.json отсутствует, .debrief-binding.json уже существует,
+        # rebuild() действительно отработал по ветке human_edited_transcript и файл
+        # не менялся гонкой за время rebuild() (выходной круг 2 №1209, C1 + I1).
+        human_unchanged = False
+        if edited_before is not None and isinstance(outcome, pathlib.Path) and final_proof["sha256"] is None:
             try:
-                parent_proof = debrief_pipeline.prepare_for_graph(
-                    live, cfg, handoff=handoff,
-                    final_sha=final_proof["sha256"] if isinstance(outcome, pathlib.Path) else None)
-                if parent_proof is None:
-                    graph_refinement_args = ["--skip-legacy-debrief", "--debrief-empty"]
-                else:
-                    graph_refinement_args = ["--skip-legacy-debrief", "--refine-before-archive",
-                                             parent_proof, "--debrief-parent-ack"]
-            except Exception as error:  # noqa: BLE001 — preserve the canonical rebuild and archive
-                refinement_error = f"Уточнение разбора не завершено: {type(error).__name__}: {error}"
-                log(refinement_error)
+                human_unchanged = live_sidecar.sha(live.read_text(encoding="utf-8")) == live_sidecar.sha(edited_before)
+            except (OSError, UnicodeDecodeError):
+                human_unchanged = False
+        human_rebuild_without_handoff = (
+            handoff is None
+            and "--refinement-unbound" not in sys.argv[2:]
+            and not debrief_pipeline.handoff_path(live).exists()
+            and debrief_pipeline.binding_path(live).exists()
+            and human_unchanged
+        )
+        if refine_attempted and refinement_error is None:
+            if human_rebuild_without_handoff:
+                graph_refinement_args = ["--skip-legacy-debrief", "--debrief-human-skip"]
+                log("стенограмма правлена вручную — уточнённый разбор (debrief-binding) "
+                    "пропущен; обновляю минутки, саммари и граф")
+            else:
+                try:
+                    parent_proof = debrief_pipeline.prepare_for_graph(
+                        live, cfg, handoff=handoff,
+                        final_sha=final_proof["sha256"] if isinstance(outcome, pathlib.Path) else None)
+                    if parent_proof is None:
+                        graph_refinement_args = ["--skip-legacy-debrief", "--debrief-empty"]
+                    else:
+                        graph_refinement_args = ["--skip-legacy-debrief", "--refine-before-archive",
+                                                 parent_proof, "--debrief-parent-ack"]
+                except Exception as error:  # noqa: BLE001 — preserve the canonical rebuild and archive
+                    refinement_error = f"Уточнение разбора не завершено: {type(error).__name__}: {error}"
+                    log(refinement_error)
         # Профиль мог выключить узлы графа (`sufler.graph: false`). Сам
         # graph_updater при этом всё равно нужен: архив встречи, копии в
         # vault и post_meeting_hook живут там же и от модели не зависят.
