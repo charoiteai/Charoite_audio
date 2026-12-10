@@ -52,7 +52,7 @@ enum AudioSampleMono {
     }
 
     enum DecodeResult: Equatable {
-        case pcm(samples: [Int16], sampleRate: Int, formatLabel: String)
+        case pcm(samples: [Int16], format: Format)
         case empty
         case unsupported(String)
     }
@@ -173,16 +173,19 @@ enum AudioSampleMono {
                 return .unsupported("отрицательный expectedFrames=\(expectedFrames)")
             }
         }
-        guard let (ptrs, frames) = resolveChannelPointers(
-            bufferList: bufferList,
-            format: format,
-            expectedFrames: expectedFrames
-        ) else {
-            return .unsupported("несогласованный AudioBufferList для \(format.label)")
+        return withUnsafeTemporaryAllocation(of: UnsafeRawPointer.self, capacity: format.channels) { ptrs in
+            guard let frames = resolveChannelPointers(
+                bufferList: bufferList,
+                format: format,
+                expectedFrames: expectedFrames,
+                into: ptrs
+            ) else {
+                return .unsupported("несогласованный AudioBufferList для \(format.label)")
+            }
+            if frames == 0 { return .empty }
+            let samples = mixToMono(ptrs: UnsafeBufferPointer(ptrs), frames: frames, format: format)
+            return .pcm(samples: samples, format: format)
         }
-        if frames == 0 { return .empty }
-        let samples = mixToMono(ptrs: ptrs, frames: frames, format: format)
-        return .pcm(samples: samples, sampleRate: format.sampleRate, formatLabel: format.label)
     }
 
     private static func resolveEncoding(
@@ -201,16 +204,17 @@ enum AudioSampleMono {
         }
     }
 
-    /// Разбирает указатели каналов и проверяет границы `mDataByteSize` против `expectedFrames`.
+    /// Заполняет `ptrs` указателями каналов и проверяет границы `mDataByteSize` против `expectedFrames`.
+    /// Возвращает `nil` при несогласованности раскладки, `mData == nil` или усечённом буфере.
     private static func resolveChannelPointers(
         bufferList: UnsafeMutableAudioBufferListPointer,
         format: Format,
-        expectedFrames: Int?
-    ) -> (ptrs: [UnsafeRawPointer], frames: Int)? {
+        expectedFrames: Int?,
+        into ptrs: UnsafeMutableBufferPointer<UnsafeRawPointer>
+    ) -> Int? {
         let channels = format.channels
         let bpf = format.bytesPerFrame
-        var ptrs: [UnsafeRawPointer] = []
-        ptrs.reserveCapacity(channels)
+        var written = 0
         let minAvail: Int
 
         if format.nonInterleaved || channels == 1 {
@@ -225,7 +229,8 @@ enum AudioSampleMono {
                     continue
                 }
                 guard let raw = buf.mData else { return nil }
-                ptrs.append(UnsafeRawPointer(raw))
+                ptrs.initializeElement(at: written, to: UnsafeRawPointer(raw))
+                written += 1
                 avail = min(avail, byteSize / bpf)
             }
             minAvail = avail == Int.max ? 0 : avail
@@ -242,22 +247,28 @@ enum AudioSampleMono {
                 let sampleBytes = format.encoding.bytesPerSample
                 let base = UnsafeRawPointer(raw)
                 for ch in 0..<channels {
-                    ptrs.append(base.advanced(by: ch * sampleBytes))
+                    ptrs.initializeElement(at: ch, to: base.advanced(by: ch * sampleBytes))
                 }
+                written = channels
             }
         }
 
         if let expectedFrames {
-            guard minAvail >= expectedFrames, ptrs.count == channels else { return nil }
-            return (ptrs, expectedFrames)
+            guard minAvail >= expectedFrames, written == channels else { return nil }
+            return expectedFrames
         }
-        if minAvail == 0 { return ([], 0) }
-        guard ptrs.count == channels else { return nil }
-        return (ptrs, minAvail)
+        if minAvail == 0 { return 0 }
+        guard written == channels else { return nil }
+        return minAvail
     }
 
     private static func describe(_ desc: AudioStreamBasicDescription) -> String {
-        let rateStr = desc.mSampleRate.isFinite ? "\(Int(desc.mSampleRate.rounded()))" : "\(desc.mSampleRate)"
+        let rateStr: String
+        if desc.mSampleRate.isFinite, let intRate = Int(exactly: desc.mSampleRate.rounded()) {
+            rateStr = String(intRate)
+        } else {
+            rateStr = "\(desc.mSampleRate)"
+        }
         return String(
             format: "fmt=0x%x sr=%@ flags=0x%x bits=%u bpf=%u bpp=%u fpp=%u ch=%u",
             desc.mFormatID, rateStr, desc.mFormatFlags, desc.mBitsPerChannel,
@@ -270,7 +281,7 @@ enum AudioSampleMono {
 
 extension AudioSampleMono {
 
-    private static func mixToMono(ptrs: [UnsafeRawPointer], frames: Int, format: Format) -> [Int16] {
+    private static func mixToMono(ptrs: UnsafeBufferPointer<UnsafeRawPointer>, frames: Int, format: Format) -> [Int16] {
         var out = [Int16](repeating: 0, count: frames)
         switch format.encoding {
         case .float32:
@@ -279,15 +290,17 @@ extension AudioSampleMono {
             mixInt16(ptrs: ptrs, frames: frames, format: format, into: &out)
         case .int24Packed:
             mixInt24Packed(ptrs: ptrs, frames: frames, format: format, into: &out)
-        case .int24In32(let alignedHigh):
-            mixInt24In32(ptrs: ptrs, frames: frames, format: format, alignedHigh: alignedHigh, into: &out)
-        case .int32:
+        case .int24In32(alignedHigh: true), .int32:
             mixInt32(ptrs: ptrs, frames: frames, format: format, into: &out)
+        case .int24In32(alignedHigh: false):
+            mixInt24In32Low(ptrs: ptrs, frames: frames, format: format, into: &out)
         }
         return out
     }
 
-    private static func mixFloat32(ptrs: [UnsafeRawPointer], frames: Int, format: Format, into out: inout [Int16]) {
+    private static func mixFloat32(
+        ptrs: UnsafeBufferPointer<UnsafeRawPointer>, frames: Int, format: Format, into out: inout [Int16]
+    ) {
         let channels = format.channels
         let stride = format.bytesPerFrame
         let invChannels = 1.0 / Double(channels)
@@ -303,7 +316,9 @@ extension AudioSampleMono {
         }
     }
 
-    private static func mixInt16(ptrs: [UnsafeRawPointer], frames: Int, format: Format, into out: inout [Int16]) {
+    private static func mixInt16(
+        ptrs: UnsafeBufferPointer<UnsafeRawPointer>, frames: Int, format: Format, into out: inout [Int16]
+    ) {
         let channels = format.channels
         let stride = format.bytesPerFrame
         if channels == 1 {
@@ -322,7 +337,9 @@ extension AudioSampleMono {
         }
     }
 
-    private static func mixInt24Packed(ptrs: [UnsafeRawPointer], frames: Int, format: Format, into out: inout [Int16]) {
+    private static func mixInt24Packed(
+        ptrs: UnsafeBufferPointer<UnsafeRawPointer>, frames: Int, format: Format, into out: inout [Int16]
+    ) {
         let channels = format.channels
         let stride = format.bytesPerFrame
         let ch64 = Int64(channels)
@@ -341,35 +358,26 @@ extension AudioSampleMono {
         }
     }
 
-    private static func mixInt24In32(
-        ptrs: [UnsafeRawPointer], frames: Int, format: Format, alignedHigh: Bool, into out: inout [Int16]
+    private static func mixInt24In32Low(
+        ptrs: UnsafeBufferPointer<UnsafeRawPointer>, frames: Int, format: Format, into out: inout [Int16]
     ) {
         let channels = format.channels
         let stride = format.bytesPerFrame
         let ch64 = Int64(channels)
-        if alignedHigh {
-            for i in 0..<frames {
-                let off = i * stride
-                var sum: Int64 = 0
-                for ch in 0..<channels {
-                    sum += Int64(ptrs[ch].loadUnaligned(fromByteOffset: off, as: Int32.self))
-                }
-                out[i] = Int16(clamping: (sum / ch64) >> 16)
+        for i in 0..<frames {
+            let off = i * stride
+            var sum: Int64 = 0
+            for ch in 0..<channels {
+                let raw = ptrs[ch].loadUnaligned(fromByteOffset: off, as: UInt32.self)
+                sum += Int64(Int32(bitPattern: raw << 8) >> 8)
             }
-        } else {
-            for i in 0..<frames {
-                let off = i * stride
-                var sum: Int64 = 0
-                for ch in 0..<channels {
-                    let raw = ptrs[ch].loadUnaligned(fromByteOffset: off, as: UInt32.self)
-                    sum += Int64(Int32(bitPattern: raw << 8) >> 8)
-                }
-                out[i] = Int16(clamping: (sum / ch64) >> 8)
-            }
+            out[i] = Int16(clamping: (sum / ch64) >> 8)
         }
     }
 
-    private static func mixInt32(ptrs: [UnsafeRawPointer], frames: Int, format: Format, into out: inout [Int16]) {
+    private static func mixInt32(
+        ptrs: UnsafeBufferPointer<UnsafeRawPointer>, frames: Int, format: Format, into out: inout [Int16]
+    ) {
         let channels = format.channels
         let stride = format.bytesPerFrame
         let ch64 = Int64(channels)

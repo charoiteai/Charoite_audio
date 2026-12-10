@@ -782,13 +782,11 @@ final class SystemAudioCapture: NSObject {
             let lines = state.withLock { st -> [String] in
                 guard !st.closed, !st.tombstones.contains(sid) else { return [] }
                 let pcm: [Int16]
-                let rate: Int
-                let formatLabel: String
+                let format: AudioSampleMono.Format
                 switch decoded {
-                case .pcm(let samples, let sampleRate, let label):
+                case .pcm(let samples, let parsedFormat):
                     pcm = samples
-                    rate = sampleRate
-                    formatLabel = label
+                    format = parsedFormat
                 case .empty:
                     return []
                 case .unsupported(let reason):
@@ -798,6 +796,7 @@ final class SystemAudioCapture: NSObject {
                     }
                     return []
                 }
+                let rate = format.sampleRate
                 if channel == .mic {
                     if st.micSampleRate == 0 { st.micSampleRate = rate }
                     if st.micRateByStream[sid] == nil {
@@ -820,7 +819,7 @@ final class SystemAudioCapture: NSObject {
                         ?? (stream.synchronizationClock == nil ? "часов потока нет, буферы без оси"
                                                                : "время буфера невалидно")
                     lines.append("\(Self.axisLogMark): \(channel.rawValue) — первый буфер потока, "
-                                 + "\(rate) Гц (\(formatLabel)), \(lag)")
+                                 + "\(rate) Гц (\(format.label)), \(lag)")
                 }
                 return lines + place(pcm, rate: rate, host: host, channel: channel,
                                      stream: sid, in: &st)

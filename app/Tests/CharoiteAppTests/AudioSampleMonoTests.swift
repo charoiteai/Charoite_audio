@@ -94,6 +94,22 @@ final class AudioSampleMonoTests: XCTestCase {
         values.withUnsafeBytes { Array($0) }
     }
 
+    private func assertPCM(
+        _ result: AudioSampleMono.DecodeResult,
+        samples expected: [Int16],
+        sampleRate: Int,
+        label: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        guard case .pcm(let got, let fmt) = result else {
+            return XCTFail("ожидался .pcm, получили \(result)", file: file, line: line)
+        }
+        XCTAssertEqual(got, expected, file: file, line: line)
+        XCTAssertEqual(fmt.sampleRate, sampleRate, file: file, line: line)
+        XCTAssertEqual(fmt.label, label, file: file, line: line)
+    }
+
     private func makeInterleavedCMSampleBuffer(
         bytes: [UInt8],
         asbd: AudioStreamBasicDescription,
@@ -246,14 +262,19 @@ final class AudioSampleMonoTests: XCTestCase {
             numSamples: framesPerBuf)
 
         let result = AudioSampleMono.decode(sb)
-        XCTAssertEqual(result, .pcm(samples: input, sampleRate: 16_000, formatLabel: "s16 1к"))
+        guard case .pcm(let samples, let fmt) = result else {
+            return XCTFail("ожидался .pcm, получили \(result)")
+        }
+        XCTAssertEqual(samples, input)
+        XCTAssertEqual(fmt.sampleRate, 16_000)
+        XCTAssertEqual(fmt.label, "s16 1к")
 
         // Связка с ChannelAxis: 50 буферов подряд по 220 мс → 0 дыр и 0 нулей.
         var axis = ChannelAxis(rate: 16_000)
         for idx in 0..<50 {
             let host = 100.0 + Double(idx * framesPerBuf) / 16_000.0
             XCTAssertEqual(axis.plan(host: host, epoch: 100.0), .write)
-            guard case .pcm(let decoded, _, _) = AudioSampleMono.decode(sb) else {
+            guard case .pcm(let decoded, _) = AudioSampleMono.decode(sb) else {
                 return XCTFail("ожидался .pcm")
             }
             axis.didWrite(decoded.count)
@@ -276,9 +297,9 @@ final class AudioSampleMonoTests: XCTestCase {
             channels: 2,
             bitsPerChannel: 16,
             bytesPerFrame: 4)
-        XCTAssertEqual(
+        assertPCM(
             decodeSingleBuffer(bytes: rawBytes(interleaved), numberChannels: 2, asbd: ilvASBD),
-            .pcm(samples: expected, sampleRate: 48_000, formatLabel: "s16 2к ilv"))
+            samples: expected, sampleRate: 48_000, label: "s16 2к ilv")
 
         let niASBD = makeASBD(
             sampleRate: 48_000,
@@ -286,9 +307,9 @@ final class AudioSampleMonoTests: XCTestCase {
             channels: 2,
             bitsPerChannel: 16,
             bytesPerFrame: 2)
-        XCTAssertEqual(
+        assertPCM(
             decodePlanarBuffers(channelBytes: [rawBytes(left), rawBytes(right)], asbd: niASBD),
-            .pcm(samples: expected, sampleRate: 48_000, formatLabel: "s16 2к ni"))
+            samples: expected, sampleRate: 48_000, label: "s16 2к ni")
     }
 
     // MARK: - Float32 (SCK системный звук и встроенный микрофон)
@@ -308,9 +329,7 @@ final class AudioSampleMonoTests: XCTestCase {
             numSamples: left.count)
 
         let expected: [Int16] = [0, 32_767, -32_767, 32_767, -32_767, 0, 0, 0, 0]
-        XCTAssertEqual(
-            AudioSampleMono.decode(sb),
-            .pcm(samples: expected, sampleRate: 48_000, formatLabel: "f32 2к ni"))
+        assertPCM(AudioSampleMono.decode(sb), samples: expected, sampleRate: 48_000, label: "f32 2к ni")
     }
 
     func testFloat32InterleavedStereo() {
@@ -322,9 +341,9 @@ final class AudioSampleMonoTests: XCTestCase {
             bytesPerFrame: 8)
         let interleaved: [Float] = [0.5, 0.5, -0.5, -0.5, 1.0, 0.0]
         let expected: [Int16] = [16_383, -16_383, 16_383]
-        XCTAssertEqual(
+        assertPCM(
             decodeSingleBuffer(bytes: rawBytes(interleaved), numberChannels: 2, asbd: asbd),
-            .pcm(samples: expected, sampleRate: 16_000, formatLabel: "f32 2к ilv"))
+            samples: expected, sampleRate: 16_000, label: "f32 2к ilv")
     }
 
     // MARK: - Int32
@@ -346,9 +365,7 @@ final class AudioSampleMonoTests: XCTestCase {
             bytes: rawBytes(interleaved),
             asbd: ilvASBD,
             numSamples: left.count)
-        XCTAssertEqual(
-            AudioSampleMono.decode(sb),
-            .pcm(samples: expected, sampleRate: 48_000, formatLabel: "s32 2к ilv"))
+        assertPCM(AudioSampleMono.decode(sb), samples: expected, sampleRate: 48_000, label: "s32 2к ilv")
 
         let niASBD = makeASBD(
             sampleRate: 48_000,
@@ -356,9 +373,9 @@ final class AudioSampleMonoTests: XCTestCase {
             channels: 2,
             bitsPerChannel: 32,
             bytesPerFrame: 4)
-        XCTAssertEqual(
+        assertPCM(
             decodePlanarBuffers(channelBytes: [rawBytes(left), rawBytes(right)], asbd: niASBD),
-            .pcm(samples: expected, sampleRate: 48_000, formatLabel: "s32 2к ni"))
+            samples: expected, sampleRate: 48_000, label: "s32 2к ni")
     }
 
     // MARK: - Int24 (packed 3 Б и 24-in-32 high/low aligned)
@@ -385,9 +402,9 @@ final class AudioSampleMonoTests: XCTestCase {
             channels: 2,
             bitsPerChannel: 24,
             bytesPerFrame: 3)
-        XCTAssertEqual(
+        assertPCM(
             decodePlanarBuffers(channelBytes: [ch0, ch1], asbd: niASBD),
-            .pcm(samples: expected, sampleRate: 48_000, formatLabel: "s24p 2к ni"))
+            samples: expected, sampleRate: 48_000, label: "s24p 2к ni")
 
         var ilv: [UInt8] = []
         for frame in 0..<4 {
@@ -401,9 +418,9 @@ final class AudioSampleMonoTests: XCTestCase {
             channels: 2,
             bitsPerChannel: 24,
             bytesPerFrame: 6)
-        XCTAssertEqual(
+        assertPCM(
             decodeSingleBuffer(bytes: ilv, numberChannels: 2, asbd: ilvASBD),
-            .pcm(samples: expected, sampleRate: 48_000, formatLabel: "s24p 2к ilv"))
+            samples: expected, sampleRate: 48_000, label: "s24p 2к ilv")
     }
 
     func testInt24In32HighAndLowAligned() {
@@ -414,9 +431,9 @@ final class AudioSampleMonoTests: XCTestCase {
             channels: 1,
             bitsPerChannel: 24,
             bytesPerFrame: 4)
-        XCTAssertEqual(
+        assertPCM(
             decodeSingleBuffer(bytes: rawBytes(highVals), numberChannels: 1, asbd: highASBD),
-            .pcm(samples: [32_767, -32_768, 16_384, 0], sampleRate: 48_000, formatLabel: "s24h 1к"))
+            samples: [32_767, -32_768, 16_384, 0], sampleRate: 48_000, label: "s24h 1к")
 
         // Low-aligned: значимые 24 бита в [23:0], старший байт может быть 0x00 или sign-extended 0xFF
         let lowVals: [UInt32] = [0x007F_FFFF, 0x0080_0000, 0xFF80_0000, 0x0020_0000]
@@ -426,9 +443,9 @@ final class AudioSampleMonoTests: XCTestCase {
             channels: 1,
             bitsPerChannel: 24,
             bytesPerFrame: 4)
-        XCTAssertEqual(
+        assertPCM(
             decodeSingleBuffer(bytes: rawBytes(lowVals), numberChannels: 1, asbd: lowASBD),
-            .pcm(samples: [32_767, -32_768, -32_768, 8_192], sampleRate: 48_000, formatLabel: "s24l 1к"))
+            samples: [32_767, -32_768, -32_768, 8_192], sampleRate: 48_000, label: "s24l 1к")
     }
 
     // MARK: - Невыровненные буферы, пустые и усечённые буферы
@@ -440,9 +457,9 @@ final class AudioSampleMonoTests: XCTestCase {
             bitsPerChannel: 16,
             bytesPerFrame: 2)
         let samples16: [Int16] = [100, -200, 300]
-        XCTAssertEqual(
+        assertPCM(
             decodeSingleBuffer(bytes: rawBytes(samples16), numberChannels: 1, asbd: asbd16, misalignOffset: 1),
-            .pcm(samples: samples16, sampleRate: 16_000, formatLabel: "s16 1к"))
+            samples: samples16, sampleRate: 16_000, label: "s16 1к")
 
         let asbd32 = makeASBD(
             flags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
@@ -450,9 +467,9 @@ final class AudioSampleMonoTests: XCTestCase {
             bitsPerChannel: 32,
             bytesPerFrame: 4)
         let samplesF: [Float] = [0.5, -0.5]
-        XCTAssertEqual(
+        assertPCM(
             decodeSingleBuffer(bytes: rawBytes(samplesF), numberChannels: 1, asbd: asbd32, misalignOffset: 1),
-            .pcm(samples: [16_383, -16_383], sampleRate: 16_000, formatLabel: "f32 1к"))
+            samples: [16_383, -16_383], sampleRate: 16_000, label: "f32 1к")
     }
 
     func testZeroNumSamplesReturnsEmptyEvenWithNonZeroByteSize() throws {
@@ -533,6 +550,22 @@ final class AudioSampleMonoTests: XCTestCase {
                 sampleRate: .infinity,
                 flags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
                 channels: 1, bitsPerChannel: 32, bytesPerFrame: 4)),
+            ("rate=1e20", makeASBD(
+                sampleRate: 1e20,
+                flags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+                channels: 1, bitsPerChannel: 32, bytesPerFrame: 4)),
+            ("rate=-1e20", makeASBD(
+                sampleRate: -1e20,
+                flags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+                channels: 1, bitsPerChannel: 32, bytesPerFrame: 4)),
+            ("rate=greatestFiniteMagnitude", makeASBD(
+                sampleRate: .greatestFiniteMagnitude,
+                flags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+                channels: 1, bitsPerChannel: 32, bytesPerFrame: 4)),
+            ("nonLPCM+rate=1e20", makeASBD(
+                sampleRate: 1e20,
+                formatID: kAudioFormatMPEG4AAC,
+                flags: 0, channels: 1, bitsPerChannel: 16, bytesPerFrame: 2)),
             ("channels=0", makeASBD(
                 flags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
                 channels: 0, bitsPerChannel: 32, bytesPerFrame: 4)),
