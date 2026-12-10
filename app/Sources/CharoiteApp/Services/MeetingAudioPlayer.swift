@@ -106,7 +106,8 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
 
     func seek(by delta: TimeInterval) {
         guard let player else { return }
-        let next = min(max(0, player.currentTime + delta), max(0, duration))
+        let base = player.isPlaying ? player.currentTime : currentTime
+        let next = min(max(0, base + delta), max(0, duration))
         player.currentTime = next
         currentTime = next
     }
@@ -124,7 +125,7 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
     func switchTrack(to track: MeetingAudioTrack) {
         guard activeTrack != track, tracks?.url(for: track) != nil else { return }
         let wasPlaying = isPlaying
-        let savedTime = player?.currentTime ?? currentTime
+        let savedTime = wasPlaying ? (player?.currentTime ?? currentTime) : currentTime
         guard prepareTrack(track) else { return }
         let clamped = min(max(0, savedTime), max(0, duration))
         player?.currentTime = clamped
@@ -165,6 +166,7 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
         } catch {
             duration = 0
             currentTime = 0
+            activeCueLabel = nil
             activeCuePartIndex = nil
             errorMessage = L.t(
                 "Не удалось открыть аудиозапись: \(error.localizedDescription)",

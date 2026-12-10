@@ -194,14 +194,15 @@ enum MeetingAudioResolver {
             return nil
         }
         var candidates: Set<String> = []
-        for name in items {
-            guard name.hasPrefix(minutePrefix),
-                  name.hasSuffix("_blackhole.wav") || name.hasSuffix("_mic.wav") else { continue }
-            let base = name.hasSuffix("_blackhole.wav")
-                ? String(name.dropLast("_blackhole.wav".count))
-                : String(name.dropLast("_mic.wav".count))
-            if matches(exactStampRegex, base) {
-                candidates.insert(base)
+        for name in items where name.hasPrefix(minutePrefix) {
+            for suffix in ["_blackhole.wav", "_mic.wav", "_blackhole.pcm", "_mic.pcm"] {
+                if name.hasSuffix(suffix) {
+                    let base = String(name.dropLast(suffix.count))
+                    if matches(exactStampRegex, base) { candidates.insert(base) }
+                } else if let range = name.range(of: "\(suffix).part") {
+                    let base = String(name[..<range.lowerBound])
+                    if matches(exactStampRegex, base) { candidates.insert(base) }
+                }
             }
         }
         guard candidates.count == 1, let only = candidates.first else { return nil }
@@ -248,7 +249,7 @@ enum MeetingAudioResolver {
         let currentStd = currentTranscript.standardizedFileURL
         let currentSidecarStd = sidecarURL(for: currentTranscript).standardizedFileURL
         guard let entries = try? FileManager.default.contentsOfDirectory(atPath: tdir.path) else {
-            return false
+            return true
         }
         for name in entries {
             let url = tdir.appendingPathComponent(name)
@@ -301,7 +302,7 @@ enum MeetingAudioResolver {
               let data = try? Data(contentsOf: sidecar), data.count <= 262_144,
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let raw = obj["stamp"] as? String else { return nil }
-        return matches(exactStampRegex, raw) ? raw : nil
+        return matches(exactStampRegex, raw) && parseStampSecondsOfDay(raw) != nil ? raw : nil
     }
 
     private static func exactStampPrefix(of text: String) -> String? {
