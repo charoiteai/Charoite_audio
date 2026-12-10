@@ -677,6 +677,8 @@ final class SystemAudioCapture: NSObject {
             var ledger: [AxisChannel: Ledger] = [:]
             /// Потоки, чей первый буфер канала уже записан в журнал.
             var greeted: Set<String> = []
+            /// Потоки, для которых первый отказ декодера канала уже записан в журнал.
+            var decodeFailLogged: Set<String> = []
             /// Поток, чьи буферы последними легли в канал.
             var axisStream: [AxisChannel: ObjectIdentifier] = [:]
             /// Каналы, чей поток отпущен: первый буфер следующего — от себя.
@@ -743,6 +745,7 @@ final class SystemAudioCapture: NSObject {
                         st.pendingRestart.insert(ch)
                     }
                     st.greeted.remove("\(id.hashValue)-\(ch.rawValue)")
+                    st.decodeFailLogged.remove("\(id.hashValue)-\(ch.rawValue)")
                 }
             }
         }
@@ -773,21 +776,32 @@ final class SystemAudioCapture: NSObject {
             default: return
             }
             let sid = ObjectIdentifier(stream)      // в замок — идентификатор, не поток
-            let rate = sb.formatDescription?.audioStreamBasicDescription?.mSampleRate
             let host = Self.hostSeconds(of: sb, clock: stream.synchronizationClock)
             let arrived = CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()))
-            let pcm = mono(from: sb)
+            let decoded = AudioSampleMono.decode(sb)
             let lines = state.withLock { st -> [String] in
                 guard !st.closed, !st.tombstones.contains(sid) else { return [] }
-                if channel == .mic {
-                    if st.micSampleRate == 0, let rate { st.micSampleRate = Int(rate) }
-                    if let rate, st.micRateByStream[sid] == nil {
-                        st.micRateByStream[sid] = Int(rate)
-                    }
-                }
-                guard let pcm, let rate else {
-                    st.ledger[channel, default: Ledger()].undecoded += 1
+                let pcm: [Int16]
+                let format: AudioSampleMono.Format
+                switch decoded {
+                case .pcm(let samples, let parsedFormat):
+                    pcm = samples
+                    format = parsedFormat
+                case .empty:
                     return []
+                case .unsupported(let reason):
+                    st.ledger[channel, default: Ledger()].undecoded += 1
+                    if st.decodeFailLogged.insert("\(sid.hashValue)-\(channel.rawValue)").inserted {
+                        return ["\(Self.axisLogMark): \(channel.rawValue) — буфер не разобран (\(reason))"]
+                    }
+                    return []
+                }
+                let rate = format.sampleRate
+                if channel == .mic {
+                    if st.micSampleRate == 0 { st.micSampleRate = rate }
+                    if st.micRateByStream[sid] == nil {
+                        st.micRateByStream[sid] = rate
+                    }
                 }
                 // Живость — на приходе звука, как до №655: отказ диска не делает
                 // здоровый поток мёртвым для старта и перезапуска (выход 1, Haiku C1).
@@ -805,9 +819,9 @@ final class SystemAudioCapture: NSObject {
                         ?? (stream.synchronizationClock == nil ? "часов потока нет, буферы без оси"
                                                                : "время буфера невалидно")
                     lines.append("\(Self.axisLogMark): \(channel.rawValue) — первый буфер потока, "
-                                 + "\(Int(rate)) Гц, \(lag)")
+                                 + "\(rate) Гц (\(format.label)), \(lag)")
                 }
-                return lines + place(pcm, rate: Int(rate), host: host, channel: channel,
+                return lines + place(pcm, rate: rate, host: host, channel: channel,
                                      stream: sid, in: &st)
             }
             for line in lines { SystemAudioCapture.captureLog(line) }
@@ -924,34 +938,6 @@ final class SystemAudioCapture: NSObject {
         func stream(_ stream: SCStream, didStopWithError error: Error) {
             NSLog("[SystemAudioCapture] поток остановлен: %@", error.localizedDescription)
             onStop(ObjectIdentifier(stream), error)
-        }
-
-        /// float32-кадры любого числа каналов → моно s16le.
-        ///
-        /// Сводим здесь, а не в демоне: конвейер всё равно работает в моно,
-        /// а по файлу так едет вдвое меньше данных.
-        private func mono(from sb: CMSampleBuffer) -> [Int16]? {
-            try? sb.withAudioBufferList { list, _ -> [Int16]? in
-                guard let desc = sb.formatDescription?.audioStreamBasicDescription,
-                      let format = AVAudioFormat(standardFormatWithSampleRate: desc.mSampleRate,
-                                                 channels: desc.mChannelsPerFrame),
-                      let buf = AVAudioPCMBuffer(pcmFormat: format,
-                                                 bufferListNoCopy: list.unsafePointer),
-                      let data = buf.floatChannelData
-                else { return nil }
-                let frames = Int(buf.frameLength)
-                let channels = Int(buf.format.channelCount)
-                guard frames > 0, channels > 0 else { return nil }
-                var out = [Int16](repeating: 0, count: frames)
-                for i in 0..<frames {
-                    var sum: Float = 0
-                    for ch in 0..<channels { sum += data[ch][i] }
-                    let v = sum / Float(channels)
-                    // isFinite обязателен: Int16(NaN) — краш аудио-нити.
-                    out[i] = Int16((v.isFinite ? max(-1, min(1, v)) : 0) * 32767)
-                }
-                return out
-            }
         }
 
         /// Вызывать только под `state`: так запись и `close()` не пересекаются.
