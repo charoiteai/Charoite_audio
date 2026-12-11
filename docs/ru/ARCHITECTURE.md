@@ -19,7 +19,7 @@
 
 Один процесс крутит потоки вокруг общего защищённого замком `Transcript` (`src/transcript.py`; рантайм-модули не импортируют `src/main.py`): цикл STT, быстрый триггер вопросов, мгновенные ответы, автоподсказки, со-мышление (тезисы), нить встречи, живые минутки, распознавание имён, разметка диалога, живой контекст из архива, автостоп, опциональный облачный цикл и heartbeat.
 
-- **Протокол:** события NDJSON идут в stdout (`transcript`, `thesis`, `hint`, `status`, …); команды приходят в stdin (`hint`, `ask <вопрос>`, `expand [тема]`, `cloud`, `summary`, `set hints|theses|cloud on|off [quiet]`, `stop`). Второй экземпляр блокируется через `flock` (`logs/daemon.lock`).
+- **Протокол:** события NDJSON идут в stdout (`transcript`, `thesis`, `hint`, `status`, …); команды приходят в stdin (`hint`, `ask <вопрос>`, `expand [тема]`, `mark [заметка]`, `cloud`, `summary`, `set hints|theses|cloud on|off [quiet]`, `stop`). Ручные метки момента (`mark` / `⌘⇧M`) пишутся строками `🔖` в заметки без изменения хеша речи и попадают в минутки и Разбор. Второй экземпляр блокируется через `flock` (`logs/daemon.lock`).
 - **Ошибки отдельно от контента:** статусы демона несут флаг `"error": true` при сбое; ошибка модели никогда не затирает последнюю удачную подсказку на экране.
 - **Экспериментальная хронологическая лента (opt-in):** при `sufler.live_feed: true` работают `grounded_feed.semantic.SemanticActor` и `grounded_feed.local_runner.LocalFeedRunner` строго под `LocalLoopbackAuthority` (ноль облачного трафика). Принятая речь, утверждения, открытые вопросы и курсор живут в одном неизменяемом состоянии, а на Стопе сохраняется `<transcript>.grounded.json`. См. [live-feed.md](../live-feed.md).
 

@@ -942,8 +942,15 @@ def _handle_mark_command(raw: str, tr, channel_sink, emit, *, render_thread=None
     raw_mark = stripped[5:].strip() if len(stripped) > 4 else ""
     ctx = "" if raw_mark else tr.last()
     mark_line = meeting_source.format_bookmark(raw_mark, context=ctx)
-    tr.note(mark_line)
-    channel_sink(mark_line)
+    try:
+        tr.note(mark_line)
+    except OSError as exc:
+        emit({"type": "status", "text": f"⚠️ Не удалось сохранить метку ({type(exc).__name__})", "error": True})
+        return ""
+    try:
+        channel_sink(mark_line)
+    except ValueError:
+        pass
     if render_thread is not None:
         emit({"type": "thread", "text": render_thread()})
     emit({"type": "status", "text": mark_line})

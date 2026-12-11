@@ -43,6 +43,7 @@ import transcript
 BOOKMARK_MARK = "🔖"
 BOOKMARK_MAX_CHARS = 240
 BOOKMARK_CONTEXT_CHARS = 120
+BOOKMARK_MAX_BYTES = 480
 _BOOKMARK_LINE_RE = re.compile(r"^(?:>\s*)?(?:\d{1,2}:\d{2}\s+)?" + re.escape(BOOKMARK_MARK))
 
 
@@ -51,25 +52,39 @@ def is_bookmark_line(line: str) -> bool:
     return bool(_BOOKMARK_LINE_RE.match(str(line or "").strip()))
 
 
+def _clamp_utf8(text: str, max_bytes: int) -> str:
+    """Усечь строку по целым символам так, чтобы её UTF-8 не превышал `max_bytes`."""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore").rstrip()
+
+
 def format_bookmark(note: str = "", *, context: str = "") -> str:
     """Собрать строку ручной метки момента для `Transcript.note` (№1244).
 
-    Переводы строк, NUL и локальные пути машины вычищаются в одном месте до
-    рассылки в стенограмму, нить и статус; без текста пользователя метка
-    подхватывает короткий хвост последней реплики, если он есть."""
-    clean = " ".join(str(note or "").replace("\0", "").split())[:BOOKMARK_MAX_CHARS].strip()
-    if clean:
-        raw = f"{BOOKMARK_MARK} {clean}"
+    Скраб локальных путей выполняется ДО усечения (чтобы обрезка не оставила
+    разорванный фрагмент пути), а итоговая строка ограничивается по UTF-8 байтам
+    под потолок `ChannelEvent` (512 байт)."""
+    raw_note = " ".join(str(note or "").replace("\0", "").split())
+    if raw_note:
+        scrubbed_note, _n = privacy.scrub_local_paths(raw_note)
+        clean = scrubbed_note[:BOOKMARK_MAX_CHARS].strip()
+        raw = f"{BOOKMARK_MARK} {clean}" if clean else f"{BOOKMARK_MARK} Отмеченный момент"
     else:
-        ctx = " ".join(str(context or "").replace("\0", "").split())
-        if ctx:
+        raw_ctx = " ".join(str(context or "").replace("\0", "").split())
+        if raw_ctx:
+            scrubbed_ctx, _n = privacy.scrub_local_paths(raw_ctx)
+            ctx = scrubbed_ctx
             if len(ctx) > BOOKMARK_CONTEXT_CHARS:
                 ctx = "…" + ctx[-(BOOKMARK_CONTEXT_CHARS - 1):].lstrip()
             raw = f"{BOOKMARK_MARK} Отмеченный момент: «{ctx}»"
         else:
             raw = f"{BOOKMARK_MARK} Отмеченный момент"
-    scrubbed, _n = privacy.scrub_local_paths(raw)
-    return scrubbed
+    clamped = _clamp_utf8(raw, BOOKMARK_MAX_BYTES)
+    if raw_note == "" and raw.endswith("»") and not clamped.endswith("»"):
+        clamped = _clamp_utf8(clamped, BOOKMARK_MAX_BYTES - len("»".encode("utf-8"))) + "»"
+    return clamped
 
 
 def bookmarks_of_notes(notes: Iterable[str]) -> tuple[str, ...]:
@@ -117,6 +132,20 @@ class MeetingSource:
         (Critical GLM / Important DS выходного круга по №317)."""
         stored = live_sidecar.valid_sha(stored)
         return stored is not None and stored == self.sha()
+
+    def bookmarks_sha(self) -> str | None:
+        """Отпечаток ручных меток владельца (None без меток — совместимо со старыми сайдкарами)."""
+        if not self.bookmarks:
+            return None
+        return live_sidecar.sha("\n".join(self.bookmarks))
+
+    def bookmarks_match(self, stored) -> bool:
+        """Совпадает ли набор ручных меток с `minutes_bookmarks_sha256` в сайдкаре."""
+        cur = self.bookmarks_sha()
+        stored_sha = live_sidecar.valid_sha(stored)
+        if cur is None:
+            return stored_sha is None
+        return stored_sha == cur
 
 
 def of(live: pathlib.Path, text: str) -> MeetingSource:

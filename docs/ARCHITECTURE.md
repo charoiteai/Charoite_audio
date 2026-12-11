@@ -19,7 +19,7 @@ Everything runs on your machine by default; local LLM and embedding calls go to 
 
 One process runs thread loops around a shared locked `Transcript` (`src/transcript.py`; runtime modules never import `src/main.py`): STT loop, fast question trigger, instant answers, auto-hints, co-thinking (theses), meeting thread, live minutes, name resolution, dialogue markup, live archive context, autostop, optional cloud loop and heartbeat.
 
-- **Protocol:** NDJSON events stream to stdout (`transcript`, `thesis`, `hint`, `status`, …); commands arrive on stdin (`hint`, `ask <question>`, `expand [topic]`, `cloud`, `summary`, `set hints|theses|cloud on|off [quiet]`, `stop`). A second instance is blocked via `flock` (`logs/daemon.lock`).
+- **Protocol:** NDJSON events stream to stdout (`transcript`, `thesis`, `hint`, `status`, …); commands arrive on stdin (`hint`, `ask <question>`, `expand [topic]`, `mark [note]`, `cloud`, `summary`, `set hints|theses|cloud on|off [quiet]`, `stop`). Manual bookmarks (`mark` / `⌘⇧M`) append `🔖` notes without changing speech hashes and surface in minutes and debrief. A second instance is blocked via `flock` (`logs/daemon.lock`).
 - **Errors vs. content:** Daemon statuses carry `"error": true` on failure; a model error never overwrites the last good hint on screen.
 - **Grounded live feed (opt-in):** With `sufler.live_feed: true`, `grounded_feed.semantic.SemanticActor` and `grounded_feed.local_runner.LocalFeedRunner` run strictly under `LocalLoopbackAuthority` (zero cloud egress). Accepted speech, narrative claims, open questions, cursor and displayed entries live in one immutable state, with verified Stop export (`<transcript>.grounded.json`). See [live-feed.md](live-feed.md).
 

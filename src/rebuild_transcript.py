@@ -1556,7 +1556,8 @@ def rebuild(live: pathlib.Path, cfg: dict) -> pathlib.Path | RebuildSkipped | No
     if edited is not None:
         # тем же источником (речь + оговорка), что писатель паспорта: сравнение
         # с голой речью после появления оговорки не совпадало никогда (№317)
-        if meeting_source.of(live, edited).matches((meta or {}).get("minutes_source_sha256")):
+        if (meeting_source.of(live, edited).matches((meta or {}).get("minutes_source_sha256"))
+                and meeting_source.of(live, edited).bookmarks_match((meta or {}).get("minutes_bookmarks_sha256"))):
             log("стенограмма правлена руками, минутки уже собраны по этому тексту — "
                 "ничего не меняю")
             return live
@@ -2267,6 +2268,10 @@ def record_minutes_passport(live: pathlib.Path, mpath: pathlib.Path, outcome: st
             log("⚠️ минутки пересобраны, а признак их нумерации не записан — "
                 "следующая пересборка может перештамповать их именами живой сессии; "
                 "проверьте сайдкар .live.json")
+        else:
+            bm_sha = source.bookmarks_sha()
+            if bm_sha is not None or (live_sidecar.read(live) or {}).get("minutes_bookmarks_sha256"):
+                _remember_sha(live, "minutes_bookmarks_sha256", bm_sha or "")
     except (OSError, UnicodeDecodeError) as e:
         log(f"хеш минуток не снят ({e}) — следующая пересборка их не тронет")
 
@@ -2334,8 +2339,9 @@ def finalize_minutes(live: pathlib.Path, final_text: str, meta: dict, cfg: dict,
     # со срезом — уходит в .prev/ (ниже).
     source = meeting_source.of(live, final_text)
     speech = source.speech
-    if current is not None and source.matches(
-            meta.get("minutes_source_sha256") if isinstance(meta, dict) else None):
+    if (current is not None
+            and source.matches(meta.get("minutes_source_sha256") if isinstance(meta, dict) else None)
+            and source.bookmarks_match(meta.get("minutes_bookmarks_sha256") if isinstance(meta, dict) else None)):
         # машинные минутки уже собраны по этой самой речи: повторный клик без
         # правок не должен перегенерировать протокол — обещание стояло в
         # комментарии при записи хеша, а читал хеш только путь правленой

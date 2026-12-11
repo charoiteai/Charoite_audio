@@ -4143,9 +4143,14 @@ def main():
         source = meeting_source.of(tpath, file_text)
         source_sha = source.sha()          # речь + оговорка, не «хеш речи» (Minor GLM круга 2)
         # живые тезисы — без строк следа записи: итог «📋» здесь был бы подписан
-        # «заметка модели», а строкой ниже пришёл бы блоком об оговорке (Minor DS)
-        cothinking = [ln for ln in transcript_mod2.notes_of(file_text)
-                      if not channel_trace.is_trace_line(ln)][-40:]
+        # «заметка модели», а строкой ниже пришёл бы блоком об оговорке (Minor DS);
+        # ручные метки 🔖 отбираем из ВСЕХ заметок встречи до среза [-40:], чтобы
+        # метка в начале долгого звонка не вытеснялась обычными тезисами (№1244)
+        all_notes = [ln for ln in transcript_mod2.notes_of(file_text)
+                     if not channel_trace.is_trace_line(ln)]
+        mark_notes = [ln for ln in all_notes if meeting_source.is_bookmark_line(ln)]
+        regular_notes = [ln for ln in all_notes if not meeting_source.is_bookmark_line(ln)][-40:]
+        cothinking = mark_notes + regular_notes
         d_state = live_sidecar.derivative_state(dpath, live_sidecar.read(tpath) or {}, "debrief", source_sha)
         if not live_sidecar.wants_build(d_state, live_sidecar.POLICY_LIVE):
             # сознательный пропуск, не сбой: строка говорит «оставлен», а не «не удался»

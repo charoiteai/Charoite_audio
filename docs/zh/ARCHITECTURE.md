@@ -19,7 +19,7 @@
 
 单进程内围绕加锁共享的 `Transcript`（`src/transcript.py`，运行时模块不导入 `src/main.py`）运行多个线程循环：STT、快速提问触发、即时回答、自动提示、要点提炼、会议线索、实时纪要、姓名解析、对话标注、归档实时上下文、自动停止、可选云端循环和心跳。
 
-- **协议**：stdout 输出 NDJSON 事件（`transcript`、`thesis`、`hint`、`status` 等），stdin 接收命令（`hint`、`ask`、`expand`、`cloud`、`summary`、`set`、`stop`）。通过 `flock`（`logs/daemon.lock`）防止多实例冲突。
+- **协议**：stdout 输出 NDJSON 事件（`transcript`、`thesis`、`hint`、`status` 等），stdin 接收命令（`hint`、`ask`、`expand`、`mark`、`cloud`、`summary`、`set`、`stop`）。手动书签（`mark` / `⌘⇧M`）会以 `🔖` 写入笔记，不改变语音哈希，并在纪要和复盘中体现。通过 `flock`（`logs/daemon.lock`）防止多实例冲突。
 - **错误与内容分离**：异常状态带 `"error": true`，模型失败绝不会覆盖屏幕上最后一条有效提示。
 - **实验性时间线动态（可选）**：启用 `sufler.live_feed: true` 后，由 `grounded_feed` 在 `LocalLoopbackAuthority` 约束下纯本地运行，停止时导出 `<transcript>.grounded.json`。详见 [live-feed.md](../live-feed.md)。
 
