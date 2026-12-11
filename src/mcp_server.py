@@ -18,7 +18,7 @@ import subprocess
 import sys
 
 import requests
-from charoite_graph import dossier, safe_write
+from charoite_graph import dossier, safe_write, text_norm
 from charoite_graph.graph_schema import name_date
 import action_items
 import brain
@@ -516,16 +516,29 @@ def _clamp_int(raw: object, *, default: int, lo: int, hi: int, name: str) -> int
     return max(lo, min(hi, val))
 
 
-def _safe_child_md(folder: pathlib.Path, *, skip_names: frozenset[str] = frozenset()) -> list[pathlib.Path]:
-    """Обычные .md файлы внутри `folder`, не выходящие за его границы через симлинки."""
-    if not folder.is_dir():
-        return []
+def _safe_folder(folder: pathlib.Path, *, root: pathlib.Path | None = None) -> pathlib.Path | None:
+    """Проверить, что папка существует и не уводит симлинком за пределы `root`."""
     try:
-        base = folder.resolve()
-    except OSError:
+        if not folder.is_dir():
+            return None
+        resolved = folder.resolve()
+        if root is not None and not resolved.is_relative_to(root.resolve()):
+            return None
+        return resolved
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _safe_child_md(
+    folder: pathlib.Path, *, root: pathlib.Path | None = None,
+    skip_names: frozenset[str] = frozenset(),
+) -> list[tuple[pathlib.Path, pathlib.Path, int, float]]:
+    """Обычные .md файлы внутри `folder` (без симлинков наружу и служебных файлов): (path, resolved, size, mtime)."""
+    base = _safe_folder(folder, root=root)
+    if base is None:
         return []
-    prefixes = charoite_schema.CHAROITE.service_prefixes
-    out: list[pathlib.Path] = []
+    schema = charoite_schema.CHAROITE
+    out: list[tuple[pathlib.Path, pathlib.Path, int, float]] = []
     try:
         entries = list(folder.iterdir())
     except OSError:
@@ -533,54 +546,81 @@ def _safe_child_md(folder: pathlib.Path, *, skip_names: frozenset[str] = frozens
     for p in entries:
         if p.suffix.lower() != ".md" or p.name in skip_names:
             continue
-        if any(p.name.startswith(pref) for pref in prefixes):
+        if schema.is_service_name(p.name):
             continue
         try:
             resolved = p.resolve()
             if not resolved.is_relative_to(base) or not resolved.is_file():
                 continue
-        except OSError:
+            st = resolved.stat()
+        except (OSError, RuntimeError, ValueError):
             continue
-        out.append(p)
+        out.append((p, resolved, st.st_size, st.st_mtime))
     return out
 
 
-def _safe_file_inside(folder: pathlib.Path, rel_name: str) -> pathlib.Path | None:
-    """Проверить, что относительное имя файла лежит строго внутри `folder` (без path traversal)."""
+def _safe_file_inside(
+    folder: pathlib.Path, rel_name: str, *, root: pathlib.Path | None = None,
+) -> pathlib.Path | None:
+    """Проверить, что относительное имя — обычный .md файл строго внутри `folder` (без traversal/служебных)."""
     if not rel_name or "/" in rel_name or "\\" in rel_name or rel_name in (".", ".."):
         return None
+    if "\x00" in rel_name:
+        return None
+    base = _safe_folder(folder, root=root)
+    if base is None:
+        return None
+    schema = charoite_schema.CHAROITE
     try:
-        base = folder.resolve()
         candidate = (folder / rel_name).resolve()
         if not candidate.is_relative_to(base) or not candidate.is_file():
             return None
+        if candidate.suffix.lower() != ".md" or candidate.name == dossier.INDEX_MD:
+            return None
+        if schema.is_service_name(candidate.name):
+            return None
         return candidate
-    except OSError:
+    except (OSError, RuntimeError, ValueError):
         return None
 
 
-def _graph_meeting_files(gdir: pathlib.Path) -> list[tuple[str, float, pathlib.Path]]:
+def _graph_meeting_files(gdir: pathlib.Path) -> list[tuple[str, float, int, pathlib.Path]]:
     """Актуальные файлы встреч в графе (исключая архивы `exclude_dirs`), от свежих к старым."""
     schema = charoite_schema.CHAROITE
     excluded = set(schema.exclude_dirs)
     seen: set[pathlib.Path] = set()
-    rows: list[tuple[str, float, pathlib.Path]] = []
+    rows: list[tuple[str, float, int, pathlib.Path]] = []
     for folder_name in schema.meeting_folders:
         if folder_name in excluded:
             continue
-        for p in _safe_child_md(gdir / folder_name):
-            try:
-                rp = p.resolve()
-                if rp in seen:
-                    continue
-                seen.add(rp)
-                mtime = p.stat().st_mtime
-            except OSError:
+        for p, rp, size, mtime in _safe_child_md(gdir / folder_name, root=gdir):
+            if rp in seen:
                 continue
+            seen.add(rp)
             dt_key = name_date(p.stem) or ""
-            rows.append((dt_key, mtime, p))
-    rows.sort(key=lambda item: (item[0], item[1], item[2].stem), reverse=True)
+            rows.append((dt_key, mtime, size, p))
+    rows.sort(key=lambda item: (item[0], item[1], item[3].stem), reverse=True)
     return rows
+
+
+def _score_dossier_entries(entries: list[tuple[dict, pathlib.Path]], query: str, limit: int = 5) -> list[tuple[dict, pathlib.Path, float]]:
+    """Подбор безопасных досье по уже загруженному индексу без повторного чтения `_index.json`."""
+    qkeys = dossier.keywords(query, limit=14)
+    if not qkeys:
+        return []
+    q_norm = dossier._norm(query)
+    hits: list[tuple[dict, pathlib.Path, float]] = []
+    for e, path in entries:
+        keys = e.get("ключи", [])
+        matched = {q for q in qkeys if any(dossier._match(q, k) for k in keys)}
+        if not matched:
+            continue
+        score = len(matched) / len(qkeys)
+        if dossier._norm(e["тема"]) in q_norm:
+            score += 0.5
+        hits.append((e, path, round(score, 3)))
+    hits.sort(key=lambda item: (-item[2], item[0]["тема"]))
+    return hits[:limit]
 
 
 @_tool
@@ -595,16 +635,22 @@ def sufler_search_memory(query: str = "", limit: int = 5, max_chars: int = 4000)
     gdir = graphs.graph_dir(cfg)
     if gdir is None:
         return "Граф не настроен — поиск по памяти недоступен."
+    if not gdir.is_dir():
+        return "Каталог графа не найден — поиск по памяти недоступен."
     mem = brain.shared(cfg, gdir, embedder=llm_mod.embedder(cfg))
     if mem is None:
         return "Граф не настроен — поиск по памяти недоступен."
     if not mem.ready:
-        mem.refresh(force=False)
+        refreshed = mem.refresh(force=False)
         mem.load_vectors()
+        if not mem.ready and refreshed:
+            return "Граф пуст — проиндексированных заметок пока нет."
     result = mem.search(q, limit=lim, snippet_chars=600, dossiers=True,
                         dossier_limit=2, embed_timeout=3.0)
     if not result.ready:
         return "Индекс памяти графа не готов — повторите запрос позже."
+    if result.empty or not result.fragments.strip():
+        return _срез(f"Ничего не найдено: {brain.absence_note(result)}.", slice(None, cap))
     status_label = _MEMORY_STATUS_LABELS.get(result.status, result.status.value)
     head_parts = [f"Статус: {status_label}"]
     if result.reason:
@@ -613,8 +659,6 @@ def sufler_search_memory(query: str = "", limit: int = 5, max_chars: int = 4000)
     if scope:
         head_parts.append(scope)
     header = " · ".join(head_parts)
-    if result.empty or not result.fragments.strip():
-        return _срез(f"{header}\nНичего не найдено: {brain.absence_note(result)}.", slice(None, cap))
     return _срез(f"{header}\n\n{result.fragments}", slice(None, cap))
 
 
@@ -626,15 +670,23 @@ def sufler_dossier(topic: str = "", max_chars: int = 6000) -> str:
     if gdir is None:
         return "Граф не настроен — досье недоступны."
     ddir = gdir / charoite_schema.CHAROITE.dossier_dir
-    if not ddir.is_dir():
+    if _safe_folder(ddir, root=gdir) is None:
         return "Досье пока нет."
-    entries = dossier.load_index(ddir)
+    safe_entries: list[tuple[dict, pathlib.Path]] = []
+    for e in dossier.load_index(ddir):
+        fname = str(e.get("файл") or f"{e['тема']}.md")
+        resolved = _safe_file_inside(ddir, fname, root=gdir)
+        if resolved is not None:
+            safe_entries.append((e, resolved))
     wanted = str(topic or "").strip()
     if not wanted:
-        if entries:
+        if safe_entries:
             lines = []
-            for e in sorted(entries, key=lambda item: (str(item.get("обновлён") or ""), str(item.get("тема") or "")),
-                            reverse=True):
+            for e, _path in sorted(
+                safe_entries,
+                key=lambda item: (str(item[0].get("обновлён") or ""), str(item[0].get("тема") or "")),
+                reverse=True,
+            ):
                 meta = []
                 if e.get("обновлён"):
                     meta.append(str(e["обновлён"]))
@@ -643,34 +695,34 @@ def sufler_dossier(topic: str = "", max_chars: int = 6000) -> str:
                 suffix = f" ({', '.join(meta)})" if meta else ""
                 lines.append(f"- {e['тема']}{suffix}")
             return _срез(f"Досье ({len(lines)}):\n" + "\n".join(lines), slice(None, cap))
-        files = sorted(_safe_child_md(ddir, skip_names=frozenset({dossier.INDEX_MD})), key=lambda p: p.stem)
+        files = sorted(
+            _safe_child_md(ddir, root=gdir, skip_names=frozenset({dossier.INDEX_MD})),
+            key=lambda item: item[0].stem,
+        )
         if not files:
             return "Досье пока нет."
-        lines = [f"- {p.stem}" for p in files]
+        lines = [f"- {p.stem}" for p, _rp, _sz, _mt in files]
         return _срез(f"Досье ({len(lines)}):\n" + "\n".join(lines), slice(None, cap))
 
     norm_wanted = dossier._norm(wanted)
     target: pathlib.Path | None = None
-    for e in entries:
+    for e, path in safe_entries:
         if dossier._norm(e["тема"]) == norm_wanted:
-            fname = str(e.get("файл") or f"{e['тема']}.md")
-            target = _safe_file_inside(ddir, fname)
-            if target is not None:
-                break
+            target = path
+            break
     if target is None:
-        for p in _safe_child_md(ddir, skip_names=frozenset({dossier.INDEX_MD})):
+        for p, rp, _sz, _mt in _safe_child_md(ddir, root=gdir, skip_names=frozenset({dossier.INDEX_MD})):
             if dossier._norm(p.stem) == norm_wanted:
-                target = p
+                target = rp
                 break
     if target is None:
-        hits = dossier.lookup(ddir, wanted, limit=5)
+        hits = _score_dossier_entries(safe_entries, wanted, limit=5)
         if not hits:
             return f"Досье по теме «{wanted}» не найдено."
-        if len(hits) == 1 or (hits[0]["счёт"] >= 1.0 and (len(hits) == 1 or hits[0]["счёт"] > hits[1]["счёт"])):
-            fname = str(hits[0].get("файл") or f"{hits[0]['тема']}.md")
-            target = _safe_file_inside(ddir, fname)
-        if target is None:
-            lines = [f"- {h['тема']} (совпадение {h['счёт']})" for h in hits]
+        if len(hits) == 1 or (hits[0][2] >= 1.0 and hits[0][2] > hits[1][2]):
+            target = hits[0][1]
+        else:
+            lines = [f"- {e['тема']} (совпадение {score})" for e, _p, score in hits]
             return _срез(f"Найдено несколько досье по «{wanted}» — уточните тему:\n" + "\n".join(lines),
                          slice(None, cap))
 
@@ -684,38 +736,29 @@ def sufler_dossier(topic: str = "", max_chars: int = 6000) -> str:
 def sufler_meetings(query: str = "", limit: int = 15) -> str:
     """Список последних встреч из графа или каталога стенограмм (read-only)."""
     lim = _clamp_int(limit, default=15, lo=1, hi=100, name="limit")
-    q = str(query or "").strip().lower()
+    q = text_norm.fold(str(query or "").strip())
     gdir = graphs.graph_dir(_cfg())
-    rows: list[tuple[str, float, pathlib.Path, str]] = []
+    rows: list[tuple[str, float, int, str]] = []
     source_label = "граф"
     if gdir is not None:
-        for dt_key, mtime, p in _graph_meeting_files(gdir):
-            rows.append((dt_key, mtime, p, p.stem))
+        for dt_key, mtime, size, p in _graph_meeting_files(gdir):
+            rows.append((dt_key, mtime, size, p.stem))
     if not rows:
         source_label = "transcripts"
-        after_suf = f"{meeting_stamp.AFTER_CALL_SUFFIX}.md"
-        for p in _safe_child_md(_transcripts()):
-            if p.name.endswith(_DERIVED) or p.name.endswith(after_suf):
+        for p, _rp, size, mtime in _safe_child_md(_transcripts()):
+            if p.name.endswith(_DERIVED):
                 continue
-            try:
-                mtime = p.stat().st_mtime
-            except OSError:
-                continue
-            rows.append((name_date(p.stem) or "", mtime, p, p.stem))
+            rows.append((name_date(p.stem) or "", mtime, size, p.stem))
         rows.sort(key=lambda item: (item[0], item[1], item[3]), reverse=True)
     if q:
-        rows = [r for r in rows if q in r[3].lower() or q in r[0].lower()]
+        rows = [r for r in rows if q in text_norm.fold(r[3]) or q in r[0].lower()]
     if not rows:
         return "Встречи не найдены." if not q else f"Встречи по запросу «{query}» не найдены."
     lines = []
-    for dt_key, _mtime, p, stem in rows[:lim]:
-        try:
-            kb = max(1, (p.stat().st_size + 1023) // 1024)
-            size_part = f", {kb} КБ"
-        except OSError:
-            size_part = ""
+    for dt_key, _mtime, size, stem in rows[:lim]:
+        kb = max(1, (size + 1023) // 1024)
         prefix = f"{dt_key} · " if dt_key and not stem.startswith(dt_key) else ""
-        lines.append(f"- {prefix}{stem}{size_part}")
+        lines.append(f"- {prefix}{stem}, {kb} КБ")
     return _срез(f"Встречи ({source_label}, показано {len(lines)} из {len(rows)}):\n" + "\n".join(lines),
                  slice(None, 8000))
 
@@ -728,7 +771,7 @@ def sufler_tasks(assignee: str = "", status: str = "open", limit: int = 30) -> s
     if allowed is None:
         raise ToolError(f"Неизвестный статус {status!r} (ожидается open | done | closed | all).")
     lim = _clamp_int(limit, default=30, lo=1, hi=200, name="limit")
-    who = str(assignee or "").strip().lower()
+    who = text_norm.fold(str(assignee or "").strip())
     gdir = graphs.graph_dir(_cfg())
     if gdir is None:
         return "Граф не настроен — список задач недоступен."
@@ -736,7 +779,7 @@ def sufler_tasks(assignee: str = "", status: str = "open", limit: int = 30) -> s
     if not meetings:
         return "Встреч в графе пока нет."
     items: list[str] = []
-    for _dt_key, _mtime, p in meetings:
+    for _dt_key, _mtime, _size, p in meetings:
         try:
             text = p.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
@@ -746,8 +789,7 @@ def sufler_tasks(assignee: str = "", status: str = "open", limit: int = 30) -> s
             if rec is None or rec.status not in allowed:
                 continue
             if who:
-                hay = f"{rec.assignee or ''} {rec.text}".lower()
-                if who not in hay:
+                if not rec.assignee or who not in text_norm.fold(rec.assignee):
                     continue
             items.append(f"- [{p.stem}] {raw_line.strip()}")
             if len(items) >= lim:

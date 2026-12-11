@@ -1116,22 +1116,97 @@ def test_dossier_lists_reads_exact_or_lookup_and_blocks_traversal(tmp_path, monk
     by_key = mcp_server.sufler_dossier("оплата счетов")
     assert "[Биллинг]" in by_key and "В работе." in by_key
 
-    # Симлинк наружу и path traversal в индексе не читаются
-    assert "секрет вне досье" not in mcp_server.sufler_dossier("Утечка")
-    assert "секрет вне досье" not in mcp_server.sufler_dossier("Траверсал")
-    assert "секрет вне досье" not in mcp_server.sufler_dossier("../secret")
+    # Симлинк наружу и path traversal в индексе не попадают в листинг и не вызывают ложное «несколько досье»
+    assert "Траверсал" not in listing
+    assert "не найдено" in mcp_server.sufler_dossier("Утечка")
+    assert "не найдено" in mcp_server.sufler_dossier("Траверсал")
+    assert "не найдено" in mcp_server.sufler_dossier("../secret")
+    assert "не найдено" in mcp_server.sufler_dossier("a\x00b")
+
+    # Служебные и не-Markdown файлы через индекс тоже не читаются
+    (ddir / "_index.json").write_text(json.dumps({
+        "версия": 1,
+        "досье": [
+            {"тема": "Схема", "файл": "_index.json", "ключи": ["схема"]},
+            {"тема": "Индекс", "файл": "_ИНДЕКС.md", "ключи": ["индекс"]},
+        ],
+    }, ensure_ascii=False), encoding="utf-8")
+    (ddir / "_ИНДЕКС.md").write_text("# Индекс\n", encoding="utf-8")
+    assert "не найдено" in mcp_server.sufler_dossier("Схема")
+    assert "не найдено" in mcp_server.sufler_dossier("Индекс")
+
+
+def test_dossier_fallback_without_index_skips_service_files(tmp_path, monkeypatch):
+    _root, graph = _setup_graph_root(tmp_path, monkeypatch)
+    ddir = graph / "Досье"
+    (ddir / "Архитектура.md").write_text("Тело досье.\n", encoding="utf-8")
+    (ddir / "служебное_черновик.md").write_text("Служебный файл.\n", encoding="utf-8")
+    listing = mcp_server.sufler_dossier()
+    assert "Архитектура" in listing and "служебное" not in listing
+
+
+def test_search_memory_handles_missing_and_empty_graph_and_clamps_args(tmp_path, monkeypatch):
+    root, graph = _setup_graph_root(tmp_path, monkeypatch)
+    # 1) Невалидные типы для _clamp_int
+    with pytest.raises(mcp_server.ToolError, match="целым числом"):
+        mcp_server.sufler_search_memory("релиз", limit=True)
+    with pytest.raises(mcp_server.ToolError, match="целым числом"):
+        mcp_server.sufler_search_memory("релиз", max_chars="abc")
+
+    # 2) Пустой граф (refresh=True, но ready=False) → явное «Граф пуст», а не «повторите позже»
+    class _EmptyMem:
+        ready = False
+
+        def refresh(self, force=False):
+            return True
+
+        def load_vectors(self):
+            return 0
+
+    monkeypatch.setattr(mcp_server.llm_mod, "embedder", lambda cfg: object())
+    monkeypatch.setattr(mcp_server.brain, "shared", lambda cfg, gdir, embedder: _EmptyMem())
+    assert "Граф пуст" in mcp_server.sufler_search_memory("релиз")
+
+    # 3) Отсутствующий на диске каталог графа
+    missing = tmp_path / "no_such_graph"
+    (root / "config" / "config.yaml").write_text(
+        f"llm:\n  model: local-test\nsufler:\n  graph_dir: {missing}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(mcp_server, "_cfg_кэш", None)
+    assert "Каталог графа не найден" in mcp_server.sufler_search_memory("релиз")
+
+
+def test_search_memory_empty_result_does_not_duplicate_reason(tmp_path, monkeypatch):
+    _root, _graph = _setup_graph_root(tmp_path, monkeypatch)
+
+    class _NoHitsMem:
+        ready = True
+
+        def search(self, query, **kw):
+            from charoite_graph import graph_search
+            return graph_search.Result(
+                blocks=[], total=0, status=graph_search.Verdict.UNVERIFIED,
+                ready=True, dossiers=[], reason="векторы недоступны", skipped=("Встречи-архив",),
+            )
+
+    monkeypatch.setattr(mcp_server.llm_mod, "embedder", lambda cfg: object())
+    monkeypatch.setattr(mcp_server.brain, "shared", lambda cfg, gdir, embedder: _NoHitsMem())
+    out = mcp_server.sufler_search_memory("несуществующее")
+    assert out.count("векторы недоступны") == 1
 
 
 def test_meetings_lists_graph_and_falls_back_to_transcripts_without_derived(tmp_path, monkeypatch):
     _root, graph = _setup_graph_root(tmp_path, monkeypatch)
     (graph / "Встречи" / "2026-12-10 Планирование.md").write_text("# План\n", encoding="utf-8")
     (graph / "Встречи" / "2026-12-11 Ретро.md").write_text("# Ретро\n", encoding="utf-8")
+    (graph / "Встречи" / "служебное_заметка.md").write_text("# Служ\n", encoding="utf-8")
     (graph / "Встречи-архив" / "2026-01-01 Старое.md").write_text("# Старое\n", encoding="utf-8")
 
     out = mcp_server.sufler_meetings(limit=10)
     assert "2026-12-11 Ретро" in out and "2026-12-10 Планирование" in out
     assert out.index("2026-12-11 Ретро") < out.index("2026-12-10 Планирование")
-    assert "Старое" not in out
+    assert "Старое" not in out and "служебное" not in out
 
     filtered = mcp_server.sufler_meetings(query="ретро")
     assert "Ретро" in filtered and "Планирование" not in filtered
@@ -1146,23 +1221,33 @@ def test_meetings_lists_graph_and_falls_back_to_transcripts_without_derived(tmp_
     assert "2026-12-11_1200" in fb and "_minutes" not in fb and "после_звонка" not in fb
 
 
-def test_tasks_parses_statuses_assignees_and_rejects_invalid_status(tmp_path, monkeypatch):
+def test_tasks_parses_statuses_assignees_yo_fold_and_ignores_archive_and_mentions(tmp_path, monkeypatch):
     _root, graph = _setup_graph_root(tmp_path, monkeypatch)
     (graph / "Встречи" / "2026-12-11 Спринт.md").write_text(
         "# Спринт\n"
         "- [ ] **Анна** — проверить миграцию 📅 2026-12-15\n"
-        "- [ ] **Борис** — уточнить сроки _(снято по сроку 01.12)_\n"
+        "- [ ] **Борис** — согласовать с Анной сроки _(снято по сроку 01.12)_\n"
+        "- [ ] **Артём** — подготовить стенд\n"
         "- [x] **Анна** — обновить схему ✅ 2026-12-10\n"
         "- [-] **Виктор** — отменённая задача ❌ 2026-12-09\n",
         encoding="utf-8",
     )
+    (graph / "Встречи-архив" / "2025-01-01 Архив.md").write_text(
+        "- [ ] **Анна** — архивная задача\n",
+        encoding="utf-8",
+    )
 
     open_tasks = mcp_server.sufler_tasks()
-    assert "Анна" in open_tasks and "Борис" in open_tasks
-    assert "обновить схему" not in open_tasks and "отменённая" not in open_tasks
+    assert "Анна" in open_tasks and "Борис" in open_tasks and "Артём" in open_tasks
+    assert "обновить схему" not in open_tasks and "отменённая" not in open_tasks and "архивная" not in open_tasks
 
+    # Задача Бориса с упоминанием Анны в тексте НЕ попадает в фильтр assignee="анна"
     anna_open = mcp_server.sufler_tasks(assignee="анна", status="open")
     assert "проверить миграцию" in anna_open and "Борис" not in anna_open
+
+    # Свёртка ё→е для исполнителя
+    artem = mcp_server.sufler_tasks(assignee="артем", status="open")
+    assert "подготовить стенд" in artem and "Анна" not in artem
 
     done_tasks = mcp_server.sufler_tasks(status="done")
     assert "обновить схему" in done_tasks and "проверить миграцию" not in done_tasks
@@ -1171,7 +1256,11 @@ def test_tasks_parses_statuses_assignees_and_rejects_invalid_status(tmp_path, mo
     assert "отменённая" in closed_tasks
 
     all_tasks = mcp_server.sufler_tasks(status="all")
-    assert all(k in all_tasks for k in ("проверить миграцию", "уточнить сроки", "обновить схему", "отменённая"))
+    assert all(k in all_tasks for k in ("проверить миграцию", "согласовать с Анной", "обновить схему", "отменённая"))
 
     with pytest.raises(mcp_server.ToolError, match="Неизвестный статус"):
         mcp_server.sufler_tasks(status="bogus")
+
+    # Вызов через протокол MCP при валидном корне
+    resp = asyncio.run(_вызвать("sufler_meetings"))
+    assert not _ошибка(resp) and "2026-12-11 Спринт" in _текст(resp)
