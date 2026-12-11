@@ -24,6 +24,17 @@ a Russian ASR model by [Sber](https://github.com/salute-developers/GigaAM), MIT.
 - **Built-in punctuation & capitalization** (e2e model) — critical because
   the trailing «?» is the main trigger for instant answers, and it makes
   transcripts readable as-is.
+- **Offline rebuild (`src/rebuild_transcript.py`)**: with `onnx-asr >= 0.13.0`
+  and `stt.backend: gigaam`, post-meeting rebuild defaults to
+  `gigaam-v4-e2e-rnnt` with `quantization="int8"` on long diarized turns
+  (~2.5× faster than v3 fp32, >50× real time on M1 Max, without short-chunk
+  edge clipping). If the v4 weights are absent offline (for example under
+  `CHAROITE_NO_CLOUD`), rebuild logs the reason and falls back to the base
+  `stt.gigaam_model`. Live streaming stays on `gigaam-v3-e2e-rnnt` by default
+  because v4 drops words at hard 3-second chunk edges and hallucinates on
+  noisy mic chunks. Both models and quantization are configurable via
+  `stt.gigaam_quantization`, `stt.rebuild_gigaam_model`, and
+  `stt.rebuild_gigaam_quantization`.
 - The model downloads from Hugging Face on first use. Under
   `CHAROITE_NO_CLOUD` the download is refused: with an empty cache STT fails
   with a clear error instead of reaching the network mid-meeting.

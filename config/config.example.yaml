@@ -27,6 +27,11 @@ audio:
 stt:
   backend: gigaam         # gigaam (русский, быстрый) | parakeet | whisper
   gigaam_model: gigaam-v3-e2e-rnnt
+  # gigaam_quantization: int8       # опционально для живого gigaam (null/пусто = fp32)
+  # Пересборка (src/rebuild_transcript.py) для gigaam по умолчанию использует
+  # gigaam-v4-e2e-rnnt с int8 на длинных репликах диаризации; переопределение:
+  # rebuild_gigaam_model: gigaam-v4-e2e-rnnt
+  # rebuild_gigaam_quantization: int8
   parakeet_model: mlx-community/parakeet-tdt-0.6b-v3
   whisper_model: mlx-community/whisper-large-v3-turbo
   # sensevoice_model: models/stt/sensevoice.onnx   # для stt.backend: sensevoice

@@ -9,6 +9,147 @@ import numpy as np
 #: transcribe_file и diarize — два дословных дубля разъезжались бы (GLM r1 по #555).
 AFCONVERT_TIMEOUT = 900
 
+DEFAULT_GIGAAM_MODEL = "gigaam-v3-e2e-rnnt"
+#: Пересборка (src/rebuild_transcript.py) распознаёт длинные реплики Nemotron без
+#: обрывов краёв жёстких 3-секундных чанков; int8 ускоряет CPU-инференс в ~2.5x.
+REBUILD_GIGAAM_MODEL = "gigaam-v4-e2e-rnnt"
+REBUILD_GIGAAM_QUANTIZATION = "int8"
+
+
+#: Пакеты бэкенда GigaAM, чьи исключения (включая C++ pybind11 в onnxruntime
+#: и ошибки кэша huggingface_hub) наследуются напрямую от Exception.
+_GIGAAM_ERROR_MODULES = ("onnx_asr", "onnxruntime", "huggingface_hub")
+_NEVER_FALLBACK_ERRORS = (
+    AssertionError,
+    TypeError,
+    LookupError,
+    AttributeError,
+    NameError,
+    SyntaxError,
+    MemoryError,
+)
+
+
+def _normalize_model_name(raw: object, *, default: str, key: str) -> str:
+    """Нормализовать имя модели GigaAM: непустая строка или `default`."""
+    if raw is None:
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, str):
+        raise ValueError(f"{key} должен быть строкой или null, получено {raw!r}")
+    return raw.strip() or default
+
+
+def normalize_quantization(raw: object, *, key: str = "stt.gigaam_quantization") -> str | None:
+    """Нормализовать имя квантизации onnx-asr: строка в нижнем регистре или None."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, str):
+        raise ValueError(f"{key} должен быть строкой или null, получено {raw!r}")
+    val = raw.strip().lower()
+    return val or None
+
+
+def _resolve_rebuild_spec(cfg: dict) -> tuple[dict, bool, bool, str]:
+    """Внутренний разбор профиля пересборки: `(rcfg, explicit, same_as_base, base_model)`.
+
+    Оба профиля (`base` и `rebuild`) валидируются за один проход до загрузки
+    модели, чтобы битый тип в базовом конфиге не маскировал сбой загрузки v4.
+    """
+    s = cfg.get("stt")
+    if not isinstance(s, dict) or s.get("backend") != "gigaam":
+        return cfg, False, True, ""
+
+    base_model = _normalize_model_name(
+        s.get("gigaam_model"), default=DEFAULT_GIGAAM_MODEL, key="stt.gigaam_model"
+    )
+    base_quant = normalize_quantization(s.get("gigaam_quantization"))
+
+    raw_model = s.get("rebuild_gigaam_model")
+    if raw_model is not None and (isinstance(raw_model, bool) or not isinstance(raw_model, str)):
+        raise ValueError(
+            f"stt.rebuild_gigaam_model должен быть строкой или null, получено {raw_model!r}"
+        )
+    explicit_model = bool(raw_model and raw_model.strip())
+    explicit_quant = "rebuild_gigaam_quantization" in s
+
+    target_model = _normalize_model_name(
+        raw_model, default=REBUILD_GIGAAM_MODEL, key="stt.rebuild_gigaam_model"
+    )
+    if explicit_quant:
+        target_quant = normalize_quantization(
+            s.get("rebuild_gigaam_quantization"), key="stt.rebuild_gigaam_quantization"
+        )
+    elif target_model == REBUILD_GIGAAM_MODEL:
+        target_quant = REBUILD_GIGAAM_QUANTIZATION
+    else:
+        target_quant = base_quant
+
+    out_stt = {
+        **s,
+        "gigaam_model": target_model,
+        "gigaam_quantization": target_quant,
+    }
+    same_as_base = target_model == base_model and target_quant == base_quant
+    return {**cfg, "stt": out_stt}, (explicit_model or explicit_quant), same_as_base, base_model
+
+
+def rebuild_stt_config(cfg: dict) -> tuple[dict, bool]:
+    """Вернуть `(cfg_для_пересборки, задано_явно)` без мутации исходного `cfg`.
+
+    Для `stt.backend == "gigaam"` пересборка по умолчанию использует
+    `REBUILD_GIGAAM_MODEL` (`gigaam-v4-e2e-rnnt`) с `quantization="int8"`.
+    Пользовательские `stt.rebuild_gigaam_model` и `stt.rebuild_gigaam_quantization`
+    перекрывают этот выбор; не-gigaam бэкенды возвращаются без изменений.
+    """
+    rcfg, explicit, _, _ = _resolve_rebuild_spec(cfg)
+    return rcfg, explicit
+
+
+def _can_fallback_rebuild_error(exc: Exception, *, explicit: bool) -> bool:
+    """Допустим ли откат пересборки на базовый STT при этом исключении."""
+    if isinstance(exc, _NEVER_FALLBACK_ERRORS):
+        return False
+    cls_name = type(exc).__name__
+    if explicit:
+        if isinstance(exc, ValueError):
+            return False
+        if cls_name == "RepositoryNotFoundError":
+            return False
+        if cls_name == "ModelFileNotFoundError" and "<missing files in local snapshot>" not in str(exc):
+            return False
+    if isinstance(exc, (OSError, RuntimeError)):
+        return True
+    if not explicit and isinstance(exc, ValueError):
+        return True
+    top_mod = type(exc).__module__.split(".", 1)[0]
+    return top_mod in _GIGAAM_ERROR_MODULES
+
+
+def load_rebuild_stt(cfg: dict, *, factory=None, log=None) -> "STT":
+    """Поднять STT для пересборки: для gigaam по умолчанию gigaam-v4-e2e-rnnt (int8).
+
+    Длинные реплики Nemotron/диаризации не режутся жёсткими 3-секундными чанками
+    и ускоряются до 50–70x. При недоступности v4 (офлайн без кэша весов, битый
+    кэш ONNX/HF, старый onnx-asr в окружении) откатывается на базовый `factory(cfg)`
+    с записью в `log`, не проглатывая явные опечатки пользователя и ошибки кода.
+    """
+    build = STT if factory is None else factory
+    rcfg, explicit, same_as_base, base_model = _resolve_rebuild_spec(cfg)
+    if rcfg is cfg or same_as_base:
+        return build(rcfg)
+    try:
+        return build(rcfg)
+    except Exception as exc:  # noqa: BLE001 — класс ошибки сужается _can_fallback_rebuild_error
+        if not _can_fallback_rebuild_error(exc, explicit=explicit):
+            raise
+        if log is not None:
+            s_reb = rcfg["stt"]
+            log(f"STT пересборки {s_reb['gigaam_model']} "
+                f"({s_reb.get('gigaam_quantization') or 'fp32'}) недоступна "
+                f"({type(exc).__name__}: {exc}) — откат на {base_model}")
+        return build(cfg)
+
+
 class STT:
     def __init__(self, cfg: dict):
         import privacy
@@ -25,15 +166,25 @@ class STT:
         s = cfg["stt"]
         self.backend = s["backend"]
         self.language = s.get("language", "ru")
+        self.model_label: str = self.backend
         if self.backend == "gigaam":
             import onnx_asr  # русский SOTA (Сбер, MIT)
 
-            # CPU EP принудительно: CoreML-провайдер на GigaAM падает в рантайме,
-            # а CPU на M1 Max даёт RTF ~28x — запас двадцатикратный (замер 16.07.2026)
-            self._model = onnx_asr.load_model(
-                s.get("gigaam_model", "gigaam-v3-e2e-rnnt"),
-                providers=["CPUExecutionProvider"],
+            self.gigaam_model = _normalize_model_name(
+                s.get("gigaam_model"), default=DEFAULT_GIGAAM_MODEL, key="stt.gigaam_model"
             )
+            self.gigaam_quantization = normalize_quantization(s.get("gigaam_quantization"))
+            self.model_label = (
+                f"{self.gigaam_model} ({self.gigaam_quantization})"
+                if self.gigaam_quantization
+                else self.gigaam_model
+            )
+            # CPU EP принудительно: CoreML-провайдер на GigaAM падает в рантайме,
+            # а CPU на M1 Max даёт RTF ~28x (v3 fp32) и ~50–70x (v4 int8)
+            load_kw: dict = {"providers": ["CPUExecutionProvider"]}
+            if self.gigaam_quantization is not None:
+                load_kw["quantization"] = self.gigaam_quantization
+            self._model = onnx_asr.load_model(self.gigaam_model, **load_kw)
         elif self.backend == "parakeet":
             from parakeet_mlx import from_pretrained
 
