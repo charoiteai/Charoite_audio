@@ -207,6 +207,11 @@ class Heard:
             self.call = True
             self._gate.clear()
 
+    def note_gate_ticks(self, ticks) -> None:
+        """Пакет тиков речевого гейта системного канала из VAD-сегментатора (№1234)."""
+        for at_s, step_s in ticks:
+            self.note_gate(at_s, step_s, is_mic=False)
+
     def _text_hit(self, voice: int | None) -> None:
         """Зачесть текстовое совпадение голосу — ТОЛЬКО телеметрия.
 

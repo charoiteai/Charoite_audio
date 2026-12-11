@@ -2471,10 +2471,19 @@ class AudioHub:
                                 continue
                             head_intact = idx == 0 and (u0 <= t0 + 1e-6)
                             tail_intact = idx == len(spans) - 1 and (u1 >= t1 - 1e-6)
+                            if head_intact and tail_intact:
+                                span_step_s = sl.speech_s
+                            else:
+                                span_dur = (s1 - s0) / self.sr
+                                span_step_s = (
+                                    max(0.0, span_dur - self.overlap_s)
+                                    if (sl.has_next_overlap and tail_intact)
+                                    else span_dur
+                                )
                             sub_slices.append((
                                 s0,
                                 s1,
-                                (s1 - s0) / self.sr,
+                                span_step_s,
                                 sl.from_cap and head_intact,
                                 sl.has_next_overlap and tail_intact,
                             ))

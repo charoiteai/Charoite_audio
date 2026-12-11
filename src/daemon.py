@@ -67,7 +67,7 @@ import threads  # noqa: E402
 import voice_pitch  # noqa: E402
 from audio import AudioHub, keep_days_refusal, resolve_record_keep_days  # noqa: E402
 from llm import LLM  # noqa: E402
-from stt import STT, load_live_stt  # noqa: E402
+from stt import STT  # noqa: E402
 from transcript import MINUTES_DRAFT_MARK, Transcript, is_noise  # noqa: E402
 
 import brain  # noqa: E402
@@ -1012,9 +1012,11 @@ def main():
         privacy.chat_model_url(cfg)
         emit({"type": "status", "text": "Загружаю модели…"})
         vad_gate = speech_gate.build_gate(cfg["audio"], sr=int(cfg["audio"]["samplerate"]))
+        req_chunk_mode = speech_gate.chunk_settings(cfg["audio"])[0]
+        from stt import load_live_stt
         stt = load_live_stt(
             cfg,
-            allow_v4=(vad_gate.backend == "silero"),
+            allow_v4=(vad_gate.backend == "silero" and req_chunk_mode in ("auto", "vad")),
             factory=STT,
             log=lambda msg: print(f"[stt] {msg}", file=sys.stderr, flush=True),
         )
@@ -1624,8 +1626,7 @@ def main():
                           file=sys.stderr, flush=True)
                 report_progress(force=True)
             if hub.chunk_mode == "vad":
-                for tick_at, tick_step in hub.drain_gate_ticks():
-                    heard_by_channel.note_gate(tick_at, tick_step, is_mic=False)
+                heard_by_channel.note_gate_ticks(hub.drain_gate_ticks())
                 if heard_by_channel.call:
                     hub.set_call()
             if not batch:

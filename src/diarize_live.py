@@ -998,11 +998,12 @@ class SegmentTracker:
         # например «Да, понял» длиной 0.7–1.2 с): голос один и уже выучен, чужой речи нет,
         # но сырой сегмент короче `min_stt=1.0` — распознаём фразу целиком, а не теряем её (№1234).
         if not pieces and not allow_defer and not deferred and not unknown_speech:
-            known_voices = {v for _s, _e, _sec, _emb, v in entries if v is not None and v >= 0}
-            if len(known_voices) == 1:
-                only_voice = next(iter(known_voices)) + 1
-                self._last_by_channel[channel] = only_voice
-                return SplitResult(None, only_voice)
+            if entries and all(v is not None and v >= 0 for _s, _e, _sec, _emb, v in entries):
+                known_voices = {v for _s, _e, _sec, _emb, v in entries}
+                if len(known_voices) == 1:
+                    only_voice = next(iter(known_voices)) + 1
+                    self._last_by_channel[channel] = only_voice
+                    return SplitResult(None, only_voice)
         if pieces and res.main is not None:
             self._last_by_channel[channel] = res.main
         return res

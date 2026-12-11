@@ -539,3 +539,67 @@ def test_audio_hub_vad_buffer_eviction_step_s_config_modes_and_check_content(mon
         hub_short._mic_speech.append((now - 10.0 - i, 1.0))
     hub_short._check_content(now, "blackhole")
     assert "blackhole" not in hub_short._silent_open
+
+
+def test_copilot_regressions_step_s_preserved_with_bh_history_and_foreign_candidate_blocked(monkeypatch):
+    # 1) При непустой истории _bh_intervals непересечённый max_s-слайс mic обязан сохранить
+    # урезанный перекрытием step_s (max_s - overlap_s), а не полную длительность
+    t_now = [400.0]
+    monkeypatch.setattr(a.time, "monotonic", lambda: t_now[0])
+    hub = _vad_hub(labels=("blackhole", "mic"), vad_max_chunk_seconds=3.0)
+    bh_cap = types.SimpleNamespace(label="blackhole")
+    mic_cap = types.SimpleNamespace(label="mic")
+    hub._consume(bh_cap, np.concatenate([_silence(0.2), _tone(1.0), _silence(0.8)]))
+    hub._consume(mic_cap, _silence(2.0))
+    hub.pull_placed()
+    assert hub._bh_intervals  # история blackhole непуста
+
+    t_now[0] = 410.0
+    hub._consume(bh_cap, _silence(4.5))
+    hub._consume(mic_cap, np.concatenate([_silence(0.2), _tone(3.8), _silence(0.5)]))
+    mic_placed = [p for p in hub.pull_placed() if p.speaker == hub.SPEAKER["mic"]]
+    assert len(mic_placed) == 2
+    assert mic_placed[0].has_next_overlap is True
+    assert mic_placed[0].step_s == pytest.approx(len(mic_placed[0].chunk) / SR - hub.overlap_s, abs=0.05)
+
+    # 2) SegmentTracker.split не отдаёт фразу целиком известному голосу, если среди
+    # записей есть отрицательный кандидат (новый чужой спикер)
+    class _FakeSeg:
+        def __init__(self, s, e):
+            self.start, self.end = s, e
+
+    class _FakeDiar:
+        def __init__(self, segs):
+            self._segs = segs
+
+        def process(self, _chunk):
+            return types.SimpleNamespace(sort_by_start_time=lambda: list(self._segs))
+
+    emb0 = np.zeros(8, dtype=np.float32)
+    emb0[0] = 1.0
+    emb1 = np.zeros(8, dtype=np.float32)
+    emb1[1] = 1.0
+    call_idx = [0]
+
+    def _embed(_seg):
+        call_idx[0] += 1
+        return emb0.copy() if call_idx[0] == 1 else emb1.copy()
+
+    tracker = dl.SegmentTracker.__new__(dl.SegmentTracker)
+    tracker.sr = SR
+    tracker.threshold = 0.62
+    tracker.min_segment = 0.4
+    tracker.min_new = 0.8
+    tracker.min_stt = 1.0
+    tracker.new_glue = 0.72
+    tracker.max_voices = 8
+    tracker.step_s = 2.5
+    tracker.mic_channel = "mic"
+    tracker._centroids = [emb0.copy()]
+    tracker._counts = [5.0]
+    tracker._mic_founded = set()
+    tracker._last_by_channel = {}
+    tracker._embed = _embed
+    tracker._diar = _FakeDiar([_FakeSeg(0.1, 0.65), _FakeSeg(0.7, 1.55)])
+    mixed = tracker.split(_tone(1.7), channel="blackhole", step_s=1.7, allow_defer=False)
+    assert mixed != dl.SplitResult(None, 1)
