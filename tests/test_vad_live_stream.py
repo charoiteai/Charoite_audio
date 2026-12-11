@@ -757,13 +757,19 @@ def test_audio_hub_vad_edge_invariants_active_span_ordering_and_bh_eviction(monk
     batch = hub.pull_placed()
     assert not any(p.speaker == hub.SPEAKER["mic"] for p in batch)
 
-    # 3) Второй проход pull_placed после сдвига буфера (cur_start > 0) корректно чистит буфер
-    # и оставляет хвост pad_s (не стирает в 0 -> ловит Sub->Add в consume_until - cur_start)
+    # 3) Второй и третий проходы pull_placed при cur_start > 16000: буфер режется ровно на
+    # (consume_until - cur_start), оставляя pad_s (при Sub->Add cur_buf стирается в 0)
     t_now[0] = 505.0
     hub._consume(bh_cap, np.concatenate([_silence(0.6), _tone(1.0), _silence(0.6)]))
     assert hub._axis_time["blackhole"][0] == hub._appended["blackhole"]
     batch2 = hub.pull_placed()
     assert len(batch2) >= 1 and int(0.1 * SR) <= len(hub._bufs["blackhole"]) < int(0.4 * SR)
+    cur_start_after_2 = hub._appended["blackhole"] - len(hub._bufs["blackhole"])
+    assert cur_start_after_2 > SR  # строго ненулевой сдвиг буфера перед третьим проходом
+    t_now[0] = 508.0
+    hub._consume(bh_cap, np.concatenate([_silence(0.4), _tone(1.0), _silence(0.6)]))
+    batch3 = hub.pull_placed()
+    assert len(batch3) >= 1 and int(0.12 * SR) <= len(hub._bufs["blackhole"]) < int(0.4 * SR)
 
     # 4) Вытеснение _bh_intervals по границе BUF_CAP_S: интервал с end < cutoff уходит,
     # интервал с start < cutoff <= end остаётся
