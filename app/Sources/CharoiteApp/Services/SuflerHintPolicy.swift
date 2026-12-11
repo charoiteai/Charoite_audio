@@ -74,6 +74,23 @@ extension SuflerService {
         send("ask " + q)
     }
 
+    /// Ручная метка момента во время встречи (№1244): пишет закладку с таймкодом
+    /// в хвост стенограммы без вызова LLM и без блокировки `isHinting`.
+    nonisolated static func bookmarkCommand(for rawNote: String) -> String {
+        let normalized = rawNote
+            .replacingOccurrences(of: "\0", with: "")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let clamped = utf8ClampedQuestion(normalized)
+        return clamped.isEmpty ? "mark" : "mark " + clamped
+    }
+
+    func bookmark(_ note: String = "") {
+        guard isRunning else { return }
+        send(Self.bookmarkCommand(for: note))
+    }
+
     func acceptManualQuestionFrame(_ obj: [String: Any]) {
         guard (obj["state"] as? String) == "question",
               let incomingID = obj["manual_id"] as? String, !incomingID.isEmpty else { return }

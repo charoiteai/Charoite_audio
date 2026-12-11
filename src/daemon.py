@@ -3548,8 +3548,14 @@ def main():
             # источник = речь + оговорка о записи: оговорка уходит в промпт
             # отдельным блоком после свёртки, в документ — строкой (№317)
             source = meeting_source.live(tr.full() or "(пусто)", trace.summary(), day=meeting_stamp.day_of(tr.path))
+            live_marks = meeting_source.bookmarks_of_notes(tr.notes())
             try:
-                for tok in llm.minutes(source.speech, recording_note=source.recording_note):
+                minutes_stream = (
+                    llm.minutes(source.speech, recording_note=source.recording_note, bookmarks=live_marks)
+                    if live_marks
+                    else llm.minutes(source.speech, recording_note=source.recording_note)
+                )
+                for tok in minutes_stream:
                     chunks.append(tok)
                     emit({"type": "hint", "text": tok, "manual": True})
             except Exception as e:  # noqa: BLE001
@@ -3646,6 +3652,15 @@ def main():
                 t = raw.strip()[7:].strip() if cmd.startswith("expand ") else ""
                 threads.spawn(expand_topic, args=(t,), name="topic-expand", role="meeting",
                               detached="разбор темы не держит разбор команд панели")
+            elif cmd == "mark" or cmd.startswith("mark "):
+                raw_mark = raw.strip()[5:].strip() if len(raw.strip()) > 4 else ""
+                ctx = "" if raw_mark else tr.last()
+                mark_line = meeting_source.format_bookmark(raw_mark, context=ctx)
+                tr.note(mark_line)
+                channel_sink(mark_line)
+                if grounded_feed is None:
+                    emit({"type": "thread", "text": thread.render()})
+                emit({"type": "status", "text": mark_line})
             elif cmd == "summary":
                 threads.spawn(_do_summary, name="summary-manual", role="meeting",
                               detached="саммари по команде не держит разбор команд панели")

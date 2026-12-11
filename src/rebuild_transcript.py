@@ -2365,7 +2365,12 @@ def finalize_minutes(live: pathlib.Path, final_text: str, meta: dict, cfg: dict,
     _yield_to_live("минутки", cap=600)
     t0 = time.monotonic()
     try:
-        doc = "".join(LLM(cfg).minutes(speech, recording_note=source.recording_note)).strip()
+        minutes_stream = (
+            LLM(cfg).minutes(speech, recording_note=source.recording_note, bookmarks=source.bookmarks)
+            if source.bookmarks
+            else LLM(cfg).minutes(speech, recording_note=source.recording_note)
+        )
+        doc = "".join(minutes_stream).strip()
     except Exception as e:  # noqa: BLE001 — модель лежит: не терять прежние минутки
         log(f"минутки не пересобраны ({type(e).__name__}: {e})")
         if after_call:

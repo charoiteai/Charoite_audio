@@ -50,7 +50,7 @@ struct SuflerView: View {
             // встречами единый ввод находится в разделе «Память».
             if sufler.isRunning {
                 Divider()
-                askBar
+                SuflerAskBar(sufler: sufler, question: $question)
             }
         }
         // 1080 при открытом чате: сплиту нужно ≥620 (минимумы панелей) плюс
@@ -128,36 +128,6 @@ struct SuflerView: View {
         }
     }
 
-    private var askBar: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "questionmark.bubble")
-                .foregroundStyle(.secondary)
-                .accessibilityHidden(true)   // декоративная, рядом есть поле с подписью
-            TextField(L.t("Спросить по этой встрече и графу…",
-                          "Ask about this meeting and the graph…",
-                          "就本次会议和图谱提问…"),
-                      text: $question)
-                .textFieldStyle(.plain)
-                .onSubmit { submitQuestion() }
-            DictationButton(text: $question)
-            Button(L.t("Спросить", "Ask", "提问")) { submitQuestion() }
-                .charoite(.prominent)
-                // при идущей подсказке вопрос отбрасывает guard в ask
-                // (демон-то принял бы, отказ живёт на стороне приложения),
-                // а поле уже очистилось — текст терялся (ревью 16.08)
-                .disabled(question.trimmingCharacters(in: .whitespaces).isEmpty
-                          || (sufler.isHinting && !sufler.liveFeed))
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-    }
-
-    private func submitQuestion() {
-        let q = question.trimmingCharacters(in: .whitespaces)
-        guard !q.isEmpty, sufler.isRunning, !sufler.isHinting || sufler.liveFeed else { return }
-        question = ""
-        sufler.ask(q)
-    }
     /// Открыть чат и ВЫНЕСТИ ЕГО ВПЕРЁД.
     ///
     /// `openWindow` только создаёт окно; если оно уже открыто и лежит за окном
