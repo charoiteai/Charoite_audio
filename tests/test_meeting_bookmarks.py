@@ -210,10 +210,65 @@ def test_finalize_minutes_regenerates_when_only_bookmarks_change(tmp_path, monke
     # Повтор с теми же метками → снова fresh
     assert rebuild_transcript.finalize_minutes(live, with_mark, meta2, cfg, {}) == "fresh"
 
+    # 3) Удаление метки → снова пересобирает и сбрасывает minutes_bookmarks_sha256
+    live.write_text(speech, encoding="utf-8")
+    assert rebuild_transcript.finalize_minutes(live, speech, meta2, cfg, {}) == "regenerated"
+    rebuild_transcript.record_minutes_passport(live, mpath, "regenerated", speech, cfg)
+    meta3 = live_sidecar.read(live) or {}
+    assert not meta3.get("minutes_bookmarks_sha256")
+    assert rebuild_transcript.finalize_minutes(live, speech, meta3, cfg, {}) == "fresh"
 
-def test_graph_updater_preserves_early_bookmarks_beyond_40_regular_notes():
-    # Регрессия среза [-40:]: проверяем, что graph_updater отбирает 🔖 до обрезки обычных заметок
-    repo_root = pathlib.Path(__file__).resolve().parent.parent
-    src = (repo_root / "src" / "graph_updater.py").read_text(encoding="utf-8")
-    assert "meeting_source.is_bookmark_line" in src
-    assert "mark_notes + regular_notes" in src
+
+def test_select_cothinking_and_debrief_parts_budget_boundaries(tmp_path):
+    # 1) select_cothinking: отфильтровывает след записи, сохраняет ранние 🔖-метки и последние 40 тезисов
+    notes = (
+        ["📋 Запись канала: 2026-12-11", "12:01 🔖 Ранняя метка"]
+        + [f"Тезис #{i}" for i in range(50)]
+    )
+    selected = meeting_source.select_cothinking(notes)
+    assert "12:01 🔖 Ранняя метка" in selected
+    assert not any(n.startswith("📋") for n in selected)
+    assert "Тезис #0" not in selected and "Тезис #49" in selected
+    assert len(selected) == 41
+
+    # 2) debrief_parts: строгие границы бюджета (только метки, только тезисы, 200/half, rem == 80 vs 79)
+    mpath = tmp_path / "missing_minutes.md"
+    only_m = meeting_source.debrief_parts(
+        mpath, ["12:05 🔖 Метка"], total=4000, speech_min=1000, minutes_cap=500, cothinking_cap=300,
+    )
+    assert "<ко_мышление>\n12:05 🔖 Метка\n</ко_мышление>" in only_m.cothinking_block
+
+    only_r = meeting_source.debrief_parts(
+        mpath, ["Обычный тезис"], total=4000, speech_min=1000, minutes_cap=500, cothinking_cap=300,
+    )
+    assert "<ко_мышление>\nОбычный тезис\n</ко_мышление>" in only_r.cothinking_block
+
+    both = meeting_source.debrief_parts(
+        mpath, ["12:01 🔖 " + ("М" * 240), "12:02 🔖 " + ("Н" * 240), "Т" * 200],
+        total=4000, speech_min=1000, minutes_cap=500, cothinking_cap=350,
+    )
+    inner = both.cothinking_block.split("<ко_мышление>\n", 1)[1].split("\n</ко_мышление>", 1)[0]
+    marks_part_len = len(inner.split("\n" + "Т" * 10, 1)[0])
+    assert "Т" * 10 in inner
+    assert marks_part_len > 215  # 200 + маркер (~234), при 200->0 было бы 175 + маркер (~209)
+
+    # Точная граница rem == 80 (ровно 80 не режется, 81 режется) против rem == 79 (только метки)
+    mark19 = "12:01 🔖 " + ("А" * 11)
+    assert len(mark19) == 19
+    at_80_fit = meeting_source.debrief_parts(
+        mpath, [mark19, "Б" * 80], total=4000, speech_min=1000, minutes_cap=500, cothinking_cap=100,
+    )
+    inner80 = at_80_fit.cothinking_block.split("<ко_мышление>\n", 1)[1].split("\n</ко_мышление>", 1)[0]
+    assert "Б" * 80 in inner80 and "опущена" not in inner80
+
+    at_80_cut = meeting_source.debrief_parts(
+        mpath, [mark19, "Б" * 81], total=4000, speech_min=1000, minutes_cap=500, cothinking_cap=100,
+    )
+    inner80_cut = at_80_cut.cothinking_block.split("<ко_мышление>\n", 1)[1].split("\n</ко_мышление>", 1)[0]
+    assert "опущена" in inner80_cut
+
+    at_79 = meeting_source.debrief_parts(
+        mpath, [mark19, "Б" * 80], total=4000, speech_min=1000, minutes_cap=500, cothinking_cap=99,
+    )
+    inner79 = at_79.cothinking_block.split("<ко_мышление>\n", 1)[1].split("\n</ко_мышление>", 1)[0]
+    assert "Б" not in inner79 and mark19 in inner79

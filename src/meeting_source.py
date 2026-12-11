@@ -103,6 +103,14 @@ def bookmarks_of(text: str) -> tuple[str, ...]:
     return bookmarks_of_notes(transcript.notes_of(text))
 
 
+def select_cothinking(notes: Iterable[str], *, regular_limit: int = 40) -> list[str]:
+    """Отобрать заметки для Разбора: без следа записи, все 🔖-метки и последние обычные тезисы."""
+    clean = [ln for ln in notes if not channel_trace.is_trace_line(ln)]
+    marks = [ln for ln in clean if is_bookmark_line(ln)]
+    regular = [ln for ln in clean if not is_bookmark_line(ln)][-regular_limit:]
+    return marks + regular
+
+
 @dataclasses.dataclass(frozen=True)
 class MeetingSource:
     speech: str

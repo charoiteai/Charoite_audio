@@ -2270,8 +2270,10 @@ def record_minutes_passport(live: pathlib.Path, mpath: pathlib.Path, outcome: st
                 "проверьте сайдкар .live.json")
         else:
             bm_sha = source.bookmarks_sha()
-            if bm_sha is not None or (live_sidecar.read(live) or {}).get("minutes_bookmarks_sha256"):
-                _remember_sha(live, "minutes_bookmarks_sha256", bm_sha or "")
+            if bm_sha is not None:
+                _remember_sha(live, "minutes_bookmarks_sha256", bm_sha)
+            elif (cur_meta := live_sidecar.read(live)) and cur_meta.get("minutes_bookmarks_sha256"):
+                _remember_sha(live, "minutes_bookmarks_sha256", "")
     except (OSError, UnicodeDecodeError) as e:
         log(f"хеш минуток не снят ({e}) — следующая пересборка их не тронет")
 
