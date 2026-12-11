@@ -360,7 +360,7 @@ class VadPhraseCutter:
 
         avail = buf_end - self._cursor
         n_frames = avail // self._win
-        if n_frames <= 0:
+        if not n_frames:
             active = (self._sp_start, self._cursor) if self._hits else None
             consume = max(buf_start, self._sp_start) if self._in_speech else max(buf_start, self._cursor - self._pad_samples)
             return CutterStep((), consume, active, ())
@@ -444,30 +444,14 @@ def trim_echo_spans(mic_start_t: float, mic_end_t: float,
 
     Возвращает кортеж чистых непокрытых отрезков длиной `>= min_keep_s`, никогда
     не склеивая края поверх эха посередине фразы."""
-    if mic_end_t <= mic_start_t:
-        return ()
-    if not bh_intervals:
-        return ((mic_start_t, mic_end_t),) if (mic_end_t - mic_start_t) >= min_keep_s else ()
-    covered = sorted(
-        (max(mic_start_t, a), min(mic_end_t, b + tail_s))
-        for a, b in bh_intervals
-        if b + tail_s > mic_start_t and a < mic_end_t
-    )
-    if not covered:
-        return ((mic_start_t, mic_end_t),) if (mic_end_t - mic_start_t) >= min_keep_s else ()
-    merged: list[list[float]] = []
-    for a, b in covered:
-        if merged and a <= merged[-1][1]:
-            merged[-1][1] = max(merged[-1][1], b)
-        else:
-            merged.append([a, b])
-    uncovered: list[tuple[float, float]] = []
     cur = mic_start_t
-    for a, b in merged:
-        if a > cur and (a - cur) >= min_keep_s:
-            uncovered.append((cur, a))
-        cur = max(cur, b)
-    if cur < mic_end_t and (mic_end_t - cur) >= min_keep_s:
+    uncovered: list[tuple[float, float]] = []
+    for a, b in sorted(bh_intervals):
+        hi = min(a, mic_end_t)
+        if hi - cur >= min_keep_s:
+            uncovered.append((cur, hi))
+        cur = max(cur, min(mic_end_t, b + tail_s))
+    if mic_end_t - cur >= min_keep_s:
         uncovered.append((cur, mic_end_t))
     return tuple(uncovered)
 
