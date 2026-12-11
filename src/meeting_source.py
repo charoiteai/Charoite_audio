@@ -27,6 +27,8 @@ from __future__ import annotations
 import dataclasses
 import datetime
 import pathlib
+import re
+from collections.abc import Iterable
 from typing import NamedTuple
 
 import action_items
@@ -36,6 +38,77 @@ import live_sidecar
 import meeting_stamp
 import privacy
 import transcript
+
+
+BOOKMARK_MARK = "🔖"
+BOOKMARK_MAX_CHARS = 240
+BOOKMARK_CONTEXT_CHARS = 120
+BOOKMARK_MAX_BYTES = 480
+_BOOKMARK_LINE_RE = re.compile(r"^(?:>\s*)?(?:\d{1,2}:\d{2}\s+)?" + re.escape(BOOKMARK_MARK))
+
+
+def is_bookmark_line(line: str) -> bool:
+    """Строка — ручная метка момента владельца (маркер 🔖 в начале после опционального времени)."""
+    return bool(_BOOKMARK_LINE_RE.match(str(line or "").strip()))
+
+
+def _clamp_utf8(text: str, max_bytes: int) -> str:
+    """Усечь строку по целым символам так, чтобы её UTF-8 не превышал `max_bytes`."""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore").rstrip()
+
+
+def format_bookmark(note: str = "", *, context: str = "") -> str:
+    """Собрать строку ручной метки момента для `Transcript.note` (№1244).
+
+    Скраб локальных путей выполняется ДО усечения (чтобы обрезка не оставила
+    разорванный фрагмент пути), а итоговая строка ограничивается по UTF-8 байтам
+    под потолок `ChannelEvent` (512 байт)."""
+    raw_note = " ".join(str(note or "").replace("\0", "").split())
+    if raw_note:
+        scrubbed_note, _n = privacy.scrub_local_paths(raw_note)
+        clean = scrubbed_note[:BOOKMARK_MAX_CHARS].strip()
+        raw = f"{BOOKMARK_MARK} {clean}" if clean else f"{BOOKMARK_MARK} Отмеченный момент"
+    else:
+        raw_ctx = " ".join(str(context or "").replace("\0", "").split())
+        if raw_ctx:
+            scrubbed_ctx, _n = privacy.scrub_local_paths(raw_ctx)
+            ctx = scrubbed_ctx
+            if len(ctx) > BOOKMARK_CONTEXT_CHARS:
+                ctx = "…" + ctx[-(BOOKMARK_CONTEXT_CHARS - 1):].lstrip()
+            raw = f"{BOOKMARK_MARK} Отмеченный момент: «{ctx}»"
+        else:
+            raw = f"{BOOKMARK_MARK} Отмеченный момент"
+    clamped = _clamp_utf8(raw, BOOKMARK_MAX_BYTES)
+    if raw_note == "" and raw.endswith("»") and not clamped.endswith("»"):
+        clamped = _clamp_utf8(clamped, BOOKMARK_MAX_BYTES - len("»".encode("utf-8"))) + "»"
+    return clamped
+
+
+def bookmarks_of_notes(notes: Iterable[str]) -> tuple[str, ...]:
+    """Отобрать ручные метки владельца (`🔖`) из списка строк «Ко-мышления»."""
+    out: list[str] = []
+    for line in notes:
+        if is_bookmark_line(line):
+            cleaned = line.strip()
+            if cleaned:
+                out.append(cleaned)
+    return tuple(out)
+
+
+def bookmarks_of(text: str) -> tuple[str, ...]:
+    """Ручные метки владельца из текста файла стенограммы."""
+    return bookmarks_of_notes(transcript.notes_of(text))
+
+
+def select_cothinking(notes: Iterable[str], *, regular_limit: int = 40) -> list[str]:
+    """Отобрать заметки для Разбора: без следа записи, все 🔖-метки и последние обычные тезисы."""
+    clean = [ln for ln in notes if not channel_trace.is_trace_line(ln)]
+    marks = [ln for ln in clean if is_bookmark_line(ln)]
+    regular = [ln for ln in clean if not is_bookmark_line(ln)][-regular_limit:]
+    return marks + regular
 
 
 @dataclasses.dataclass(frozen=True)
@@ -49,6 +122,9 @@ class MeetingSource:
     # из имени главного файла (`meeting_stamp.day_of`). В хеш не входит, как и
     # `cut`; None — день неизвестен, такие даты речью не подтверждены
     day: datetime.date | None = None
+    # Ручные метки момента владельца (№1244): передаются отдельным блоком в промпт
+    # минуток и Разбора, не меняя хеш речи для паспорта производной.
+    bookmarks: tuple[str, ...] = ()
 
     def canon(self) -> str:
         """Каноническое тело источника для хеша паспорта."""
@@ -65,6 +141,20 @@ class MeetingSource:
         stored = live_sidecar.valid_sha(stored)
         return stored is not None and stored == self.sha()
 
+    def bookmarks_sha(self) -> str | None:
+        """Отпечаток ручных меток владельца (None без меток — совместимо со старыми сайдкарами)."""
+        if not self.bookmarks:
+            return None
+        return live_sidecar.sha("\n".join(self.bookmarks))
+
+    def bookmarks_match(self, stored) -> bool:
+        """Совпадает ли набор ручных меток с `minutes_bookmarks_sha256` в сайдкаре."""
+        cur = self.bookmarks_sha()
+        stored_sha = live_sidecar.valid_sha(stored)
+        if cur is None:
+            return stored_sha is None
+        return stored_sha == cur
+
 
 def of(live: pathlib.Path, text: str) -> MeetingSource:
     """Источник по файлу стенограммы и его сайдкару — единственный способ
@@ -75,15 +165,18 @@ def of(live: pathlib.Path, text: str) -> MeetingSource:
     писателя одной производной считали разные хеши (Critical DS и GLM
     выходного круга по №317). Штамп нужен только писателю до переезда пары
     (`ChannelTrace`) — у читателей его нет."""
+    notes = transcript.notes_of(text)
     return MeetingSource(transcript.speech_of(text), channel_trace.recording_note(live),
-                         cut=any(channel_trace.is_after_call_cut(n) for n in transcript.notes_of(text)),
-                         day=meeting_stamp.day_of(live))
+                         cut=any(channel_trace.is_after_call_cut(n) for n in notes),
+                         day=meeting_stamp.day_of(live),
+                         bookmarks=bookmarks_of_notes(notes))
 
-def live(speech: str, note: str | None, *, day: datetime.date | None = None) -> MeetingSource:
+def live(speech: str, note: str | None, *, day: datetime.date | None = None,
+         bookmarks: tuple[str, ...] = ()) -> MeetingSource:
     """Источник живого пути: речь из `Transcript.full()`, оговорка из
     `ChannelTrace.summary()` того же процесса, день — `meeting_stamp.day_of`
     пути стенограммы."""
-    return MeetingSource(speech, note, day=day)
+    return MeetingSource(speech, note, day=day, bookmarks=tuple(bookmarks))
 
 
 def with_note(doc: str, note: str | None) -> str:
@@ -224,9 +317,28 @@ def debrief_parts(mpath: pathlib.Path, cothinking: list[str], *, total: int, spe
     `speech_min`, потом живые тезисы (до `cothinking_cap`), потом минутки —
     из остатка. Сумма блоков не превышает `total` по построению: пол у речи
     больше не четвёртый потолок поверх бюджета (Important DS и GLM круга 3)."""
-    cothinking_block = (("<ко_мышление>\n" + capped("\n".join(cothinking), cothinking_cap, "тезисов")
-                         + "\n</ко_мышление>\nЭто заметки модели по ходу встречи, не речь участников.\n\n")
-                        if cothinking else "")
+    def _safe_note(line: str) -> str:
+        return " ".join(str(line or "").split()).replace("<", "‹").replace(">", "›")[:280]
+
+    marks = [_safe_note(line) for line in cothinking if is_bookmark_line(line)]
+    regular = [_safe_note(line) for line in cothinking if not is_bookmark_line(line)]
+    if marks and regular:
+        marks_part = capped("\n".join(marks), min(cothinking_cap, max(200, cothinking_cap // 2)), "меток")
+        rem = max(0, cothinking_cap - len(marks_part) - 1)
+        body = (marks_part + "\n" + capped("\n".join(regular), rem, "тезисов")) if rem >= 80 else marks_part
+    elif marks:
+        body = capped("\n".join(marks), cothinking_cap, "меток")
+    elif regular:
+        body = capped("\n".join(regular), cothinking_cap, "тезисов")
+    else:
+        body = ""
+    bookmark_hint = (
+        " Строки с 🔖 — ручные метки владельца: обязательно отрази их суть в итогах, решениях или рисках."
+        if marks else ""
+    )
+    cothinking_block = (("<ко_мышление>\n" + body
+                         + f"\n</ко_мышление>\nЭто заметки модели по ходу встречи, не речь участников.{bookmark_hint}\n\n")
+                        if body else "")
     minutes_limit = min(minutes_cap, max(0, total - speech_min - len(cothinking_block) - 80))
     block = minutes_block(mpath, minutes_limit) if minutes_limit >= 200 else ""
     speech_limit = max(speech_min, total - len(cothinking_block) - len(block))

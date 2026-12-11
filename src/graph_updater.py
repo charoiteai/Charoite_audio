@@ -28,7 +28,6 @@ import live_gate  # noqa: E402
 import llm_health  # noqa: E402
 import privacy  # noqa: E402
 import live_sidecar  # noqa: E402
-import channel_trace  # noqa: E402
 import meeting_source  # noqa: E402
 import model_ledger  # noqa: E402
 from charoite_graph import safe_write  # noqa: E402
@@ -4142,10 +4141,9 @@ def main():
         file_text = tpath.read_text(encoding="utf-8")
         source = meeting_source.of(tpath, file_text)
         source_sha = source.sha()          # речь + оговорка, не «хеш речи» (Minor GLM круга 2)
-        # живые тезисы — без строк следа записи: итог «📋» здесь был бы подписан
-        # «заметка модели», а строкой ниже пришёл бы блоком об оговорке (Minor DS)
-        cothinking = [ln for ln in transcript_mod2.notes_of(file_text)
-                      if not channel_trace.is_trace_line(ln)][-40:]
+        # живые тезисы — без строк следа записи; ручные метки 🔖 сохраняются из
+        # всей встречи, обычные тезисы ограничены хвостом [-40:] (№1244)
+        cothinking = meeting_source.select_cothinking(transcript_mod2.notes_of(file_text))
         d_state = live_sidecar.derivative_state(dpath, live_sidecar.read(tpath) or {}, "debrief", source_sha)
         if not live_sidecar.wants_build(d_state, live_sidecar.POLICY_LIVE):
             # сознательный пропуск, не сбой: строка говорит «оставлен», а не «не удался»

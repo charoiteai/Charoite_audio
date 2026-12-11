@@ -519,6 +519,16 @@ RECORDING_BLOCK = {
            "这是关于录音本身的事实，不是参会者的发言：不要把它当作有人说过的话引用；"
            "丢失通道的沉默不能理解为同意或没有异议。\n\n"),
 }
+BOOKMARKS_BLOCK = {
+    "ru": ("<ручные_метки>\n{marks}\n</ручные_метки>\n"
+           "Владелец вручную отметил эти моменты во время встречи — обязательно отрази их суть "
+           "в решениях, поручениях или рисках, если они подтверждены стенограммой.\n\n"),
+    "en": ("<bookmarks>\n{marks}\n</bookmarks>\n"
+           "The owner manually bookmarked these moments during the meeting — be sure to capture them "
+           "in Decisions, Action items, or Risks when supported by the transcript.\n\n"),
+    "zh": ("<bookmarks>\n{marks}\n</bookmarks>\n"
+           "主人在会议中手动标记了这些关键节点——如果逐字稿中有对应内容，请务必在决定、行动项或风险中体现。\n\n"),
+}
 #: Сколько ждём ПЕРВЫЙ токен, прежде чем считать шлюз молчащим.
 CLOUD_FIRST_TOKEN = 30.0
 #: Во сколько раз терпеливее к шлюзу, который шлёт keepalive: он
@@ -2321,12 +2331,26 @@ class LLM:
             return ""
         return RECORDING_BLOCK.get(self.lang, RECORDING_BLOCK["ru"]).format(note=note)
 
-    def minutes(self, transcript: str, recording_note: str | None = None) -> Iterator[str]:
+    def bookmarks_block(self, bookmarks: tuple[str, ...] | list[str] = ()) -> str:
+        """Блок ручных меток владельца для промпта минуток (№1244)."""
+        clean = []
+        for b in bookmarks:
+            line = " ".join(str(b or "").replace("\0", "").split())
+            line = line.replace("<", "‹").replace(">", "›")[:280].strip()
+            if line:
+                clean.append(line)
+        if not clean:
+            return ""
+        marks = "\n".join(clean[:12])
+        return BOOKMARKS_BLOCK.get(self.lang, BOOKMARKS_BLOCK["ru"]).format(marks=marks)
+
+    def minutes(self, transcript: str, recording_note: str | None = None, *,
+                bookmarks: tuple[str, ...] = ()) -> Iterator[str]:
         """Полноценные минутки встречи (markdown, сохраняются файлом)."""
         # без кэша: он для повтора MCP-минуток (fit), а демон живёт днями, и
         # сводки его встреч держать в памяти незачем — PRIVACY обещает только MCP
         transcript = self._fit(transcript, cache=False)
-        block = self.recording_block(recording_note)   # после _fit — свёртка его не трогает
+        block = self.recording_block(recording_note) + self.bookmarks_block(bookmarks)   # после _fit — свёртка не трогает
         if self.lang == "zh":
             return self._doc_stream(
                 f"<transcript>\n{transcript}\n</transcript>\n\n" + block +
