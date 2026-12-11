@@ -104,12 +104,16 @@ def has_split_tracker(tracker: object) -> bool:
     return tracker is not None and hasattr(tracker, "split")
 
 
-def guarded_split(tracker: object, chunk: object, channel: str) -> tuple[object, bool]:
+def guarded_split(tracker: object, chunk: object, channel: str, *,
+                  step_s: float | None = None,
+                  allow_defer: bool = True) -> tuple[object, bool]:
     """Раскладка чанка трекером: (результат, упала ли). Упала — (None, True): jobs_for
     даст канальную метку без voice_label, а повторный вызов трекера учил бы центроиды
     тем же звуком дважды (ревью 15.08 ×2). Флаг сбоя — для строки тени (№478)."""
     try:
-        return tracker.split(chunk, channel=channel), False
+        if step_s is None and allow_defer:
+            return tracker.split(chunk, channel=channel), False
+        return tracker.split(chunk, channel=channel, step_s=step_s, allow_defer=allow_defer), False
     except Exception:  # noqa: BLE001 — диаризация вспомогательна
         return None, True
 

@@ -27,7 +27,8 @@ def _hub(chunk_s=3.0, overlap_s=0.5):
     """Хаб настоящим конструктором, без устройств и без записи; порог речи такой,
     что речью считается любой ненулевой звук — ось проверяется, а не VAD."""
     cfg = {"audio": {"samplerate": SR, "chunk_seconds": chunk_s, "overlap_seconds": overlap_s,
-                     "vad_energy_db": -200.0, "record": False, "device": "auto"},
+                     "vad_energy_db": -200.0, "vad_backend": "rms", "chunk_mode": "fixed",
+                     "record": False, "device": "auto"},
            "log": {"recordings_dir": "recordings"}, "sufler": {"user_name": "Владелец"}}
     hub = a.AudioHub(cfg, captures=[])
     hub._register_captures([types.SimpleNamespace(label="blackhole")])
