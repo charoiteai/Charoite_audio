@@ -156,6 +156,81 @@ def load_rebuild_stt(cfg: dict, *, factory=None, log=None) -> "STT":
         return build(cfg)
 
 
+def _v3_fallback_cfg(cfg: dict) -> dict:
+    s = cfg.get("stt")
+    if not isinstance(s, dict):
+        return cfg
+    out_stt = {**s, "gigaam_model": DEFAULT_GIGAAM_MODEL, "gigaam_quantization": None}
+    return {**cfg, "stt": out_stt}
+
+
+def load_live_stt(cfg: dict, *, allow_v4: bool = True, factory=None, log=None) -> "STT":
+    """Поднять STT для живого потока (№1234): безопасная работа с gigaam-v4 (int8).
+
+    - Если `stt.backend != "gigaam"` — без изменений.
+    - Если `gigaam_model` не задан (None/пусто): при `allow_v4=True` пробует
+      `gigaam-v4-e2e-rnnt (int8)` с откатом на `gigaam-v3-e2e-rnnt` при недоступном кэше;
+      при `allow_v4=False` (нет Silero VAD, RMS-фолбэк) сразу берёт `gigaam-v3-e2e-rnnt`.
+    - Если `gigaam_model == gigaam-v4-e2e-rnnt`: при `allow_v4=False` откатывается на
+      `gigaam-v3-e2e-rnnt` с предупреждением (без Silero VAD v4 галлюцинирует на фоне);
+      при `allow_v4=True` пробует v4 и откатывается на v3 только при офлайн/битом кэше.
+    - Любая другая явно заданная модель (например, `gigaam-v3-e2e-rnnt`) уважается как есть.
+    """
+    build = STT if factory is None else factory
+    s = cfg.get("stt")
+    if not isinstance(s, dict) or s.get("backend") != "gigaam":
+        return build(cfg)
+
+    raw_live = s.get("live_gigaam_model")
+    if raw_live is not None and (isinstance(raw_live, bool) or not isinstance(raw_live, str)):
+        raise ValueError(f"stt.live_gigaam_model должен быть строкой или null, получено {raw_live!r}")
+    live_str = raw_live.strip() if isinstance(raw_live, str) else ""
+
+    raw_model = s.get("gigaam_model")
+    if raw_model is not None and (isinstance(raw_model, bool) or not isinstance(raw_model, str)):
+        raise ValueError(f"stt.gigaam_model должен быть строкой или null, получено {raw_model!r}")
+    model_str = raw_model.strip() if isinstance(raw_model, str) else ""
+
+    explicit_quant = "live_gigaam_quantization" in s or "gigaam_quantization" in s
+    raw_quant = s.get("live_gigaam_quantization") if "live_gigaam_quantization" in s else s.get("gigaam_quantization")
+    quant = normalize_quantization(raw_quant)
+
+    # Явное переопределение live_gigaam_model (не v4) или нестандартный gigaam_model уважается как есть.
+    if live_str and live_str != REBUILD_GIGAAM_MODEL:
+        live_cfg = {**cfg, "stt": {**s, "gigaam_model": live_str, "gigaam_quantization": quant}}
+        return build(live_cfg)
+    if not live_str and model_str and model_str not in (DEFAULT_GIGAAM_MODEL, REBUILD_GIGAAM_MODEL):
+        return build(cfg)
+
+    v3_cfg = _v3_fallback_cfg(cfg)
+    if not allow_v4:
+        if log is not None and (live_str == REBUILD_GIGAAM_MODEL or model_str == REBUILD_GIGAAM_MODEL):
+            log(f"живой STT: без Silero VAD модель {REBUILD_GIGAAM_MODEL} отключена — "
+                f"используется {DEFAULT_GIGAAM_MODEL}")
+        return build(v3_cfg)
+
+    target_quant = quant if explicit_quant else REBUILD_GIGAAM_QUANTIZATION
+    v4_cfg = {
+        **cfg,
+        "stt": {
+            **s,
+            "gigaam_model": REBUILD_GIGAAM_MODEL,
+            "gigaam_quantization": target_quant,
+        },
+    }
+    try:
+        return build(v4_cfg)
+    except Exception as exc:  # noqa: BLE001 — класс ошибки сужается _can_fallback_rebuild_error
+        if not _can_fallback_rebuild_error(
+            exc, explicit=bool(live_str or explicit_quant), quantization=target_quant
+        ):
+            raise
+        if log is not None:
+            log(f"живой STT {REBUILD_GIGAAM_MODEL} ({target_quant or 'fp32'}) недоступен "
+                f"({type(exc).__name__}: {exc}) — откат на {DEFAULT_GIGAAM_MODEL}")
+        return build(v3_cfg)
+
+
 class STT:
     def __init__(self, cfg: dict):
         import privacy

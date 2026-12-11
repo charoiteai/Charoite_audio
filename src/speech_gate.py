@@ -13,6 +13,8 @@ overlap_seconds` и зовёт гейт на каждом; пересборка 
 from __future__ import annotations
 
 from collections.abc import Callable
+import collections
+import dataclasses
 import pathlib
 import sys
 import threading
@@ -25,6 +27,14 @@ VAD_BACKENDS = ("auto", "silero", "rms")
 DEFAULT_VAD_BACKEND = "auto"
 DEFAULT_VAD_THRESHOLD = 0.30
 SILERO_MIN_FRAMES = 5
+#: Режимы нарезки живого потока: auto (VAD-фразы при Silero, иначе fixed) | vad | fixed.
+CHUNK_MODES = ("auto", "vad", "fixed")
+DEFAULT_CHUNK_MODE = "auto"
+DEFAULT_VAD_PAUSE_S = 0.40
+DEFAULT_VAD_MAX_S = 6.0
+DEFAULT_VAD_MIN_S = 0.60
+DEFAULT_VAD_PAD_S = 0.16
+DEFAULT_ECHO_TAIL_S = 0.35
 #: Частота → (размер окна фрейма, длина контекста) для Silero VAD v5/v6 ONNX.
 SILERO_RATES: dict[int, tuple[int, int]] = {
     16000: (512, 64),
@@ -86,6 +96,39 @@ def step_seconds(chunk_s: float, overlap_s: float) -> float:
     return chunk_s - overlap_s
 
 
+def _positive_float(audio: dict, key: str, default: float, *, allow_zero: bool = False) -> float:
+    raw = audio.get(key, default)
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise ValueError(f"audio.{key} должен быть числом, получено {raw!r}")
+    val = float(raw)
+    if (val < 0.0) if allow_zero else (val <= 0.0):
+        op = ">= 0" if allow_zero else "> 0"
+        raise ValueError(f"audio.{key} должен быть {op}, получено {val}")
+    return val
+
+
+def chunk_settings(audio: dict) -> tuple[str, float, float, float, float]:
+    """Параметры потоковой VAD-нарезки: (chunk_mode, pause_s, max_s, min_s, pad_s)."""
+    raw_mode = audio.get("chunk_mode", DEFAULT_CHUNK_MODE)
+    mode = str(raw_mode).strip().lower() if raw_mode is not None else DEFAULT_CHUNK_MODE
+    if mode not in CHUNK_MODES:
+        raise ValueError(
+            f"неизвестный audio.chunk_mode: {raw_mode!r} "
+            f"(ожидается {' | '.join(CHUNK_MODES)})"
+        )
+    pause_s = _positive_float(audio, "vad_pause_seconds", DEFAULT_VAD_PAUSE_S)
+    max_s = _positive_float(audio, "vad_max_chunk_seconds", DEFAULT_VAD_MAX_S)
+    min_s = _positive_float(audio, "vad_min_chunk_seconds", DEFAULT_VAD_MIN_S)
+    pad_s = _positive_float(audio, "vad_pad_seconds", DEFAULT_VAD_PAD_S, allow_zero=True)
+    if min_s > max_s:
+        raise ValueError(
+            f"audio.vad_min_chunk_seconds ({min_s}) не может превышать vad_max_chunk_seconds ({max_s})"
+        )
+    return mode, pause_s, max_s, min_s, pad_s
+
+
 def speech_starts(x: np.ndarray, sr: int, chunk_s: float, overlap_s: float,
                   vad_db: float, *,
                   gate: Callable[[np.ndarray], bool] | None = None) -> list[float]:
@@ -129,6 +172,13 @@ class SpeechGate:
             return _rms_above(mono, self.vad_db)
         return self._silero_speech(mono)
 
+    def _trip_to_rms(self, exc: Exception) -> None:
+        """Снять сломанную сессию Silero ONNX и перейти на RMS без потери захвата."""
+        self._sess = None
+        self.backend = "rms"
+        self.refusal = f"сбой Silero VAD ONNX ({type(exc).__name__}): {exc}"
+        print(f"[vad] {self.refusal} — откат на RMS ({self.vad_db:g} дБFS)", file=sys.stderr)
+
     def _silero_speech(self, mono: np.ndarray) -> bool:
         win, ctx_len = SILERO_RATES[self.sr]
         rem = len(mono) % win
@@ -156,12 +206,265 @@ class SpeechGate:
                             return True
                 return False
             except Exception as exc:  # noqa: BLE001 — откат на RMS без потери захвата звука
-                self._sess = None
-                self.backend = "rms"
-                self.refusal = f"сбой Silero VAD ONNX ({type(exc).__name__}): {exc}"
-                print(f"[vad] {self.refusal} — откат на RMS ({self.vad_db:g} дБFS)",
-                      file=sys.stderr)
+                self._trip_to_rms(exc)
                 return _rms_above(mono, self.vad_db)
+
+    def score_frames(self, frames: np.ndarray, *,
+                     state: np.ndarray,
+                     ctx: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        """Прогнать последовательные полные фреймы через Silero с переносом RNN-состояния.
+
+        Возвращает `(probs, new_state, new_ctx)` или `None`, если Silero недоступен
+        или упал в рантайме (с тем же откатом `self.backend = 'rms'`)."""
+        if self._sess is None or self.sr not in SILERO_RATES:
+            return None
+        win, ctx_len = SILERO_RATES[self.sr]
+        mono = _to_mono_float32(frames)
+        n_frames = len(mono) // win
+        if n_frames == 0:
+            return np.empty(0, dtype=np.float32), state, ctx
+        used = mono[:n_frames * win]
+        if len(ctx) != ctx_len:
+            ctx = np.zeros(ctx_len, dtype=np.float32)
+        buf = np.concatenate([ctx, used])
+        sr_arr = np.array(self.sr, dtype=np.int64)
+        probs = np.empty(n_frames, dtype=np.float32)
+        cur_state = state
+        with self._lock:
+            sess = self._sess
+            if sess is None:
+                return None
+            try:
+                for i in range(n_frames):
+                    start = i * win
+                    inp = buf[start:start + ctx_len + win][None, :]
+                    out, cur_state = sess.run(None, {"input": inp, "state": cur_state, "sr": sr_arr})
+                    probs[i] = float(out[0, 0])
+            except Exception as exc:  # noqa: BLE001 — откат на RMS без потери захвата звука
+                self._trip_to_rms(exc)
+                return None
+        new_ctx = buf[n_frames * win:n_frames * win + ctx_len].copy()
+        return probs, cur_state, new_ctx
+
+
+@dataclasses.dataclass(frozen=True)
+class PhraseSlice:
+    """Готовая речевая фраза в абсолютных координатах оси сэмплов канала."""
+    start: int
+    end: int
+    from_cap: bool
+    has_next_overlap: bool
+    speech_s: float
+
+
+@dataclasses.dataclass(frozen=True)
+class CutterStep:
+    """Результат одного прохода потокового VAD-сегментатора по снимку буфера."""
+    slices: tuple[PhraseSlice, ...]
+    consume_until: int
+    active_span: tuple[int, int] | None
+    gate_ticks: tuple[tuple[float, float], ...]
+    failed: bool = False
+
+
+class VadPhraseCutter:
+    """Потоковая нарезка фраз по паузам Silero VAD в координатах оси `_appended`.
+
+    Работает строго на абсолютных индексах сэмплов: возвращает `consume_until`,
+    чтобы `AudioHub` резал `_bufs` под `_lock` без гонки с потолком `BUF_CAP_S`.
+    Параллельно ведёт совместимый с `speech_starts` счётчик окон `chunk_s/step_s`
+    на тех же Silero-вероятностях кадров (без повторных вызовов ONNX), чтобы
+    `owner_voice.call_from_gate` сходился между живым потоком и пересборкой."""
+
+    def __init__(self, gate: SpeechGate, *,
+                 pause_s: float = DEFAULT_VAD_PAUSE_S,
+                 max_s: float = DEFAULT_VAD_MAX_S,
+                 min_s: float = DEFAULT_VAD_MIN_S,
+                 pad_s: float = DEFAULT_VAD_PAD_S,
+                 overlap_s: float = 0.5,
+                 gate_chunk_s: float = 3.0,
+                 gate_overlap_s: float = 0.5):
+        if gate.sr not in SILERO_RATES:
+            raise ValueError(f"VadPhraseCutter поддерживает 8000/16000 Гц, получено {gate.sr}")
+        self._gate = gate
+        self.sr = gate.sr
+        self._win, self._ctx_len = SILERO_RATES[self.sr]
+        frame_s = self._win / self.sr
+        self._pause_frames = max(1, int(round(pause_s / frame_s)))
+        self._max_samples = max(self._win, int(round(max_s * self.sr)))
+        self._min_samples = max(self._win, int(round(min_s * self.sr)))
+        self._pad_samples = max(0, int(round(pad_s * self.sr)))
+        self._overlap_samples = max(0, min(self._max_samples - self._win, int(round(overlap_s * self.sr))))
+        self._state = np.zeros((2, 1, 128), dtype=np.float32)
+        self._ctx = np.zeros(self._ctx_len, dtype=np.float32)
+        self._cursor: int | None = None
+        self._in_speech = False
+        self._sp_start = 0
+        self._last_speech_end = 0
+        self._hits = 0
+        self._hit_ends: collections.deque[int] = collections.deque()
+        self._sil = 0
+        self._from_cap = False
+        # Совместимый с speech_starts счётчик 3.0/0.5 с окон для note_gate.
+        self._g_need_f = max(1, int(round(gate_chunk_s / frame_s)))
+        self._g_step_f = max(1, int(round(step_seconds(gate_chunk_s, gate_overlap_s) / frame_s)))
+        self._g_step_s = step_seconds(gate_chunk_s, gate_overlap_s)
+        self._g_next_start_f = 0
+        self._g_frame_idx = 0
+        self._g_flags: list[int] = []
+        self._g_origin_f = 0
+
+    def _reset_speech(self) -> None:
+        self._in_speech = False
+        self._hits = 0
+        self._hit_ends.clear()
+        self._sil = 0
+        self._from_cap = False
+
+    def _push_gate_frame(self, is_hit: bool, out_ticks: list[tuple[float, float]]) -> None:
+        self._g_flags.append(1 if is_hit else 0)
+        self._g_frame_idx += 1
+        need_hits = min(self._gate.min_frames, self._g_need_f)
+        while self._g_next_start_f + self._g_need_f <= self._g_frame_idx:
+            rel = self._g_next_start_f - self._g_origin_f
+            if rel >= 0:
+                window_hits = sum(self._g_flags[rel:rel + self._g_need_f])
+                if window_hits >= need_hits:
+                    out_ticks.append((self._g_next_start_f * self._win / self.sr, self._g_step_s))
+            self._g_next_start_f += self._g_step_f
+        trim = self._g_next_start_f - self._g_origin_f
+        if trim:
+            del self._g_flags[:trim]
+            self._g_origin_f = self._g_next_start_f
+
+    def process(self, buf: np.ndarray, buf_start: int) -> CutterStep:
+        """Обработать новые полные фреймы в `buf` (чей индекс 0 = `buf_start`)."""
+        buf_end = buf_start + len(buf)
+        if self._cursor is None:
+            self._cursor = buf_start
+            self._g_origin_f = buf_start // self._win
+            self._g_frame_idx = self._g_origin_f
+            self._g_next_start_f = self._g_origin_f
+        elif buf_start > self._cursor:
+            # Буфер обрезан потолком BUF_CAP_S: сбрасываем RNN-состояние, незавершённую
+            # фразу и синхронизируем ось, чтобы новая речь не наследовала чужое from_cap.
+            self._state = np.zeros((2, 1, 128), dtype=np.float32)
+            self._ctx = np.zeros(self._ctx_len, dtype=np.float32)
+            self._cursor = buf_start
+            self._reset_speech()
+            self._last_speech_end = buf_start
+            self._g_flags.clear()
+            self._g_origin_f = buf_start // self._win
+            self._g_frame_idx = self._g_origin_f
+            self._g_next_start_f = max(self._g_next_start_f, self._g_origin_f)
+
+        avail = buf_end - self._cursor
+        n_frames = avail // self._win
+        if not n_frames:
+            active = (self._sp_start, self._cursor) if self._hits else None
+            consume = max(buf_start, self._sp_start) if self._in_speech else max(buf_start, self._cursor - self._pad_samples)
+            return CutterStep((), consume, active, ())
+
+        rel_start = self._cursor - buf_start
+        chunk_frames = buf[rel_start:rel_start + n_frames * self._win]
+        scored = self._gate.score_frames(chunk_frames, state=self._state, ctx=self._ctx)
+        if scored is None:
+            return CutterStep((), buf_start, None, (), failed=True)
+        probs, self._state, self._ctx = scored
+
+        slices: list[PhraseSlice] = []
+        gate_ticks: list[tuple[float, float]] = []
+        thr = self._gate.threshold
+        min_frames = self._gate.min_frames
+
+        for i in range(n_frames):
+            f_start = self._cursor + i * self._win
+            f_end = f_start + self._win
+            hit = float(probs[i]) >= thr
+            self._push_gate_frame(hit, gate_ticks)
+            if hit:
+                if not self._in_speech:
+                    self._in_speech = True
+                    self._sp_start = max(buf_start, f_start - self._pad_samples)
+                    self._hits = 0
+                    self._hit_ends.clear()
+                    self._sil = 0
+                    self._from_cap = False
+                self._hits += 1
+                self._hit_ends.append(f_end)
+                self._sil = 0
+                self._last_speech_end = f_end
+                if f_end - self._sp_start >= self._max_samples:
+                    if self._hits >= min_frames:
+                        step_samples = max(self._win, (f_end - self._sp_start) - self._overlap_samples)
+                        slices.append(PhraseSlice(
+                            start=self._sp_start,
+                            end=f_end,
+                            from_cap=self._from_cap,
+                            has_next_overlap=True,
+                            speech_s=step_samples / self.sr,
+                        ))
+                    self._sp_start = max(buf_start, f_end - self._overlap_samples)
+                    while self._hit_ends and self._hit_ends[0] <= self._sp_start:
+                        self._hit_ends.popleft()
+                    self._hits = len(self._hit_ends)
+                    self._from_cap = True
+            elif self._in_speech:
+                self._sil += 1
+                if self._sil >= self._pause_frames:
+                    seg_end = min(f_end, self._last_speech_end + self._pad_samples)
+                    need_samples = (
+                        min(self._min_samples, max(self._win, self._overlap_samples))
+                        if self._from_cap else self._min_samples
+                    )
+                    if self._hits >= min_frames and (seg_end - self._sp_start) >= need_samples:
+                        slices.append(PhraseSlice(
+                            start=self._sp_start,
+                            end=seg_end,
+                            from_cap=self._from_cap,
+                            has_next_overlap=False,
+                            speech_s=(seg_end - self._sp_start) / self.sr,
+                        ))
+                    self._reset_speech()
+
+        self._cursor += n_frames * self._win
+        active = (self._sp_start, self._cursor) if self._hits else None
+        if self._in_speech:
+            consume = max(buf_start, self._sp_start)
+        else:
+            consume = max(buf_start, self._cursor - self._pad_samples)
+        return CutterStep(tuple(slices), consume, active, tuple(gate_ticks))
+
+
+def trim_echo_spans(mic_start_t: float, mic_end_t: float,
+                    bh_intervals: list[tuple[float, float]] | tuple[tuple[float, float], ...],
+                    *, tail_s: float = DEFAULT_ECHO_TAIL_S,
+                    min_keep_s: float = DEFAULT_VAD_MIN_S) -> tuple[tuple[float, float], ...]:
+    """Вычесть интервалы речи `blackhole` (+акустический хвост `tail_s`) из `[mic_start_t, mic_end_t]`.
+
+    Возвращает кортеж чистых непокрытых отрезков длиной `>= min_keep_s`, никогда
+    не склеивая края поверх эха посередине фразы."""
+    cur = mic_start_t
+    uncovered: list[tuple[float, float]] = []
+    for a, b in sorted(bh_intervals):
+        hi = min(a, mic_end_t)
+        if hi - cur >= min_keep_s:
+            uncovered.append((cur, hi))
+        cur = max(cur, min(mic_end_t, b + tail_s))
+    if mic_end_t - cur >= min_keep_s:
+        uncovered.append((cur, mic_end_t))
+    return tuple(uncovered)
+
+
+def trim_echo_span(mic_start_t: float, mic_end_t: float,
+                   bh_intervals: list[tuple[float, float]] | tuple[tuple[float, float], ...],
+                   *, tail_s: float = DEFAULT_ECHO_TAIL_S,
+                   min_keep_s: float = DEFAULT_VAD_MIN_S) -> tuple[float, float] | None:
+    """Одиночная проекция `trim_echo_spans`: самый длинный чистый отрезок `>= min_keep_s` или `None`."""
+    spans = trim_echo_spans(mic_start_t, mic_end_t, bh_intervals, tail_s=tail_s, min_keep_s=min_keep_s)
+    if not spans:
+        return None
+    return max(spans, key=lambda item: item[1] - item[0])
 
 
 def _check_vad_file(path: pathlib.Path) -> tuple[str | None, bool]:

@@ -200,12 +200,17 @@ class Heard:
         self.bh_heard = True
         if self.call:
             return
-        self._gate.append(at_s)
-        while self._gate and self._gate[0] < at_s - CALL_WINDOW_S + step_s:
+        self._gate.append((at_s, step_s))
+        while self._gate and self._gate[0][0] < at_s + step_s - CALL_WINDOW_S:
             self._gate.popleft()
-        if len(self._gate) * step_s >= CALL_MIN_SPEECH_S:
+        if sum(s for _, s in self._gate) >= CALL_MIN_SPEECH_S:
             self.call = True
             self._gate.clear()
+
+    def note_gate_ticks(self, ticks) -> None:
+        """Пакет тиков речевого гейта системного канала из VAD-сегментатора (№1234)."""
+        for at_s, step_s in ticks:
+            self.note_gate(at_s, step_s, is_mic=False)
 
     def _text_hit(self, voice: int | None) -> None:
         """Зачесть текстовое совпадение голосу — ТОЛЬКО телеметрия.

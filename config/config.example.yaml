@@ -9,6 +9,11 @@ audio:
   vad_energy_db: -55      # порог тишины для RMS-гейта; тише — чувствительнее
   # vad_backend: auto     # auto (Silero VAD v6.3 при наличии models/vad/silero_vad.onnx, иначе RMS) | silero | rms
   # vad_threshold: 0.30   # порог вероятности речи Silero VAD (0..1)
+  # chunk_mode: auto      # auto (VAD-фразы при Silero, иначе fixed) | vad | fixed
+  # vad_pause_seconds: 0.40       # пауза для закрытия фразы в VAD-режиме
+  # vad_max_chunk_seconds: 6.0    # потолок длины одной фразы (при превышении — срез с overlap_seconds)
+  # vad_min_chunk_seconds: 0.60   # минимальная длина речевой фразы
+  # vad_pad_seconds: 0.16         # запас тишины по краям фразы
   record: true            # писать полную запись для оффлайн-пересборки стенограммы
   record_keep_days: 2     # записи удаляются через N дней (приватность)
   import_keep_days: 2     # копии импортированных записей (done/ и аудио-Исходник в архиве) — через N дней после импорта (независимо от record_keep_days)
@@ -27,7 +32,11 @@ audio:
 stt:
   backend: gigaam         # gigaam (русский, быстрый) | parakeet | whisper
   gigaam_model: gigaam-v3-e2e-rnnt
-  # gigaam_quantization: int8       # опционально для живого gigaam (null/пусто = fp32)
+  # По умолчанию живой поток (при Silero VAD) и пересборка берут gigaam-v4-e2e-rnnt (int8)
+  # с безопасным откатом на gigaam-v3-e2e-rnnt офлайн или без Silero VAD.
+  # Переопределение живой модели:
+  # live_gigaam_model: gigaam-v3-e2e-rnnt
+  # live_gigaam_quantization: int8
   # Пересборка (src/rebuild_transcript.py) для gigaam по умолчанию использует
   # gigaam-v4-e2e-rnnt с int8 на длинных репликах диаризации; переопределение:
   # rebuild_gigaam_model: gigaam-v4-e2e-rnnt

@@ -1032,7 +1032,15 @@ def main():
     try:
         privacy.chat_model_url(cfg)
         emit({"type": "status", "text": "Загружаю модели…"})
-        stt = STT(cfg)
+        vad_gate = speech_gate.build_gate(cfg["audio"], sr=int(cfg["audio"]["samplerate"]))
+        req_chunk_mode = speech_gate.chunk_settings(cfg["audio"])[0]
+        from stt import load_live_stt
+        stt = load_live_stt(
+            cfg,
+            allow_v4=(vad_gate.backend == "silero" and req_chunk_mode in ("auto", "vad")),
+            factory=STT,
+            log=lambda msg: print(f"[stt] {msg}", file=sys.stderr, flush=True),
+        )
         llm = LLM(cfg)
     except privacy.PrivacyRefused as e:
         emit_error(str(e), reason="privacy_refused")   # причина — значением, текст — человеку
@@ -1087,7 +1095,7 @@ def main():
     # Штамп записи — тот же, что у стенограммы: rebuild_transcript ищет .wav
     # по имени .md, и разъехавшиеся на границе минуты штампы означали молча
     # пропущенную финальную пересборку.
-    hub = AudioHub.for_meeting(cfg, stamp=tr.stamp)
+    hub = AudioHub.for_meeting(cfg, stamp=tr.stamp, gate=vad_gate)
     # След события канала в документах встречи (№234): сайдкар (долговечно),
     # хвост «Ко-мышления» стенограммы и нить — одним владельцем по структурному
     # событию хаба, не по подстрокам статуса
@@ -1605,7 +1613,7 @@ def main():
             next_lagging = stt_runtime.should_shed_diarization(
                 backlog_seconds=backlog,
                 active=lagging,
-                chunk_seconds=hub.chunk_s,
+                chunk_seconds=hub.shed_chunk_s,
             )
             if stt_runtime.lag_transition(lagging, next_lagging):
                 lagging = next_lagging
@@ -1638,6 +1646,10 @@ def main():
                     print(f"stt-health state=healthy backlog_s={backlog:.1f}",
                           file=sys.stderr, flush=True)
                 report_progress(force=True)
+            if hub.chunk_mode == "vad":
+                heard_by_channel.note_gate_ticks(hub.drain_gate_ticks())
+                if heard_by_channel.call:
+                    hub.set_call()
             if not batch:
                 mark_stt_stage("idle")
                 report_progress()
@@ -1672,12 +1684,17 @@ def main():
                 # (см. ниже по main), и тогда микрофон считался бы чужим
                 # каналом — признак «звонок» взводила бы первая же реплика
                 # владельца, а правило `alone` умирало (ревью 20.08, DeepSeek).
-                heard_by_channel.note_gate(placed.start / hub.sr, gate_step_s,
-                                           is_mic=chan.is_mic(speaker))
-                if heard_by_channel.call:
-                    # звонок идёт — признак мёртвого содержимого канала собеседников
-                    # судит хаб по своим часам (№654); липкий, повтор безвреден
-                    hub.set_call()
+                if hub.chunk_mode != "vad":
+                    heard_by_channel.note_gate(placed.start / hub.sr, gate_step_s,
+                                               is_mic=chan.is_mic(speaker))
+                    if heard_by_channel.call:
+                        # звонок идёт — признак мёртвого содержимого канала собеседников
+                        # судит хаб по своим часам (№654); липкий, повтор безвреден
+                        hub.set_call()
+                placed_step_s = (
+                    placed.step_s if placed.step_s is not None
+                    else (spk_tracker.step_s if spk_tracker is not None and hasattr(spk_tracker, "step_s") else gate_step_s)
+                )
                 # Позиционная раскладка (ревью 15.08): если в чанке говорили
                 # несколько человек кусками от секунды, распознаём по кускам —
                 # текст на границе реплик перестаёт уходить чужому голосу
@@ -1718,7 +1735,11 @@ def main():
                     try:
                         # упала — (None, True): jobs_for даст канальную метку без
                         # voice_label, повторного вызова трекера нет (ревью 15.08 ×2)
-                        res, split_failed = stt_runtime.guarded_split(spk_tracker, chunk, speaker)
+                        res, split_failed = stt_runtime.guarded_split(
+                            spk_tracker, chunk, speaker,
+                            step_s=(placed_step_s if hub.chunk_mode == "vad" else None),
+                            allow_defer=placed.has_next_overlap,
+                        )
                     finally:
                         cycle_diarization_ms += (
                             time.monotonic() - diarization_started) * 1000
@@ -1757,7 +1778,8 @@ def main():
                                                    tracker=res, tracker_jobs=tracker_jobs,
                                                    stream_dead=nemotron_shadow.dead,
                                                    neutral=chan.label_names_nobody(speaker),
-                                                   step_s=spk_tracker.step_s))
+                                                   step_s=(placed_step_s if hub.chunk_mode == "vad" else spk_tracker.step_s),
+                                                   allow_defer=placed.has_next_overlap))
                     except Exception as e:  # noqa: BLE001 — раскладка по потоку и её запас упали: чанк — трекеру
                         # строку журнала label_chunk уже записал (fallback build_failed);
                         # нить STT не умирает молча (выходной круг GLM по №478 B, I1)

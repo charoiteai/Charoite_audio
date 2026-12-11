@@ -117,6 +117,7 @@ def plan_pieces(raw: list[tuple[float, float, int | None]], chunk_len: int,
                 sr: int, *, min_stt: float = 1.0, pad: float = 0.25,
                 gap: float = 0.4, edge_eps: float = 0.05,
                 step_s: float = 2.5,
+                allow_defer: bool = True,
                 barriers: list[tuple[float, float, int | None]] = ()) -> tuple[
                     list[tuple[float, float, int, float, float]],
                     bool,
@@ -150,7 +151,7 @@ def plan_pieces(raw: list[tuple[float, float, int | None]], chunk_len: int,
     for start, end, voice in raw:
         if voice is None:
             continue
-        if end > total_s - edge_eps and start >= step_s - edge_eps:
+        if allow_defer and end > total_s - edge_eps and start >= step_s - edge_eps:
             deferred = True
             continue
         kept.append((start, end, voice))
@@ -281,6 +282,7 @@ def settle(pieces: list[Piece], *, talk: dict[int, float], last: int | None,
 
 def stream_split(raw: list[tuple[float, float, int]], chunk_len: int, sr: int, *,
                  step_s: float, min_stt: float = 1.0, unknown_speech: bool = False,
+                 allow_defer: bool = True,
                  barriers: list[tuple[float, float, int | None]] = ()) -> SplitResult:
     """Раскладка чанка по сегментам потока Nemotron (№478 B): те же окна (`plan_pieces`), тот
     же учёт окон и тот же итог (`settle`), что у трекера, — меняется только источник голоса.
@@ -291,7 +293,7 @@ def stream_split(raw: list[tuple[float, float, int]], chunk_len: int, sr: int, *
     сегментов трекера: от него зависит, кто главный при равенстве секунд."""
     raw = sorted(raw, key=lambda r: r[0])
     windows, deferred, kept = plan_pieces(raw, chunk_len, sr, min_stt=min_stt, step_s=step_s,
-                                          barriers=barriers)
+                                          allow_defer=allow_defer, barriers=barriers)
     overlap = window_overlap_of(windows)
     kept_keys = set(kept)
     talk: dict[int, float] = {}
@@ -421,7 +423,8 @@ UNLABELLED_S = 0.4
 
 def stream_layout(raw: list[tuple[float, float, int]], speech: list[tuple[int, int, int | None]],
                   chunk_len: int, sr: int, *, step_s: float, min_stt: float = 1.0,
-                  bounded: bool = True) -> tuple[SplitResult, list[tuple[int, int, int | None]], int]:
+                  bounded: bool = True,
+                  allow_defer: bool = True) -> tuple[SplitResult, list[tuple[int, int, int | None]], int]:
     """Раскладка чанка режима `on` с сохранением речи (финальный Opus по №478 B, C1): поток
     говорит, КТО, но не решает, ЧТО распознавать, — каждый сэмпл речи трекера (`speech`,
     то, что распознал бы `off`) лежит ровно в одном задании.
@@ -442,14 +445,15 @@ def stream_layout(raw: list[tuple[float, float, int]], speech: list[tuple[int, i
 
     Возвращает (раскладка потока, задания трекера (начало, конец, голос), потерянные сэмплы)."""
     raw = sorted(raw, key=lambda r: r[0])
-    windows, _deferred, _kept = plan_pieces(raw, chunk_len, sr, min_stt=min_stt, step_s=step_s)
+    windows, _deferred, _kept = plan_pieces(raw, chunk_len, sr, min_stt=min_stt, step_s=step_s,
+                                            allow_defer=allow_defer)
     covered = [(int(rs * sr), int(re_ * sr)) for _a, _b, _v, rs, re_ in windows]
     min_len = round(UNLABELLED_S * sr)
     if not bounded and covered:
         speech = []                            # границ нет — окна потока решают сами
     extra, _short = uncovered(speech, covered, min_len)
     res = stream_split(raw, chunk_len, sr, step_s=step_s, min_stt=min_stt,
-                       unknown_speech=bool(extra),
+                       unknown_speech=bool(extra), allow_defer=allow_defer,
                        barriers=[(a / sr, b / sr, None) for a, b, _v in extra])
     # потери — всё, что из речи трекера не попало в звук STT на самом деле (окна с запасом,
     # чанк целиком, задания трекера), любой длины: и край короче порога, и то, что не
@@ -540,7 +544,8 @@ class StreamVoices:
              tracker: SplitResult | None,
              tracker_jobs: list[tuple[np.ndarray, int | None, np.ndarray | None]] | None,
              neutral: bool, step_s: float, min_stt: float = 1.0,
-             stream_dead: bool = False) -> tuple[list[Job] | None, dict]:
+             stream_dead: bool = False,
+             allow_defer: bool = True) -> tuple[list[Job] | None, dict]:
         """Задания чанка и поля строки журнала. segs — сегменты потока (начало, конец, слот)
         на оси хаба, задевающие чанк с началом `origin`; None — метки нет (решила тень).
         Пусто — поток в чанке речи не слышит: подписывать нечем, куски — трекеру."""
@@ -560,7 +565,8 @@ class StreamVoices:
             return self.fallback(tracker_jobs, stream_dead=stream_dead), {"source": "tracker", "fallback": "no_speech"}
         speech = tracker_speech(tracker, n, neutral=neutral)
         res, extra_spans, lost = stream_layout(raw, speech, n, self._sr, step_s=step_s, min_stt=min_stt,
-                                               bounded=tracker is not None and tracker.pieces is not None)
+                                               bounded=tracker is not None and tracker.pieces is not None,
+                                               allow_defer=allow_defer)
         jobs = jobs_for(res, chunk, channel_label_neutral=neutral) or []
         bounds = ([(p.raw_start, p.raw_end) for p in heard_pieces(res, channel_label_neutral=neutral)]
                   if res.pieces else [(0, n)])
@@ -860,7 +866,8 @@ class SegmentTracker:
         self._centroids[i] = c / float(np.linalg.norm(c))
         self._counts[i] += weight
 
-    def split(self, chunk: np.ndarray, channel: str = "_default") -> SplitResult:
+    def split(self, chunk: np.ndarray, channel: str = "_default", *,
+              step_s: float | None = None, allow_defer: bool = True) -> SplitResult:
         """Позиционная раскладка чанка: окна STT по голосам вместо одной метки.
 
         Назначение голосов идёт по снапшоту центроидов, а дообучение и
@@ -916,9 +923,11 @@ class SegmentTracker:
             entries.append((start_s, end_s, seconds, emb, voice))
 
         raw = [(s, e, v) for s, e, _sec, _emb, v in entries]
+        eff_step = self.step_s if step_s is None else step_s
         windows, deferred, kept = plan_pieces(raw, len(chunk), self.sr,
                                               min_stt=self.min_stt,
-                                              step_s=self.step_s)
+                                              step_s=eff_step,
+                                              allow_defer=allow_defer)
         kept_keys = {(s, e, v) for s, e, v in kept}
         window_overlap = window_overlap_of(windows)
 
@@ -985,6 +994,16 @@ class SegmentTracker:
         unknown_speech = any(v is None for _s, _e, _sec, _emb, v in entries)
         res = settle(pieces, talk=talk, last=last, assigned_excluded=assigned_excluded,
                      unknown_speech=unknown_speech)
+        # Короткая односпикерная VAD-фраза без правого перекрытия (`allow_defer=False`,
+        # например «Да, понял» длиной 0.7–1.2 с): голос один и уже выучен, чужой речи нет,
+        # но сырой сегмент короче `min_stt=1.0` — распознаём фразу целиком, а не теряем её (№1234).
+        if not pieces and not allow_defer and not deferred and not unknown_speech:
+            if entries and all(v is not None and v >= 0 for _s, _e, _sec, _emb, v in entries):
+                known_voices = {v for _s, _e, _sec, _emb, v in entries}
+                if len(known_voices) == 1:
+                    only_voice = next(iter(known_voices)) + 1
+                    self._last_by_channel[channel] = only_voice
+                    return SplitResult(None, only_voice)
         if pieces and res.main is not None:
             self._last_by_channel[channel] = res.main
         return res

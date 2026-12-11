@@ -122,6 +122,8 @@ class Placed:
     chunk: np.ndarray
     start: int
     seq: tuple[str, int]
+    step_s: float | None = None
+    has_next_overlap: bool = True
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -704,7 +706,8 @@ class AudioHub:
 
     def __init__(self, cfg: dict, stamp: str | None = None, *,
                  captures: abc.Iterable = (), sources: abc.Iterable[str] = (),
-                 system_origin: dict | None = None):
+                 system_origin: dict | None = None,
+                 gate: speech_gate.SpeechGate | None = None):
         """Состояние хаба — и только оно. Ни одного вызова наружу: устройства
         находит `discover_captures`, боевой путь собирает хаб через
         `for_meeting`. Раньше конструктор трогал ScreenCaptureKit/PortAudio, и
@@ -733,7 +736,18 @@ class AudioHub:
                         "mic": channel_labels.mic_label_for(cfg, self.SPEAKER["blackhole"])}
         self.sr = int(a["samplerate"])
         self.chunk_s, self.overlap_s, self.vad_db = speech_gate.settings(a)
-        self._gate = speech_gate.build_gate(a, sr=self.sr)
+        self._gate = gate if gate is not None else speech_gate.build_gate(a, sr=self.sr)
+        req_mode, self.vad_pause_s, self.vad_max_s, self.vad_min_s, self.vad_pad_s = (
+            speech_gate.chunk_settings(a)
+        )
+        self.chunk_mode = (
+            "vad" if req_mode in ("auto", "vad") and getattr(self._gate, "backend", None) == "silero"
+            else "fixed"
+        )
+        self._cutters: dict[str, speech_gate.VadPhraseCutter] = {}
+        self._axis_time: dict[str, tuple[int, float]] = {}
+        self._bh_intervals: collections.deque[tuple[float, float]] = collections.deque()
+        self._pending_gate_ticks: list[tuple[float, float]] = []
         self.record_on = bool(a.get("record", True))
         self.record_keep_days = a.get("record_keep_days", 2)
         # Порог места читается здесь, а не в момент проверки: битый ключ
@@ -864,13 +878,14 @@ class AudioHub:
             self._frame_listeners = self._frame_listeners + (fn,)
 
     @classmethod
-    def for_meeting(cls, cfg: dict, stamp: str | None = None) -> "AudioHub":
+    def for_meeting(cls, cfg: dict, stamp: str | None = None, *,
+                    gate: speech_gate.SpeechGate | None = None) -> "AudioHub":
         """Боевой путь: найти устройства и собрать хаб. Единственное место,
         где конструирование хаба трогает ScreenCaptureKit и PortAudio."""
         a = cfg["audio"]
         found = discover_captures(a["device"], int(a["samplerate"]))
         return cls(cfg, stamp, captures=found.captures, sources=found.sources,
-                   system_origin=found.system_origin)
+                   system_origin=found.system_origin, gate=gate)
 
     # Уведомлений со звуком за встречу — не больше трёх: флапающий поток
     # (то пишется, то нет) иначе звенел бы каждые полторы минуты до конца
@@ -2044,11 +2059,17 @@ class AudioHub:
         закрывается молча, новый не открывается (две тревоги о том же — DS in1)."""
         if self._channel_closed:
             return
+        step = speech_gate.step_seconds(self.chunk_s, self.overlap_s)
         with self._lock:
             ts = self._content_ts.get(label)
-            while self._mic_speech and self._mic_speech[0] < now - CONTENT_SILENT_S:
-                self._mic_speech.popleft()
-            mic_chunks = len(self._mic_speech)
+            while self._mic_speech:
+                head = self._mic_speech[0]
+                head_ts = head[0] if isinstance(head, tuple) else head
+                if head_ts < now - CONTENT_SILENT_S:
+                    self._mic_speech.popleft()
+                else:
+                    break
+            mic_s = sum(item[1] if isinstance(item, tuple) else step for item in self._mic_speech)
         opened = self._silent_open.get(label)
         if label in self._lost:
             # потеря забирает интервал себе (одна тревога о канале): защёлка
@@ -2066,8 +2087,7 @@ class AudioHub:
         since = max(ts, self._content_floor.get(label, ts))
         if now - since < CONTENT_SILENT_S:
             return
-        step = speech_gate.step_seconds(self.chunk_s, self.overlap_s)
-        if mic_chunks * step / CONTENT_SILENT_S < CONTENT_MIC_SHARE:
+        if mic_s / CONTENT_SILENT_S < CONTENT_MIC_SHARE:
             return                    # микрофон тоже молчит — звонок кончился, а не канал умер
         self._silent_open[label] = since  # защёлка до события: следующий проход не повторит
         self._channel_event(CH_SILENT, label, now, since, now - since,
@@ -2175,8 +2195,10 @@ class AudioHub:
             # счётчик оси — вместе с буфером и только после того, как блок в него лёг:
             # блок, упавший на склейке, не сдвигает начала следующих чанков (выходной
             # круг 1 по №478 A1, M1); до слушателей такой блок тоже не доходит
+            end_sample = start + len(part)
             self._bufs[label] = merged
-            self._appended[label] = start + len(part)
+            self._appended[label] = end_sample
+            self._axis_time[label] = (end_sample, time.monotonic())
         return dropped, start
 
     def health_snapshot(self, *, now: float | None = None) -> dict[str, object]:
@@ -2331,8 +2353,176 @@ class AudioHub:
         """Готовые речевые чанки по каналам: [(speaker, chunk)] — проекция pull_placed."""
         return [(p.speaker, p.chunk) for p in self.pull_placed()]
 
+    def drain_gate_ticks(self) -> list[tuple[float, float]]:
+        """Забрать накопленные 2.5 с тики гейта канала собеседников (VAD-режим, №1234)."""
+        with self._lock:
+            ticks = list(self._pending_gate_ticks)
+            self._pending_gate_ticks.clear()
+        return ticks
+
+    def _cutter_for(self, label: str) -> speech_gate.VadPhraseCutter:
+        c = self._cutters.get(label)
+        if c is None:
+            c = self._cutters[label] = speech_gate.VadPhraseCutter(
+                self._gate,
+                pause_s=self.vad_pause_s,
+                max_s=self.vad_max_s,
+                min_s=self.vad_min_s,
+                pad_s=self.vad_pad_s,
+                overlap_s=self.overlap_s,
+                gate_chunk_s=self.chunk_s,
+                gate_overlap_s=self.overlap_s,
+            )
+        return c
+
+    @property
+    def shed_chunk_s(self) -> float:
+        """Потолок длительности среза для порога разгрузки диаризации (№1234)."""
+        return max(self.chunk_s, self.vad_max_s) if self.chunk_mode == "vad" else self.chunk_s
+
+    def _sample_to_mono(self, sample: int, ref: tuple[int, float]) -> float:
+        return ref[1] - (ref[0] - sample) / self.sr
+
+    def _next_seq(self, label: str, *, continuous: bool) -> tuple[str, int]:
+        """Выделить номер среза: непрерывные куски одной фразы идут подряд, разрыв — +2."""
+        with self._lock:
+            if label in self.chunk_no and not continuous:
+                self.chunk_no[label] += 1
+            self.chunk_no[label] = self.chunk_no.get(label, -1) + 1
+            return (label, self.chunk_no[label])
+
+    def _pull_placed_vad(self) -> list[Placed]:
+        """Потоковая VAD-нарезка фраз по паузам Silero с интервальным эходавом (№1234)."""
+        now_mono = time.monotonic()
+        with self._lock:
+            snaps = {}
+            for label, buf in self._bufs.items():
+                appended = self._appended.get(label, 0)
+                buf_start = appended - len(buf)
+                ref = self._axis_time.get(label, (appended, now_mono))
+                # Массивы под self._bufs иммутабельны (_append_at пересоздаёт через concatenate),
+                # поэтому под замком достаточно ссылки без копирования на каждом 100-мс тике.
+                snaps[label] = (buf, buf_start, ref)
+        # Сначала blackhole: его интервалы речи нужны для интервального эходава микрофона.
+        ordered = (["blackhole"] + [k for k in snaps if k != "blackhole"]
+                   if "blackhole" in snaps else list(snaps))
+        steps: dict[str, speech_gate.CutterStep] = {}
+        for label in ordered:
+            buf, buf_start, _ref = snaps[label]
+            step = self._cutter_for(label).process(buf, buf_start)
+            if step.failed:
+                self.chunk_mode = "fixed"
+                self._cutters.clear()
+                return self._pull_placed_fixed()
+            steps[label] = step
+
+        with self._lock:
+            for label, step in steps.items():
+                cur_buf = self._bufs.get(label)
+                if cur_buf is None:
+                    continue
+                cur_start = self._appended.get(label, 0) - len(cur_buf)
+                drop = max(0, step.consume_until - cur_start)
+                if drop:
+                    self._bufs[label] = cur_buf[drop:]
+
+        bh_active: tuple[float, float] | None = None
+        if "blackhole" in steps:
+            bh_step = steps["blackhole"]
+            bh_ref = snaps["blackhole"][2]
+            for sl in bh_step.slices:
+                self._bh_intervals.append((
+                    self._sample_to_mono(sl.start, bh_ref),
+                    self._sample_to_mono(sl.end, bh_ref),
+                ))
+            if bh_step.active_span is not None:
+                bh_active = (
+                    self._sample_to_mono(bh_step.active_span[0], bh_ref),
+                    self._sample_to_mono(bh_step.active_span[1], bh_ref),
+                )
+            if bh_step.gate_ticks:
+                with self._lock:
+                    self._pending_gate_ticks.extend(bh_step.gate_ticks)
+
+        bh_all = list(self._bh_intervals)
+        if bh_active is not None:
+            bh_all.append(bh_active)
+
+        out: list[Placed] = []
+        now_wall = time.time()
+        for label in ordered:
+            buf, buf_start, ref = snaps[label]
+            for sl in steps[label].slices:
+                if label == "mic":
+                    with self._lock:
+                        self._mic_speech.append((now_wall, sl.speech_s))
+                    if bh_all:
+                        t0 = self._sample_to_mono(sl.start, ref)
+                        t1 = self._sample_to_mono(sl.end, ref)
+                        spans = speech_gate.trim_echo_spans(t0, t1, bh_all, min_keep_s=self.vad_min_s)
+                        if not spans:
+                            # Отброшенный эхом слайс обязан потребить номер, чтобы следующий
+                            # from_cap-кусок не склеился через эхо с предыдущей репликой.
+                            self._next_seq(label, continuous=sl.from_cap)
+                            continue
+                        sub_slices: list[tuple[int, int, float, bool, bool]] = []
+                        for u0, u1 in spans:
+                            head_intact = (u0 == t0)
+                            tail_intact = (u1 == t1)
+                            s0 = sl.start if head_intact else max(sl.start, int(round(sl.start + (u0 - t0) * self.sr)))
+                            s1 = sl.end if tail_intact else min(sl.end, int(round(sl.start + (u1 - t0) * self.sr)))
+                            if head_intact and tail_intact:
+                                span_step_s = sl.speech_s
+                            else:
+                                span_dur = (s1 - s0) / self.sr
+                                span_step_s = (
+                                    max(0.0, span_dur - self.overlap_s)
+                                    if (sl.has_next_overlap and tail_intact)
+                                    else span_dur
+                                )
+                            sub_slices.append((
+                                s0,
+                                s1,
+                                span_step_s,
+                                sl.from_cap and head_intact,
+                                sl.has_next_overlap and tail_intact,
+                            ))
+                    else:
+                        sub_slices = [(sl.start, sl.end, sl.speech_s, sl.from_cap, sl.has_next_overlap)]
+                else:
+                    sub_slices = [(sl.start, sl.end, sl.speech_s, sl.from_cap, sl.has_next_overlap)]
+
+                for s0, s1, speech_s, is_cont, has_next in sub_slices:
+                    r0 = max(0, s0 - buf_start)
+                    r1 = min(len(buf), s1 - buf_start)
+                    if r1 <= r0:
+                        self._next_seq(label, continuous=is_cont)
+                        continue
+                    chunk = buf[r0:r1].copy()
+                    seq = self._next_seq(label, continuous=is_cont)
+                    out.append(Placed(
+                        self.SPEAKER.get(label, label),
+                        chunk,
+                        buf_start + r0,
+                        seq,
+                        step_s=speech_s,
+                        has_next_overlap=has_next,
+                    ))
+
+        # Чистим окно эходава строго ПОСЛЕ проверки всех mic-слайсов батча и по горизонту BUF_CAP_S.
+        cutoff = now_mono - float(self.BUF_CAP_S)
+        while self._bh_intervals and self._bh_intervals[0][1] < cutoff:
+            self._bh_intervals.popleft()
+        return out
+
     def pull_placed(self) -> list[Placed]:
         """Готовые речевые чанки по каналам с местом на оси и номером среза."""
+        if self.chunk_mode == "vad" and getattr(self._gate, "backend", None) == "silero":
+            return self._pull_placed_vad()
+        return self._pull_placed_fixed()
+
+    def _pull_placed_fixed(self) -> list[Placed]:
+        """Фиксированная нарезка чанков `chunk_s` с перекрытием `overlap_s`."""
         with self._lock:
             placed = {label: self._cut_placed(label) for label in self._bufs}
             cut = {label: (got[0] if got is not None else None) for label, got in placed.items()}
@@ -2346,9 +2536,10 @@ class AudioHub:
                     chunk_no[label] = chunk_no.get(label, -1) + 1
             seqs = {label: (label, chunk_no[label]) for label, c in cut.items() if c is not None}
         speech = {label: (c is not None and self.is_speech(c)) for label, c in cut.items()}
+        step_s = speech_gate.step_seconds(self.chunk_s, self.overlap_s)
         if speech.get("mic"):
             with self._lock:
-                self._mic_speech.append(time.time())    # доля микрофона для `_check_content`
+                self._mic_speech.append((time.time(), step_s))    # доля микрофона для `_check_content`
         now = time.monotonic()
         if speech.get("blackhole"):
             # Эхо динамиков доживает в микрофоне до следующего среза, когда
@@ -2370,7 +2561,10 @@ class AudioHub:
                     # системный чанк есть и он тихий, собеседник реально
                     # замолчал — свой ответ глушить нельзя.
                     continue
-            out.append(Placed(self.SPEAKER.get(label, label), chunk, placed[label][1], seqs[label]))
+            out.append(Placed(
+                self.SPEAKER.get(label, label), chunk, placed[label][1], seqs[label],
+                step_s=step_s, has_next_overlap=True,
+            ))
         return out
 
     def channel_of(self, speaker: str) -> str:
