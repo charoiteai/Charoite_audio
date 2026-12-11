@@ -1264,3 +1264,160 @@ def test_tasks_parses_statuses_assignees_yo_fold_and_ignores_archive_and_mention
     # Вызов через протокол MCP при валидном корне
     resp = asyncio.run(_вызвать("sufler_meetings"))
     assert not _ошибка(resp) and "2026-12-11 Спринт" in _текст(resp)
+
+
+def test_dossier_accepts_production_prefixed_index_and_blocks_symlinks(tmp_path, monkeypatch):
+    """Индекс `dossier.refresh_index` хранит `файл: Досье/Тема.md`, а симлинки на
+    `_index.json`, служебные и не-md файлы не должны раскрывать их содержимое."""
+    import json
+
+    _root, graph = _setup_graph_root(tmp_path, monkeypatch)
+    ddir = graph / "Досье"
+    (ddir / "Биллинг.md").write_text("---\nсобрано: 2026-12-11\n---\nТарифная сетка.\n", encoding="utf-8")
+    (ddir / "internal.json").write_text('{"secret": "hidden"}', encoding="utf-8")
+    (ddir / "_ИНДЕКС.md").write_text("# Индекс\nсекретный индекс\n", encoding="utf-8")
+    (ddir / "AliasJson.md").symlink_to(ddir / "internal.json")
+    (ddir / "AliasService.md").symlink_to(ddir / "_ИНДЕКС.md")
+    (ddir / "_index.json").write_text(
+        json.dumps({
+            "версия": 1,
+            "досье": [
+                {"тема": "Биллинг", "файл": "Досье/Биллинг.md",
+                 "источников": 3, "собрано": "2026-12-11", "ключи": ["тариф", "биллинг"]},
+                {"тема": "Побег", "файл": "Досье/../secret.md",
+                 "источников": 1, "собрано": "2026-12-11", "ключи": ["побег"]},
+            ],
+        }, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    listing = mcp_server.sufler_dossier()
+    assert "Биллинг (2026-12-11, источников: 3)" in listing
+    assert "Побег" not in listing and "AliasJson" not in listing and "AliasService" not in listing
+
+    by_kw = mcp_server.sufler_dossier("тариф")
+    assert "Тарифная сетка." in by_kw
+    assert "не найдено" in mcp_server.sufler_dossier("AliasJson")
+    assert "не найдено" in mcp_server.sufler_dossier("AliasService")
+
+    # Симлинк на внешний _index.json отклоняется — работает фолбэк по .md файлам
+    outside = tmp_path / "ext_index.json"
+    outside.write_text(
+        json.dumps({"версия": 1, "досье": [
+            {"тема": "ЧужаяТайна", "файл": "Досье/Биллинг.md", "ключи": ["тайна"]},
+        ]}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (ddir / "_index.json").unlink()
+    (ddir / "_index.json").symlink_to(outside)
+    fallback_listing = mcp_server.sufler_dossier()
+    assert "ЧужаяТайна" not in fallback_listing and "Биллинг" in fallback_listing
+
+
+def test_meetings_uses_case_insensitive_folder_and_timestamp_order(tmp_path, monkeypatch):
+    """Папка `meetings/` находится без учёта регистра, а утренняя встреча, правленная
+    позже дневной, не обгоняет дневную при сортировке (и в графе, и в transcripts)."""
+    import os
+
+    _root, graph = _setup_graph_root(tmp_path, monkeypatch)
+    (graph / "Встречи").rmdir()
+    mdir = graph / "meetings"
+    mdir.mkdir()
+    morn = mdir / "2026-12-11_0900_Morning.md"
+    aft = mdir / "2026-12-11_1400_Afternoon.md"
+    morn.write_text("# Morning\n", encoding="utf-8")
+    aft.write_text("# Afternoon\n", encoding="utf-8")
+    os.utime(aft, (1_700_000_000, 1_700_000_000))
+    os.utime(morn, (1_700_009_000, 1_700_009_000))
+
+    top1 = mcp_server.sufler_meetings(limit=1)
+    assert "2026-12-11_1400_Afternoon" in top1 and "Morning" not in top1
+
+    # Тот же инвариант для фолбэка transcripts/
+    monkeypatch.setattr(mcp_server.graphs, "graph_dir", lambda cfg: None)
+    tdir = _root / "transcripts"
+    tm = tdir / "2026-12-11_0900_Morn.md"
+    ta = tdir / "2026-12-11_1400_Aft.md"
+    tm.write_text("# M\n", encoding="utf-8")
+    ta.write_text("# A\n", encoding="utf-8")
+    os.utime(ta, (1_700_000_000, 1_700_000_000))
+    os.utime(tm, (1_700_009_000, 1_700_009_000))
+    fb1 = mcp_server.sufler_meetings(limit=1)
+    assert "2026-12-11_1400_Aft" in fb1 and "Morn" not in fb1
+
+
+def test_search_memory_empty_graph_stays_empty_within_refresh_window_and_reports_gaps(tmp_path, monkeypatch):
+    """Повторный поиск по уже просканированному пустому графу (refresh() -> False)
+    не говорит «не готов», а пропуски покрытия не маскируются под «граф пуст»."""
+    _root, _graph = _setup_graph_root(tmp_path, monkeypatch)
+
+    class _EmptyMem:
+        ready = False
+        _scans = 0
+        _gaps: list[str] = []
+
+        def refresh(self, force=False):
+            self._scans += 1
+            return self._scans == 1
+
+        def load_vectors(self):
+            return None
+
+        def coverage_gaps(self):
+            return list(self._gaps)
+
+    mem = _EmptyMem()
+    monkeypatch.setattr(mcp_server.llm_mod, "embedder", lambda cfg: object())
+    monkeypatch.setattr(mcp_server.brain, "shared", lambda cfg, gdir, embedder: mem)
+
+    first = mcp_server.sufler_search_memory("тест")
+    second = mcp_server.sufler_search_memory("тест")
+    assert "Граф пуст" in first and "Граф пуст" in second
+
+    mem._gaps = ["Встречи-архив (исключено)"]
+    with_gaps = mcp_server.sufler_search_memory("тест")
+    assert "Проиндексированных заметок нет" in with_gaps and "Встречи-архив" in with_gaps
+
+
+def test_tasks_reads_canonical_minutes_deduplicates_copies_and_matches_whole_assignee_word(tmp_path, monkeypatch):
+    """Канонические `Встречи-архив/*/Минутки.md` — главный источник задач; копии
+    в `Встречи/` и `Документация/Стенограммы встреч/` дедуплицируются, закрытие в
+    каноне гасит открытую копию, а фильтр исполнителя ищет по целым словам."""
+    _root, graph = _setup_graph_root(tmp_path, monkeypatch)
+    canon_dir = graph / "Встречи-архив" / "2026-12-11 10-00 — Релиз"
+    canon_dir.mkdir(parents=True)
+    (canon_dir / "Минутки.md").write_text(
+        "# Минутки\n"
+        "- [ ] **Анна** — проверить миграцию\n"
+        "- [ ] **Жанна** — обновить макет\n"
+        "- [ ] **Маркус** — прогнать нагрузку\n"
+        "- [x] **Анна** — согласовать план\n"
+        "```markdown\n"
+        "- [ ] **Анна** — пример внутри код-блока\n"
+        "```\n",
+        encoding="utf-8",
+    )
+    # Дубликат в заметке встречи и устаревшая открытая копия уже закрытой задачи
+    (graph / "Встречи" / "2026-12-11_1000_Релиз.md").write_text(
+        "- [ ] **Анна** — проверить миграцию\n"
+        "- [ ] **Анна** — согласовать план\n"
+        "- [ ] **Анна** — дописано вручную в заметку\n",
+        encoding="utf-8",
+    )
+    docs_dir = graph / "Документация" / "Стенограммы встреч"
+    docs_dir.mkdir(parents=True)
+    (docs_dir / "2026-12-11_1000_Релиз.md").write_text(
+        "- [ ] **Анна** — проверить миграцию\n",
+        encoding="utf-8",
+    )
+
+    out_open = mcp_server.sufler_tasks(status="open")
+    assert out_open.count("проверить миграцию") == 1
+    assert "согласовать план" not in out_open
+    assert "дописано вручную" in out_open
+    assert "пример внутри код-блока" not in out_open
+
+    # Целые слова исполнителя: «анна» не ловит «Жанна», «марк» не ловит «Маркус»
+    anna = mcp_server.sufler_tasks(assignee="анна", status="open")
+    assert "проверить миграцию" in anna and "Жанна" not in anna
+    assert "Подходящих поручений не найдено" in mcp_server.sufler_tasks(assignee="марк", status="open")

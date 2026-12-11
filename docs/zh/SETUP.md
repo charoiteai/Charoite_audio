@@ -235,9 +235,10 @@ doctor 是唯一一个用任何 Python 都能跑的脚本：它刻意写成零�
 
 ## Claude Code 工具（可选）
 
-`src/mcp_server.py` 是一个 MCP 服务器，把进行中（或最近一场）的会议作为工具交给
-Claude Code：状态、实时逐字稿、笔记、提示、由本地模型生成的纪要以及图谱更新。注册时
-请指明数据文件夹：
+`src/mcp_server.py` 是一个 MCP 服务器，把进行中（或最近一场）的会议以及图谱记忆作为工具交给
+Claude Code：状态、实时逐字稿、笔记、提示、由本地模型生成的纪要、图谱更新，以及只读记忆检索
+（`sufler_search_memory`）、主题档案（`sufler_dossier`）、会议列表（`sufler_meetings`）和
+待办事项（`sufler_tasks`）。注册时请指明数据文件夹：
 
 ```bash
 claude mcp add sufler -e CHAROITE_ROOT="$PWD" -- "$PWD/.venv/bin/python" "$PWD/src/mcp_server.py"
