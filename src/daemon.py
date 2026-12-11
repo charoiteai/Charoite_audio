@@ -936,6 +936,20 @@ def _note_power(notice: stt_runtime.PowerNotice) -> None:
         print(f"режим питания: {e}", file=sys.stderr, flush=True)
 
 
+def _handle_mark_command(raw: str, tr, channel_sink, emit, *, render_thread=None) -> str:
+    """Обработать stdin-команду `mark [текст]` (№1244): скраб, запись в заметки, нить и статус."""
+    stripped = raw.strip()
+    raw_mark = stripped[5:].strip() if len(stripped) > 4 else ""
+    ctx = "" if raw_mark else tr.last()
+    mark_line = meeting_source.format_bookmark(raw_mark, context=ctx)
+    tr.note(mark_line)
+    channel_sink(mark_line)
+    if render_thread is not None:
+        emit({"type": "thread", "text": render_thread()})
+    emit({"type": "status", "text": mark_line})
+    return mark_line
+
+
 def main():
     # Маска — первой строкой: она состояние процесса и корня не касается, а
     # закрыть всё созданное позже обязана независимо от того, где данные
@@ -3653,14 +3667,10 @@ def main():
                 threads.spawn(expand_topic, args=(t,), name="topic-expand", role="meeting",
                               detached="разбор темы не держит разбор команд панели")
             elif cmd == "mark" or cmd.startswith("mark "):
-                raw_mark = raw.strip()[5:].strip() if len(raw.strip()) > 4 else ""
-                ctx = "" if raw_mark else tr.last()
-                mark_line = meeting_source.format_bookmark(raw_mark, context=ctx)
-                tr.note(mark_line)
-                channel_sink(mark_line)
-                if grounded_feed is None:
-                    emit({"type": "thread", "text": thread.render()})
-                emit({"type": "status", "text": mark_line})
+                _handle_mark_command(
+                    raw, tr, channel_sink, emit,
+                    render_thread=(thread.render if grounded_feed is None else None),
+                )
             elif cmd == "summary":
                 threads.spawn(_do_summary, name="summary-manual", role="meeting",
                               detached="саммари по команде не держит разбор команд панели")

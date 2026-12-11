@@ -2333,7 +2333,12 @@ class LLM:
 
     def bookmarks_block(self, bookmarks: tuple[str, ...] | list[str] = ()) -> str:
         """Блок ручных меток владельца для промпта минуток (№1244)."""
-        clean = [str(b).strip() for b in bookmarks if str(b).strip()]
+        clean = []
+        for b in bookmarks:
+            line = " ".join(str(b or "").replace("\0", "").split())
+            line = line.replace("<", "‹").replace(">", "›")[:280].strip()
+            if line:
+                clean.append(line)
         if not clean:
             return ""
         marks = "\n".join(clean[:12])
