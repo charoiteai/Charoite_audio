@@ -329,8 +329,11 @@ answer is a one-line recipe instead of a traceback (`src/deps.py`).
 ## Claude Code tools (optional)
 
 `src/mcp_server.py` is an MCP server that gives Claude Code the live (or
-latest) meeting as tools: status, live transcript, notes, hints, minutes by the
-local model and a graph update. Register it with the data folder named:
+latest) meeting and your graph memory as tools: status, live transcript, notes,
+hints, minutes by the local model, graph update, plus read-only memory search
+(`sufler_search_memory`), topic dossiers (`sufler_dossier`), recent meetings
+(`sufler_meetings`), and action items (`sufler_tasks`). Register it with the
+data folder named:
 
 ```bash
 claude mcp add sufler -e CHAROITE_ROOT="$PWD" -- "$PWD/.venv/bin/python" "$PWD/src/mcp_server.py"
