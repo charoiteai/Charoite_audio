@@ -213,26 +213,28 @@ def test_load_rebuild_stt_does_not_swallow_explicit_typos(monkeypatch):
             stt_mod.load_rebuild_stt(cfg)
         assert len(calls) == 1
 
-    # Но явный rebuild при офлайн-отсутствии снапшота откатывается на базовый STT
-    calls_off: list[tuple[tuple, dict]] = []
-    offline_missing = model_file_missing(
-        "File '<missing files in local snapshot>' not found in path 'istupakov/gigaam-v4-onnx'."
-    )
-    _install_fake_onnx_asr(
-        monkeypatch, calls_off,
-        fail=lambda args, _kw: offline_missing if args[0] == "gigaam-v4-e2e-rnnt" else None,
-    )
-    engine = stt_mod.load_rebuild_stt({
-        "stt": {
-            "backend": "gigaam",
-            "gigaam_model": "gigaam-v3-e2e-rnnt",
-            "rebuild_gigaam_model": "gigaam-v4-e2e-rnnt",
-            "rebuild_gigaam_quantization": "int8",
-        },
-        "sufler": {},
-    })
-    assert engine.gigaam_model == "gigaam-v3-e2e-rnnt"
-    assert len(calls_off) == 2
+    # Но явный валидный rebuild при пустом ИЛИ частичном офлайн-кэше откатывается на базовый STT
+    for missing_msg in (
+        "File '<missing files in local snapshot>' not found in path 'istupakov/gigaam-v4-onnx'.",
+        "File 'v?_rnnt_encoder?int8.onnx' not found in path '/cache/models--istupakov--gigaam-v4-onnx/snapshots/abc'",
+    ):
+        calls_off: list[tuple[tuple, dict]] = []
+        offline_missing = model_file_missing(missing_msg)
+        _install_fake_onnx_asr(
+            monkeypatch, calls_off,
+            fail=lambda args, _kw, _err=offline_missing: _err if args[0] == "gigaam-v4-e2e-rnnt" else None,
+        )
+        engine = stt_mod.load_rebuild_stt({
+            "stt": {
+                "backend": "gigaam",
+                "gigaam_model": "gigaam-v3-e2e-rnnt",
+                "rebuild_gigaam_model": "gigaam-v4-e2e-rnnt",
+                "rebuild_gigaam_quantization": "int8",
+            },
+            "sufler": {},
+        })
+        assert engine.gigaam_model == "gigaam-v3-e2e-rnnt"
+        assert len(calls_off) == 2
 
 
 @pytest.mark.parametrize("err", [AssertionError("boom"), TypeError("bad sig"), AttributeError("missing")])

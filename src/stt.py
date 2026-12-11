@@ -14,6 +14,8 @@ DEFAULT_GIGAAM_MODEL = "gigaam-v3-e2e-rnnt"
 #: обрывов краёв жёстких 3-секундных чанков; int8 ускоряет CPU-инференс в ~2.5x.
 REBUILD_GIGAAM_MODEL = "gigaam-v4-e2e-rnnt"
 REBUILD_GIGAAM_QUANTIZATION = "int8"
+#: Известные варианты квантизации экспортов onnx-asr (None — базовый fp32).
+KNOWN_GIGAAM_QUANTIZATIONS = ("int8", "fp16")
 
 
 #: Пакеты бэкенда GigaAM, чьи исключения (включая C++ pybind11 в onnxruntime
@@ -105,7 +107,9 @@ def rebuild_stt_config(cfg: dict) -> tuple[dict, bool]:
     return rcfg, explicit
 
 
-def _can_fallback_rebuild_error(exc: Exception, *, explicit: bool) -> bool:
+def _can_fallback_rebuild_error(
+    exc: Exception, *, explicit: bool, quantization: str | None = None
+) -> bool:
     """Допустим ли откат пересборки на базовый STT при этом исключении."""
     if isinstance(exc, _NEVER_FALLBACK_ERRORS):
         return False
@@ -115,7 +119,7 @@ def _can_fallback_rebuild_error(exc: Exception, *, explicit: bool) -> bool:
             return False
         if cls_name == "RepositoryNotFoundError":
             return False
-        if cls_name == "ModelFileNotFoundError" and "<missing files in local snapshot>" not in str(exc):
+        if cls_name == "ModelFileNotFoundError" and quantization not in (None, *KNOWN_GIGAAM_QUANTIZATIONS):
             return False
     if isinstance(exc, (OSError, RuntimeError)):
         return True
@@ -140,10 +144,12 @@ def load_rebuild_stt(cfg: dict, *, factory=None, log=None) -> "STT":
     try:
         return build(rcfg)
     except Exception as exc:  # noqa: BLE001 — класс ошибки сужается _can_fallback_rebuild_error
-        if not _can_fallback_rebuild_error(exc, explicit=explicit):
+        s_reb = rcfg["stt"]
+        if not _can_fallback_rebuild_error(
+            exc, explicit=explicit, quantization=s_reb.get("gigaam_quantization")
+        ):
             raise
         if log is not None:
-            s_reb = rcfg["stt"]
             log(f"STT пересборки {s_reb['gigaam_model']} "
                 f"({s_reb.get('gigaam_quantization') or 'fp32'}) недоступна "
                 f"({type(exc).__name__}: {exc}) — откат на {base_model}")
