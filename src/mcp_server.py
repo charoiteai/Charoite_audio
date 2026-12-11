@@ -940,6 +940,23 @@ def sufler_meetings(query: str = "", limit: int = 15) -> str:
                  slice(None, 8000))
 
 
+def _meeting_identity(name: str) -> str:
+    """Полный ключ встречи для дедупа: сохраняет секунды, суффикс коллизии (`-1`)
+    и различает разные заметки без времени в один день."""
+    parts = meeting_stamp.decompose(name)
+    if parts is not None:
+        return parts[0]
+    m = _ARCHIVE_DIR_DT.match(name)
+    if m and m.group(2) and m.group(3):
+        day = m.group(1)
+        hh, mm, ss = m.group(2), m.group(3), m.group(4) or ""
+        tail = name[m.end():]
+        coll = re.match(r"^(-\d+)(?:\b|\s|$)", tail)
+        suffix = coll.group(1) if coll else ""
+        return f"{day}_{hh}{mm}{ss}{suffix}"
+    return text_norm.fold(name)
+
+
 @_tool
 def sufler_tasks(assignee: str = "", status: str = "open", limit: int = 30) -> str:
     """Список поручений из канонических минуток и заметок встреч графа (read-only)."""
@@ -964,7 +981,7 @@ def sufler_tasks(assignee: str = "", status: str = "open", limit: int = 30) -> s
             continue
         lines = text.splitlines()
         fenced = task_line.fence_map(lines)
-        meeting_id = sort_key[:16] if sort_key else text_norm.fold(label)
+        meeting_id = _meeting_identity(label)
         for idx, raw_line in enumerate(lines):
             if fenced[idx]:
                 continue

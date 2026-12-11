@@ -1421,3 +1421,19 @@ def test_tasks_reads_canonical_minutes_deduplicates_copies_and_matches_whole_ass
     anna = mcp_server.sufler_tasks(assignee="анна", status="open")
     assert "проверить миграцию" in anna and "Жанна" not in anna
     assert "Подходящих поручений не найдено" in mcp_server.sufler_tasks(assignee="марк", status="open")
+
+
+def test_tasks_preserves_distinct_meetings_in_same_minute_and_same_day(tmp_path, monkeypatch):
+    """Встречи с разными секундами одной минуты, суффиксом коллизии или без времени
+    в один день не склеиваются при дедупе — закрытая задача одной не гасит открытую другой."""
+    _root, graph = _setup_graph_root(tmp_path, monkeypatch)
+    # 1) Две встречи в одну минуту (разные секунды)
+    (graph / "Встречи" / "2026-12-11_100010.md").write_text("- [x] **Анна** — проверить стенд\n", encoding="utf-8")
+    (graph / "Встречи" / "2026-12-11_100045.md").write_text("- [ ] **Анна** — проверить стенд\n", encoding="utf-8")
+    # 2) Две встречи только с датой (без времени) в один день
+    (graph / "Встречи" / "2026-12-11 Утро.md").write_text("- [x] **Борис** — сверить бюджет\n", encoding="utf-8")
+    (graph / "Встречи" / "2026-12-11 Вечер.md").write_text("- [ ] **Борис** — сверить бюджет\n", encoding="utf-8")
+
+    out_open = mcp_server.sufler_tasks(status="open")
+    assert "2026-12-11_100045" in out_open and "проверить стенд" in out_open
+    assert "2026-12-11 Вечер" in out_open and "сверить бюджет" in out_open
