@@ -181,20 +181,30 @@ def load_live_stt(cfg: dict, *, allow_v4: bool = True, factory=None, log=None) -
     if not isinstance(s, dict) or s.get("backend") != "gigaam":
         return build(cfg)
 
+    raw_live = s.get("live_gigaam_model")
+    if raw_live is not None and (isinstance(raw_live, bool) or not isinstance(raw_live, str)):
+        raise ValueError(f"stt.live_gigaam_model должен быть строкой или null, получено {raw_live!r}")
+    live_str = raw_live.strip() if isinstance(raw_live, str) else ""
+
     raw_model = s.get("gigaam_model")
     if raw_model is not None and (isinstance(raw_model, bool) or not isinstance(raw_model, str)):
         raise ValueError(f"stt.gigaam_model должен быть строкой или null, получено {raw_model!r}")
     model_str = raw_model.strip() if isinstance(raw_model, str) else ""
-    explicit_quant = "gigaam_quantization" in s
-    quant = normalize_quantization(s.get("gigaam_quantization"))
 
-    # Явно указана не-v4 модель (например, старый config.yaml с gigaam-v3-e2e-rnnt).
-    if model_str and model_str != REBUILD_GIGAAM_MODEL:
+    explicit_quant = "live_gigaam_quantization" in s or "gigaam_quantization" in s
+    raw_quant = s.get("live_gigaam_quantization") if "live_gigaam_quantization" in s else s.get("gigaam_quantization")
+    quant = normalize_quantization(raw_quant)
+
+    # Явное переопределение live_gigaam_model (не v4) или нестандартный gigaam_model уважается как есть.
+    if live_str and live_str != REBUILD_GIGAAM_MODEL:
+        live_cfg = {**cfg, "stt": {**s, "gigaam_model": live_str, "gigaam_quantization": quant}}
+        return build(live_cfg)
+    if not live_str and model_str and model_str not in (DEFAULT_GIGAAM_MODEL, REBUILD_GIGAAM_MODEL):
         return build(cfg)
 
     v3_cfg = _v3_fallback_cfg(cfg)
     if not allow_v4:
-        if log is not None:
+        if log is not None and (live_str == REBUILD_GIGAAM_MODEL or model_str == REBUILD_GIGAAM_MODEL):
             log(f"живой STT: без Silero VAD модель {REBUILD_GIGAAM_MODEL} отключена — "
                 f"используется {DEFAULT_GIGAAM_MODEL}")
         return build(v3_cfg)
@@ -212,7 +222,7 @@ def load_live_stt(cfg: dict, *, allow_v4: bool = True, factory=None, log=None) -
         return build(v4_cfg)
     except Exception as exc:  # noqa: BLE001 — класс ошибки сужается _can_fallback_rebuild_error
         if not _can_fallback_rebuild_error(
-            exc, explicit=bool(model_str or explicit_quant), quantization=target_quant
+            exc, explicit=bool(live_str or explicit_quant), quantization=target_quant
         ):
             raise
         if log is not None:

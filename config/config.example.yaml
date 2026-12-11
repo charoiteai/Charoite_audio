@@ -31,11 +31,12 @@ audio:
 
 stt:
   backend: gigaam         # gigaam (русский, быстрый) | parakeet | whisper
+  gigaam_model: gigaam-v3-e2e-rnnt
   # По умолчанию живой поток (при Silero VAD) и пересборка берут gigaam-v4-e2e-rnnt (int8)
   # с безопасным откатом на gigaam-v3-e2e-rnnt офлайн или без Silero VAD.
-  # Явное переопределение базовой модели (отключает авто-выбор v4):
-  # gigaam_model: gigaam-v3-e2e-rnnt
-  # gigaam_quantization: int8
+  # Переопределение живой модели:
+  # live_gigaam_model: gigaam-v3-e2e-rnnt
+  # live_gigaam_quantization: int8
   # Пересборка (src/rebuild_transcript.py) для gigaam по умолчанию использует
   # gigaam-v4-e2e-rnnt с int8 на длинных репликах диаризации; переопределение:
   # rebuild_gigaam_model: gigaam-v4-e2e-rnnt

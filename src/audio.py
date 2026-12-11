@@ -2195,9 +2195,10 @@ class AudioHub:
             # счётчик оси — вместе с буфером и только после того, как блок в него лёг:
             # блок, упавший на склейке, не сдвигает начала следующих чанков (выходной
             # круг 1 по №478 A1, M1); до слушателей такой блок тоже не доходит
+            end_sample = start + len(part)
             self._bufs[label] = merged
-            self._appended[label] = start + len(part)
-            self._axis_time[label] = (start + len(part), time.monotonic())
+            self._appended[label] = end_sample
+            self._axis_time[label] = (end_sample, time.monotonic())
         return dropped, start
 
     def health_snapshot(self, *, now: float | None = None) -> dict[str, object]:
@@ -2403,7 +2404,8 @@ class AudioHub:
                 # поэтому под замком достаточно ссылки без копирования на каждом 100-мс тике.
                 snaps[label] = (buf, buf_start, ref)
         # Сначала blackhole: его интервалы речи нужны для интервального эходава микрофона.
-        ordered = sorted(snaps, key=lambda k: (0 if k == "blackhole" else 1, k))
+        ordered = (["blackhole"] + [k for k in snaps if k != "blackhole"]
+                   if "blackhole" in snaps else list(snaps))
         steps: dict[str, speech_gate.CutterStep] = {}
         for label in ordered:
             buf, buf_start, _ref = snaps[label]
@@ -2421,7 +2423,7 @@ class AudioHub:
                     continue
                 cur_start = self._appended.get(label, 0) - len(cur_buf)
                 drop = max(0, step.consume_until - cur_start)
-                if drop > 0:
+                if drop:
                     self._bufs[label] = cur_buf[drop:]
 
         bh_active: tuple[float, float] | None = None
@@ -2464,13 +2466,11 @@ class AudioHub:
                             self._next_seq(label, continuous=sl.from_cap)
                             continue
                         sub_slices: list[tuple[int, int, float, bool, bool]] = []
-                        for idx, (u0, u1) in enumerate(spans):
-                            s0 = max(sl.start, int(round(sl.start + (u0 - t0) * self.sr)))
-                            s1 = min(sl.end, int(round(sl.start + (u1 - t0) * self.sr)))
-                            if s1 <= s0:
-                                continue
-                            head_intact = idx == 0 and (u0 <= t0 + 1e-6)
-                            tail_intact = idx == len(spans) - 1 and (u1 >= t1 - 1e-6)
+                        for u0, u1 in spans:
+                            head_intact = (u0 == t0)
+                            tail_intact = (u1 == t1)
+                            s0 = sl.start if head_intact else max(sl.start, int(round(sl.start + (u0 - t0) * self.sr)))
+                            s1 = sl.end if tail_intact else min(sl.end, int(round(sl.start + (u1 - t0) * self.sr)))
                             if head_intact and tail_intact:
                                 span_step_s = sl.speech_s
                             else:
@@ -2487,9 +2487,6 @@ class AudioHub:
                                 sl.from_cap and head_intact,
                                 sl.has_next_overlap and tail_intact,
                             ))
-                        if not sub_slices:
-                            self._next_seq(label, continuous=sl.from_cap)
-                            continue
                     else:
                         sub_slices = [(sl.start, sl.end, sl.speech_s, sl.from_cap, sl.has_next_overlap)]
                 else:
@@ -2513,7 +2510,7 @@ class AudioHub:
                     ))
 
         # Чистим окно эходава строго ПОСЛЕ проверки всех mic-слайсов батча и по горизонту BUF_CAP_S.
-        cutoff = now_mono - max(20.0, float(self.BUF_CAP_S))
+        cutoff = now_mono - float(self.BUF_CAP_S)
         while self._bh_intervals and self._bh_intervals[0][1] < cutoff:
             self._bh_intervals.popleft()
         return out

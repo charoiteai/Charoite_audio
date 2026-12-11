@@ -333,7 +333,7 @@ class VadPhraseCutter:
                     out_ticks.append((self._g_next_start_f * self._win / self.sr, self._g_step_s))
             self._g_next_start_f += self._g_step_f
         trim = self._g_next_start_f - self._g_origin_f
-        if trim > 0:
+        if trim:
             del self._g_flags[:trim]
             self._g_origin_f = self._g_next_start_f
 
@@ -361,7 +361,7 @@ class VadPhraseCutter:
         avail = buf_end - self._cursor
         n_frames = avail // self._win
         if n_frames <= 0:
-            active = (self._sp_start, self._cursor) if self._in_speech and self._hits > 0 else None
+            active = (self._sp_start, self._cursor) if self._hits else None
             consume = max(buf_start, self._sp_start) if self._in_speech else max(buf_start, self._cursor - self._pad_samples)
             return CutterStep((), consume, active, ())
 
@@ -428,7 +428,7 @@ class VadPhraseCutter:
                     self._reset_speech()
 
         self._cursor += n_frames * self._win
-        active = (self._sp_start, self._cursor) if self._in_speech and self._hits > 0 else None
+        active = (self._sp_start, self._cursor) if self._hits else None
         if self._in_speech:
             consume = max(buf_start, self._sp_start)
         else:

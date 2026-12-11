@@ -35,12 +35,17 @@ class _EnergySilero:
         if self.boom is not None:
             raise self.boom
         self.calls += 1
-        inp = feeds["input"][0]
+        inp_arr = feeds["input"]
+        state_arr = feeds["state"]
+        # Жёсткая сверка контракта Silero ONNX (1, ctx+win) и state (2, 1, 128)
+        assert inp_arr.shape == (1, 64 + WIN), inp_arr.shape
+        assert state_arr.shape == (2, 1, 128), state_arr.shape
+        inp = inp_arr[0]
         # Берём саму новую часть фрейма (хвост после ctx_len=64)
         frame = inp[-WIN:]
         rms = float(np.sqrt(np.mean(frame ** 2)))
         prob = 0.9 if rms >= self.threshold_amp else 0.05
-        return np.array([[prob]], dtype=np.float32), feeds["state"]
+        return np.array([[prob]], dtype=np.float32), state_arr
 
 
 def _silero_gate(sess=None, *, threshold: float = 0.30, min_frames: int = 5) -> sg.SpeechGate:
@@ -361,12 +366,18 @@ def test_load_live_stt_uses_v4_with_silero_and_falls_back_without_silero_or_cach
     assert (obj2.model, obj2.quant) == ("gigaam-v3-e2e-rnnt", None)
     assert any("без Silero VAD" in m for m in logs)
 
-    # 3) Явный gigaam-v3-e2e-rnnt в конфиге пользователя уважается как есть
+    # 3) Явный live_gigaam_model: gigaam-v3-e2e-rnnt в конфиге уважается как есть,
+    # а базовый gigaam-v3-e2e-rnnt из config.example.yaml обновляется до v4 int8 при Silero VAD
     obj3 = stt_mod.load_live_stt(
-        {"stt": {"backend": "gigaam", "gigaam_model": "gigaam-v3-e2e-rnnt"}},
+        {"stt": {"backend": "gigaam", "gigaam_model": "gigaam-v3-e2e-rnnt", "live_gigaam_model": "gigaam-v3-e2e-rnnt"}},
         allow_v4=True, factory=fake_factory,
     )
     assert obj3.model == "gigaam-v3-e2e-rnnt"
+    obj3b = stt_mod.load_live_stt(
+        {"stt": {"backend": "gigaam", "gigaam_model": "gigaam-v3-e2e-rnnt"}},
+        allow_v4=True, factory=fake_factory,
+    )
+    assert (obj3b.model, obj3b.quant) == ("gigaam-v4-e2e-rnnt", "int8")
 
     # 4) Офлайн-ошибка загрузки v4 → безопасный откат на v3 fp32
     def flaky_factory(cfg):
@@ -603,3 +614,186 @@ def test_copilot_regressions_step_s_preserved_with_bh_history_and_foreign_candid
     tracker._diar = _FakeDiar([_FakeSeg(0.1, 0.65), _FakeSeg(0.7, 1.55)])
     mixed = tracker.split(_tone(1.7), channel="blackhole", step_s=1.7, allow_defer=False)
     assert mixed != dl.SplitResult(None, 1)
+
+
+def test_speech_gate_score_frames_cutter_and_trim_echo_exact_boundaries():
+    # 1) chunk_settings: None-значение ключа даёт default, min_s == max_s допустимо
+    assert sg.chunk_settings({"vad_pause_seconds": None})[1] == sg.DEFAULT_VAD_PAUSE_S
+    assert sg.chunk_settings({"vad_min_chunk_seconds": 3.0, "vad_max_chunk_seconds": 3.0})[2:4] == (3.0, 3.0)
+
+    # 2) score_frames: нет сессии / неверная частота / меньше 1 фрейма / чужой ctx / хвост new_ctx
+    g_rms = sg.SpeechGate(vad_db=-55.0, sr=SR, backend="rms")
+    assert g_rms.score_frames(_tone(0.1), state=np.zeros((2, 1, 128), np.float32), ctx=np.zeros(64, np.float32)) is None
+    g_bad_sr = sg.SpeechGate(vad_db=-55.0, sr=44100, backend="silero", session=_EnergySilero())
+    assert g_bad_sr.score_frames(_tone(0.1), state=np.zeros((2, 1, 128), np.float32), ctx=np.zeros(64, np.float32)) is None
+
+    g = _silero_gate()
+    st0 = np.zeros((2, 1, 128), dtype=np.float32)
+    ctx0 = np.zeros(64, dtype=np.float32)
+    short_res = g.score_frames(np.zeros(WIN - 1, dtype=np.float32), state=st0, ctx=ctx0)
+    assert short_res is not None and len(short_res[0]) == 0
+    # Неверная длина ctx (0 вместо 64) безопасно пересоздаётся нулями, а new_ctx равен хвосту кадра
+    ramp = np.arange(WIN * 2, dtype=np.float32) / float(WIN * 2)
+    res_bad_ctx = g.score_frames(ramp, state=st0, ctx=np.empty(0, dtype=np.float32))
+    assert res_bad_ctx is not None and len(res_bad_ctx[0]) == 2
+    assert np.allclose(res_bad_ctx[2], ramp[-64:])
+
+    # 3) Дефолты VadPhraseCutter, граничные клампы + точные gate_ticks и начало с ненулевого buf_start
+    c_def = sg.VadPhraseCutter(g)
+    assert c_def._overlap_samples == int(round(0.5 * SR))
+    assert c_def._g_need_f == 94 and c_def._g_step_f == 78 and c_def._g_step_s == 2.5
+    assert c_def._in_speech is False and c_def._from_cap is False
+    c_clamped = sg.VadPhraseCutter(g, pause_s=0.001, max_s=4 * WIN / SR, overlap_s=4 * WIN / SR,
+                                   gate_chunk_s=0.001, gate_overlap_s=0.0)
+    assert c_clamped._pause_frames == 1 and c_clamped._overlap_samples == 3 * WIN
+    assert c_clamped._g_need_f == 1 and c_clamped._g_step_f == 1
+
+    # Проверка consume = cursor - pad_samples (> buf_start) как при n_frames > 0, так и при n_frames == 0
+    c_con = sg.VadPhraseCutter(g, pad_s=0.16)
+    s_con1 = c_con.process(_silence(10 * WIN / SR), 0)
+    assert s_con1.consume_until == 10 * WIN - c_con._pad_samples
+    s_con2 = c_con.process(np.zeros(10 * WIN + WIN // 2, dtype=np.float32), 0)
+    assert s_con2.consume_until == 10 * WIN - c_con._pad_samples
+
+    # Менее 1 фрейма вне речи и внутри речи: возвращает CutterStep (не None), точный active_span и consume
+    step_tiny = c_def.process(np.zeros(WIN // 2, dtype=np.float32), 10 * WIN)
+    assert step_tiny is not None and step_tiny.slices == () and step_tiny.active_span is None
+    assert c_def._g_origin_f == 10
+    # Внутри речи + 0 новых полных фреймов: active_span не None и consume == _sp_start
+    step_sp = c_def.process(_tone(WIN * 6 / SR), 10 * WIN)
+    assert step_sp.active_span is not None
+    step_sub = c_def.process(np.zeros(WIN // 2, dtype=np.float32), 10 * WIN + WIN * 6)
+    assert step_sub is not None and step_sub.active_span is not None
+
+    # Точные тики gate_ticks на 94 и 172 фреймах (шаг 78 фреймов = 2.496 с) + порог min_frames
+    c_ticks = sg.VadPhraseCutter(_silero_gate(min_frames=5))
+    s_t1 = c_ticks.process(_tone(94 * WIN / SR), 0)
+    assert s_t1.gate_ticks == ((0.0, 2.5),)
+    s_t2 = c_ticks.process(_tone(78 * WIN / SR), 94 * WIN)
+    assert s_t2.gate_ticks == ((78 * WIN / SR, 2.5),)
+    # Ровно min_frames - 1 (4) хита в окне 94 фреймов → 0 тиков; 5 хитов → 1 тик
+    c_min4 = sg.VadPhraseCutter(_silero_gate(min_frames=5))
+    assert c_min4.process(np.concatenate([_tone(4 * WIN / SR), _silence(90 * WIN / SR)]), 0).gate_ticks == ()
+    c_min5 = sg.VadPhraseCutter(_silero_gate(min_frames=5))
+    assert len(c_min5.process(np.concatenate([_tone(5 * WIN / SR), _silence(89 * WIN / SR)]), 0).gate_ticks) == 1
+
+    # 4) Точные границы prob == thr, hits == min_frames, sil == pause_frames, max_samples, min_samples
+    class _FixedProbs:
+        def __init__(self, probs):
+            self._probs = list(probs)
+            self._i = 0
+
+        def run(self, _out, feeds):
+            assert feeds["input"].shape == (1, 64 + WIN)
+            assert feeds["state"].shape == (2, 1, 128)
+            p = self._probs[self._i]
+            self._i += 1
+            return np.array([[p]], dtype=np.float32), feeds["state"]
+
+    # Точное попадание prob == 0.30 (5 кадров речи + 1 кадр тишины при pause_frames=1, min_samples=5*WIN)
+    g_eq = _silero_gate(_FixedProbs([0.30] * 5 + [0.29]), threshold=0.30, min_frames=5)
+    c_eq = sg.VadPhraseCutter(g_eq, pause_s=WIN / SR, max_s=10 * WIN / SR, min_s=5 * WIN / SR, pad_s=0.0, overlap_s=WIN / SR)
+    s_eq = c_eq.process(np.zeros(6 * WIN, dtype=np.float32), 0)
+    assert len(s_eq.slices) == 1 and s_eq.slices[0].start == 0 and s_eq.slices[0].end == 5 * WIN
+
+    # 4 кадра речи (< min_frames=5) не дают слайс даже при длине >= min_samples
+    g_4 = _silero_gate(_FixedProbs([0.30] * 4 + [0.29]), threshold=0.30, min_frames=5)
+    c_4 = sg.VadPhraseCutter(g_4, pause_s=WIN / SR, max_s=10 * WIN / SR, min_s=4 * WIN / SR, pad_s=0.0, overlap_s=WIN / SR)
+    assert c_4.process(np.zeros(5 * WIN, dtype=np.float32), 0).slices == ()
+
+    # Точный срез на f_end - sp_start == max_samples (6 кадров) + закрывающий кадр при buf_start == cursor
+    g_cap = _silero_gate(_FixedProbs([0.9] * 6 + [0.05]), threshold=0.30, min_frames=5)
+    c_cap = sg.VadPhraseCutter(g_cap, pause_s=WIN / SR, max_s=6 * WIN / SR, min_s=5 * WIN / SR, pad_s=0.0, overlap_s=5 * WIN / SR)
+    s_cap1 = c_cap.process(np.zeros(6 * WIN, dtype=np.float32), 0)
+    assert len(s_cap1.slices) == 1 and s_cap1.slices[0].has_next_overlap is True
+    # Вызов с buf_start == cursor (без скачка оси!) сохраняет _from_cap=True
+    s_cap2 = c_cap.process(np.zeros(WIN, dtype=np.float32), 6 * WIN)
+    assert len(s_cap2.slices) == 1 and s_cap2.slices[0].from_cap is True
+
+    # 5) trim_echo_spans: точные двоичные границы empty, ==, touching intervals, min_keep_s
+    assert sg.trim_echo_spans(10.0, 10.0, []) == ()
+    assert sg.trim_echo_spans(10.0, 10.5, [], min_keep_s=0.5) == ((10.0, 10.5),)
+    assert sg.trim_echo_spans(10.0, 10.25, [], min_keep_s=0.5) == ()
+    # Интервал blackhole кончается ровно на mic_start_t (b + tail == 10.0) и начинается ровно на mic_end_t (10.5)
+    assert sg.trim_echo_spans(10.0, 10.5, [(8.0, 9.75), (10.5, 12.0)], tail_s=0.25, min_keep_s=0.5) == ((10.0, 10.5),)
+    assert sg.trim_echo_spans(10.0, 10.25, [(8.0, 9.75)], tail_s=0.25, min_keep_s=0.5) == ()
+    # Соприкасающиеся интервалы (a == prev_end) и три интервала подряд с точными границами 0.5 с
+    assert sg.trim_echo_spans(10.0, 14.0, [(10.5, 11.0), (11.25, 12.0), (12.25, 13.25)], tail_s=0.25, min_keep_s=0.5) == (
+        (10.0, 10.5), (13.5, 14.0),
+    )
+
+
+def test_audio_hub_vad_edge_invariants_active_span_ordering_and_bh_eviction(monkeypatch):
+    # 1) Placed default has_next_overlap=True и _sample_to_mono точен на разных осях
+    assert a.Placed("Собеседник", np.zeros(10, np.float32), 0, ("blackhole", 0)).has_next_overlap is True
+    t_now = [500.0]
+    monkeypatch.setattr(a.time, "monotonic", lambda: t_now[0])
+    hub = _vad_hub(labels=("aux", "blackhole", "mic"), vad_max_chunk_seconds=4.0)
+    assert hub._sample_to_mono(SR, (2 * SR, 100.0)) == pytest.approx(99.0)
+
+    # 2) Незавершённая активная фраза blackhole (active_span без паузы!) гасит синхронный mic-слайс
+    # и blackhole обрабатывается раньше даже при наличии канала "aux" < "blackhole"
+    bh_cap = types.SimpleNamespace(label="blackhole")
+    mic_cap = types.SimpleNamespace(label="mic")
+    aux_cap = types.SimpleNamespace(label="aux")
+    t_now[0] = 502.0
+    hub._consume(aux_cap, _silence(2.0))
+    hub._consume(bh_cap, np.concatenate([_silence(0.2), _tone(1.8)]))  # ещё говорит (нет паузы -> active_span)
+    hub._consume(mic_cap, np.concatenate([_silence(0.2), _tone(1.2), _silence(0.6)]))
+    batch = hub.pull_placed()
+    assert not any(p.speaker == hub.SPEAKER["mic"] for p in batch)
+
+    # 3) Второй проход pull_placed после сдвига буфера (cur_start > 0) корректно чистит буфер и _axis_time == _appended
+    t_now[0] = 505.0
+    hub._consume(bh_cap, np.concatenate([_silence(0.6), _tone(1.0), _silence(0.6)]))
+    assert hub._axis_time["blackhole"][0] == hub._appended["blackhole"]
+    batch2 = hub.pull_placed()
+    assert len(batch2) >= 1 and len(hub._bufs["blackhole"]) < int(0.4 * SR)
+
+    # 4) Вытеснение _bh_intervals по границе BUF_CAP_S: интервал с end < cutoff уходит,
+    # интервал с start < cutoff <= end остаётся
+    hub._bh_intervals.clear()
+    t_now[0] = 600.0
+    cutoff = 600.0 - float(hub.BUF_CAP_S)
+    hub._bh_intervals.append((cutoff - 5.0, cutoff - 0.1))  # полностью старый -> удалится
+    hub._bh_intervals.append((cutoff - 2.0, cutoff))        # end == cutoff -> остаётся!
+    hub.pull_placed()
+    assert list(hub._bh_intervals) == [(cutoff - 2.0, cutoff)]
+
+    # 5) Обрезка головы на max_s-слайсе mic сохраняет (span_dur - overlap_s) < (max_s - overlap_s),
+    # а обрезка хвоста на max_s-слайсе даёт has_next_overlap=False и полную span_dur
+    hub_h = _vad_hub(labels=("blackhole", "mic"), vad_max_chunk_seconds=3.0)
+    t_now[0] = 700.0
+    hub_h._consume(bh_cap, np.concatenate([_silence(0.2), _tone(0.8), _silence(3.5)]))
+    hub_h._consume(mic_cap, np.concatenate([_silence(0.2), _tone(3.7), _silence(0.6)]))
+    mic_out = [p for p in hub_h.pull_placed() if p.speaker == hub_h.SPEAKER["mic"]]
+    assert len(mic_out) == 2
+    assert mic_out[0].has_next_overlap is True
+    assert mic_out[0].step_s == pytest.approx(len(mic_out[0].chunk) / SR - hub_h.overlap_s, abs=0.05)
+    assert mic_out[0].step_s < hub_h.vad_max_s - hub_h.overlap_s - 0.5
+
+    # Обрезка хвоста max_s-слайса (эхо в конце [2.2..3.1] с): has_next_overlap=False, step_s == span_dur
+    hub_t = _vad_hub(labels=("blackhole", "mic"), vad_max_chunk_seconds=3.0)
+    t_now[0] = 800.0
+    hub_t._consume(bh_cap, np.concatenate([_silence(2.2), _tone(1.0), _silence(2.3)]))
+    hub_t._consume(mic_cap, np.concatenate([_silence(0.2), _tone(4.5), _silence(0.8)]))
+    mic_t = [p for p in hub_t.pull_placed() if p.speaker == hub_t.SPEAKER["mic"]]
+    assert len(mic_t) == 2
+    assert mic_t[0].has_next_overlap is False
+    assert mic_t[0].step_s == pytest.approx(len(mic_t[0].chunk) / SR, abs=0.05)
+    # Второй кусок (from_cap=True) получил обрезку головы эхом -> seq с разрывом >= 2 (не смежный!)
+    assert mic_t[1].seq[1] - mic_t[0].seq[1] >= 2
+
+    # 6) Канал только mic (без blackhole) и пустой слайс (r1 == r0) не выпускают пустой Placed
+    hub_only_mic = _vad_hub(labels=("mic",))
+    hub_only_mic._consume(mic_cap, np.concatenate([_silence(0.2), _tone(1.0), _silence(0.6)]))
+    assert len(hub_only_mic.pull_placed()) == 1
+    hub_empty = _vad_hub(labels=("blackhole",))
+    hub_empty._consume(bh_cap, _silence(0.2))
+    hub_empty._cutters["blackhole"] = types.SimpleNamespace(
+        process=lambda _b, bs: sg.CutterStep(
+            (sg.PhraseSlice(start=bs, end=bs, from_cap=False, has_next_overlap=False, speech_s=0.0),),
+            bs, None, (),
+        )
+    )
+    assert hub_empty.pull_placed() == []
