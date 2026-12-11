@@ -827,7 +827,9 @@ def test_without_a_root_every_tool_answers_with_the_recipe(monkeypatch):
     имена = {и.name for и in _инструменты()}
     # клиент владельца помнит инструменты по именам — счёт их не сторожит (DS M2 круга 1 по PR №628)
     assert имена == {"sufler_status", "sufler_live_transcript", "sufler_notes",
-                     "sufler_make_minutes", "sufler_hints", "sufler_update_graph"}, имена
+                     "sufler_make_minutes", "sufler_hints", "sufler_update_graph",
+                     "sufler_search_memory", "sufler_dossier", "sufler_meetings",
+                     "sufler_tasks"}, имена
     for имя in sorted(имена):
         ответ = asyncio.run(_вызвать(имя))
         текст = _текст(ответ)
@@ -1008,3 +1010,168 @@ def test_hints_of_an_unreadable_final_name_the_real_reason(tmp_path, monkeypatch
     (tdir / "2026-09-13_1200_hints.md").write_text("подсказка про ужин\n", encoding="utf-8")
     out = mcp_server.sufler_hints()
     assert "ужин" not in out and "не прочиталась" in out
+
+
+# ── Read-only память, досье, встречи и задачи (№1243) ────────────────────
+
+def _setup_graph_root(tmp_path, monkeypatch):
+    """Изолированный корень данных и граф с конфигом без обращения к сети/Ollama."""
+    root = tmp_path / "data_root"
+    graph = tmp_path / "my_graph"
+    (root / "config").mkdir(parents=True)
+    (root / "transcripts").mkdir(parents=True)
+    (graph / "Встречи").mkdir(parents=True)
+    (graph / "Встречи-архив").mkdir(parents=True)
+    (graph / "Досье").mkdir(parents=True)
+    (root / "config" / "config.yaml").write_text(
+        f"llm:\n  model: local-test\nsufler:\n  graph_dir: {graph}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("CHAROITE_GRAPH_DIR", raising=False)
+    monkeypatch.delenv("SUFLER_GRAPH_DIR", raising=False)
+    charoite_paths.use_data_root(root, replace=True)
+    monkeypatch.setattr(mcp_server, "_cfg_кэш", None)
+    return root, graph
+
+
+def test_mcp_exposes_readonly_memory_dossier_meetings_and_tasks_tools():
+    names = {t.name for t in _инструменты()}
+    assert {"sufler_search_memory", "sufler_dossier", "sufler_meetings", "sufler_tasks"} <= names
+
+
+def test_search_memory_warms_index_returns_status_and_scrubs_paths(tmp_path, monkeypatch):
+    root, graph = _setup_graph_root(tmp_path, monkeypatch)
+    events: list[str] = []
+
+    class _FakeMem:
+        ready = False
+
+        def refresh(self, force=False):
+            events.append(f"refresh:{force}")
+            self.ready = True
+            return True
+
+        def load_vectors(self):
+            events.append("vectors")
+            return 0
+
+        def search(self, query, **kw):
+            events.append(f"search:{query}:{kw['limit']}")
+            from charoite_graph import graph_search
+            return graph_search.Result(
+                blocks=[f"[Встречи/2026-12-10] путь {root}/secret и {graph}/node"],
+                total=1,
+                status=graph_search.Verdict.UNVERIFIED,
+                ready=True,
+                dossiers=[],
+                reason="векторы недоступны",
+                skipped=("Встречи-архив",),
+            )
+
+    monkeypatch.setattr(mcp_server.llm_mod, "embedder", lambda cfg: object())
+    monkeypatch.setattr(mcp_server.brain, "shared", lambda cfg, gdir, embedder: _FakeMem())
+
+    out = mcp_server.sufler_search_memory("релиз", limit=3, max_chars=2000)
+    assert events == ["refresh:False", "vectors", "search:релиз:3"]
+    assert "лексический подбор" in out and "векторы недоступны" in out
+    assert str(root) not in out and str(graph) not in out
+    assert "Встречи/2026-12-10" in out
+
+
+def test_search_memory_rejects_empty_query_and_handles_unconfigured_graph(tmp_path, monkeypatch):
+    _transcripts(tmp_path, monkeypatch)
+    monkeypatch.setattr(mcp_server, "_cfg_кэш", None)
+    monkeypatch.setattr(mcp_server.graphs, "graph_dir", lambda cfg: None)
+
+    with pytest.raises(mcp_server.ToolError, match="непустой"):
+        mcp_server.sufler_search_memory("   ")
+    assert "Граф не настроен" in mcp_server.sufler_search_memory("тема")
+
+
+def test_dossier_lists_reads_exact_or_lookup_and_blocks_traversal(tmp_path, monkeypatch):
+    import json
+    _root, graph = _setup_graph_root(tmp_path, monkeypatch)
+    ddir = graph / "Досье"
+    (ddir / "Платформа.md").write_text("---\nотпечаток: abc\n---\n## Статус\nВсё стабильно.\n", encoding="utf-8")
+    (ddir / "Биллинг.md").write_text("---\nотпечаток: def\n---\n## Статус\nВ работе.\n", encoding="utf-8")
+    outside = tmp_path / "secret.md"
+    outside.write_text("секрет вне досье", encoding="utf-8")
+    (ddir / "Утечка.md").symlink_to(outside)
+    (ddir / "_index.json").write_text(json.dumps({
+        "версия": 1,
+        "досье": [
+            {"тема": "Платформа", "файл": "Платформа.md", "ключи": ["платформ", "релиз"], "обновлён": "2026-12-10", "источников": 5},
+            {"тема": "Биллинг", "файл": "Биллинг.md", "ключи": ["биллинг", "оплат"], "обновлён": "2026-12-09", "источников": 3},
+            {"тема": "Траверсал", "файл": "../secret.md", "ключи": ["траверсал"]},
+        ],
+    }, ensure_ascii=False), encoding="utf-8")
+
+    listing = mcp_server.sufler_dossier()
+    assert "Платформа (2026-12-10, источников: 5)" in listing
+    assert "Биллинг" in listing
+
+    exact = mcp_server.sufler_dossier("платформа")
+    assert "[Платформа]" in exact and "Всё стабильно." in exact
+
+    by_key = mcp_server.sufler_dossier("оплата счетов")
+    assert "[Биллинг]" in by_key and "В работе." in by_key
+
+    # Симлинк наружу и path traversal в индексе не читаются
+    assert "секрет вне досье" not in mcp_server.sufler_dossier("Утечка")
+    assert "секрет вне досье" not in mcp_server.sufler_dossier("Траверсал")
+    assert "секрет вне досье" not in mcp_server.sufler_dossier("../secret")
+
+
+def test_meetings_lists_graph_and_falls_back_to_transcripts_without_derived(tmp_path, monkeypatch):
+    _root, graph = _setup_graph_root(tmp_path, monkeypatch)
+    (graph / "Встречи" / "2026-12-10 Планирование.md").write_text("# План\n", encoding="utf-8")
+    (graph / "Встречи" / "2026-12-11 Ретро.md").write_text("# Ретро\n", encoding="utf-8")
+    (graph / "Встречи-архив" / "2026-01-01 Старое.md").write_text("# Старое\n", encoding="utf-8")
+
+    out = mcp_server.sufler_meetings(limit=10)
+    assert "2026-12-11 Ретро" in out and "2026-12-10 Планирование" in out
+    assert out.index("2026-12-11 Ретро") < out.index("2026-12-10 Планирование")
+    assert "Старое" not in out
+
+    filtered = mcp_server.sufler_meetings(query="ретро")
+    assert "Ретро" in filtered and "Планирование" not in filtered
+
+    # Фолбэк на transcripts/, если граф не настроен (без _minutes и _после_звонка)
+    monkeypatch.setattr(mcp_server.graphs, "graph_dir", lambda cfg: None)
+    tdir = _root / "transcripts"
+    (tdir / "2026-12-11_1200.md").write_text("# Живая\n", encoding="utf-8")
+    (tdir / "2026-12-11_1200_minutes.md").write_text("# Минутки\n", encoding="utf-8")
+    (tdir / "2026-12-11_1200_после_звонка.md").write_text("# Быт\n", encoding="utf-8")
+    fb = mcp_server.sufler_meetings()
+    assert "2026-12-11_1200" in fb and "_minutes" not in fb and "после_звонка" not in fb
+
+
+def test_tasks_parses_statuses_assignees_and_rejects_invalid_status(tmp_path, monkeypatch):
+    _root, graph = _setup_graph_root(tmp_path, monkeypatch)
+    (graph / "Встречи" / "2026-12-11 Спринт.md").write_text(
+        "# Спринт\n"
+        "- [ ] **Анна** — проверить миграцию 📅 2026-12-15\n"
+        "- [ ] **Борис** — уточнить сроки _(снято по сроку 01.12)_\n"
+        "- [x] **Анна** — обновить схему ✅ 2026-12-10\n"
+        "- [-] **Виктор** — отменённая задача ❌ 2026-12-09\n",
+        encoding="utf-8",
+    )
+
+    open_tasks = mcp_server.sufler_tasks()
+    assert "Анна" in open_tasks and "Борис" in open_tasks
+    assert "обновить схему" not in open_tasks and "отменённая" not in open_tasks
+
+    anna_open = mcp_server.sufler_tasks(assignee="анна", status="open")
+    assert "проверить миграцию" in anna_open and "Борис" not in anna_open
+
+    done_tasks = mcp_server.sufler_tasks(status="done")
+    assert "обновить схему" in done_tasks and "проверить миграцию" not in done_tasks
+
+    closed_tasks = mcp_server.sufler_tasks(status="closed")
+    assert "отменённая" in closed_tasks
+
+    all_tasks = mcp_server.sufler_tasks(status="all")
+    assert all(k in all_tasks for k in ("проверить миграцию", "уточнить сроки", "обновить схему", "отменённая"))
+
+    with pytest.raises(mcp_server.ToolError, match="Неизвестный статус"):
+        mcp_server.sufler_tasks(status="bogus")
