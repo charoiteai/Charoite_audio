@@ -69,6 +69,7 @@ from diarize_live import LIVE_MAX_SPEAKERS  # noqa: E402 — потолок ме
 import diarize_nemotron  # noqa: E402 — Nemotron процессом чужого интерпретатора (№473)
 from exit_codes import EXIT_NO_GRAPH, EXIT_NO_SPEECH, EXIT_SHORT_REFINED  # noqa: E402
 from meeting_processing import MeetingStatusStore, find_meeting_note  # noqa: E402
+import stt as stt_mod  # noqa: E402
 from stt import STT  # noqa: E402
 from transcript import Transcript, is_noise  # noqa: E402
 
@@ -1839,7 +1840,7 @@ def rebuild(live: pathlib.Path, cfg: dict) -> pathlib.Path | RebuildSkipped | No
 
     # STT по абзацам (какой канал брать — по метке)
     _yield_to_live("распознавание", cap=600)
-    stt = STT(cfg)
+    stt = stt_mod.load_rebuild_stt(cfg, factory=STT, log=log)
     mic_a = load_wav(mic_p)[0] if mic_p is not None else None
     bh_a = load_wav(bh_p)[0] if bh_p is not None else None
     t0 = time.time()
@@ -1859,7 +1860,9 @@ def rebuild(live: pathlib.Path, cfg: dict) -> pathlib.Path | RebuildSkipped | No
 
     lines = recognize(merged)
     after_lines = recognize(paragraphs(tail.after)) if tail.after else []
+    model_label = getattr(stt, "model_label", None)
     log(f"STT: {len(lines)} абзацев за {time.time() - t0:.0f}с"
+        + (f" [{model_label}]" if model_label else "")
         + (f", после звонка {len(after_lines)}" if tail.after else ""))
     if not lines:
         return None

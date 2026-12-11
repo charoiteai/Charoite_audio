@@ -27,7 +27,7 @@ dependencies = [
     "requests>=2.31",
     "websockets>=15.0",
     "rich>=13.0",
-    "onnx-asr>=0.3",
+    "onnx-asr>=0.13.0",
     "onnxruntime>=1.17",
     "mcp>=1.0",
     # NLI-дедуп тезисов (src/nli.py); лёгкий, без torch
