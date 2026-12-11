@@ -744,7 +744,6 @@ class AudioHub:
             "vad" if req_mode in ("auto", "vad") and getattr(self._gate, "backend", None) == "silero"
             else "fixed"
         )
-        self.shed_chunk_s = max(self.chunk_s, self.vad_max_s) if self.chunk_mode == "vad" else self.chunk_s
         self._cutters: dict[str, speech_gate.VadPhraseCutter] = {}
         self._axis_time: dict[str, tuple[int, float]] = {}
         self._bh_intervals: collections.deque[tuple[float, float]] = collections.deque()
@@ -2375,8 +2374,21 @@ class AudioHub:
             )
         return c
 
+    @property
+    def shed_chunk_s(self) -> float:
+        """Потолок длительности среза для порога разгрузки диаризации (№1234)."""
+        return max(self.chunk_s, self.vad_max_s) if self.chunk_mode == "vad" else self.chunk_s
+
     def _sample_to_mono(self, sample: int, ref: tuple[int, float]) -> float:
         return ref[1] - (ref[0] - sample) / self.sr
+
+    def _next_seq(self, label: str, *, continuous: bool) -> tuple[str, int]:
+        """Выделить номер среза: непрерывные куски одной фразы идут подряд, разрыв — +2."""
+        with self._lock:
+            if label in self.chunk_no and not continuous:
+                self.chunk_no[label] += 1
+            self.chunk_no[label] = self.chunk_no.get(label, -1) + 1
+            return (label, self.chunk_no[label])
 
     def _pull_placed_vad(self) -> list[Placed]:
         """Потоковая VAD-нарезка фраз по паузам Silero с интервальным эходавом (№1234)."""
@@ -2387,7 +2399,9 @@ class AudioHub:
                 appended = self._appended.get(label, 0)
                 buf_start = appended - len(buf)
                 ref = self._axis_time.get(label, (appended, now_mono))
-                snaps[label] = (buf.copy(), buf_start, ref)
+                # Массивы под self._bufs иммутабельны (_append_at пересоздаёт через concatenate),
+                # поэтому под замком достаточно ссылки без копирования на каждом 100-мс тике.
+                snaps[label] = (buf, buf_start, ref)
         # Сначала blackhole: его интервалы речи нужны для интервального эходава микрофона.
         ordered = sorted(snaps, key=lambda k: (0 if k == "blackhole" else 1, k))
         steps: dict[str, speech_gate.CutterStep] = {}
@@ -2424,9 +2438,6 @@ class AudioHub:
                     self._sample_to_mono(bh_step.active_span[0], bh_ref),
                     self._sample_to_mono(bh_step.active_span[1], bh_ref),
                 )
-            cutoff = now_mono - 20.0
-            while self._bh_intervals and self._bh_intervals[0][1] < cutoff:
-                self._bh_intervals.popleft()
             if bh_step.gate_ticks:
                 with self._lock:
                     self._pending_gate_ticks.extend(bh_step.gate_ticks)
@@ -2440,40 +2451,62 @@ class AudioHub:
         for label in ordered:
             buf, buf_start, ref = snaps[label]
             for sl in steps[label].slices:
-                s0, s1 = sl.start, sl.end
-                speech_s = sl.speech_s
                 if label == "mic":
                     with self._lock:
-                        self._mic_speech.append((now_wall, speech_s))
+                        self._mic_speech.append((now_wall, sl.speech_s))
                     if bh_all:
-                        t0 = self._sample_to_mono(s0, ref)
-                        t1 = self._sample_to_mono(s1, ref)
-                        kept = speech_gate.trim_echo_span(t0, t1, bh_all, min_keep_s=self.vad_min_s)
-                        if kept is None:
+                        t0 = self._sample_to_mono(sl.start, ref)
+                        t1 = self._sample_to_mono(sl.end, ref)
+                        spans = speech_gate.trim_echo_spans(t0, t1, bh_all, min_keep_s=self.vad_min_s)
+                        if not spans:
+                            # Отброшенный эхом слайс обязан потребить номер, чтобы следующий
+                            # from_cap-кусок не склеился через эхо с предыдущей репликой.
+                            self._next_seq(label, continuous=sl.from_cap)
                             continue
-                        s0 = max(s0, int(round(s0 + (kept[0] - t0) * self.sr)))
-                        s1 = min(s1, int(round(s0 + (kept[1] - kept[0]) * self.sr)))
-                        if s1 <= s0:
+                        sub_slices: list[tuple[int, int, float, bool, bool]] = []
+                        for idx, (u0, u1) in enumerate(spans):
+                            s0 = max(sl.start, int(round(sl.start + (u0 - t0) * self.sr)))
+                            s1 = min(sl.end, int(round(sl.start + (u1 - t0) * self.sr)))
+                            if s1 <= s0:
+                                continue
+                            head_intact = idx == 0 and (u0 <= t0 + 1e-6)
+                            tail_intact = idx == len(spans) - 1 and (u1 >= t1 - 1e-6)
+                            sub_slices.append((
+                                s0,
+                                s1,
+                                (s1 - s0) / self.sr,
+                                sl.from_cap and head_intact,
+                                sl.has_next_overlap and tail_intact,
+                            ))
+                        if not sub_slices:
+                            self._next_seq(label, continuous=sl.from_cap)
                             continue
-                        speech_s = (s1 - s0) / self.sr
-                r0 = max(0, s0 - buf_start)
-                r1 = min(len(buf), s1 - buf_start)
-                if r1 <= r0:
-                    continue
-                chunk = buf[r0:r1].copy()
-                with self._lock:
-                    if label in self.chunk_no and not sl.from_cap:
-                        self.chunk_no[label] += 1
-                    self.chunk_no[label] = self.chunk_no.get(label, -1) + 1
-                    seq = (label, self.chunk_no[label])
-                out.append(Placed(
-                    self.SPEAKER.get(label, label),
-                    chunk,
-                    buf_start + r0,
-                    seq,
-                    step_s=speech_s,
-                    has_next_overlap=sl.has_next_overlap,
-                ))
+                    else:
+                        sub_slices = [(sl.start, sl.end, sl.speech_s, sl.from_cap, sl.has_next_overlap)]
+                else:
+                    sub_slices = [(sl.start, sl.end, sl.speech_s, sl.from_cap, sl.has_next_overlap)]
+
+                for s0, s1, speech_s, is_cont, has_next in sub_slices:
+                    r0 = max(0, s0 - buf_start)
+                    r1 = min(len(buf), s1 - buf_start)
+                    if r1 <= r0:
+                        self._next_seq(label, continuous=is_cont)
+                        continue
+                    chunk = buf[r0:r1].copy()
+                    seq = self._next_seq(label, continuous=is_cont)
+                    out.append(Placed(
+                        self.SPEAKER.get(label, label),
+                        chunk,
+                        buf_start + r0,
+                        seq,
+                        step_s=speech_s,
+                        has_next_overlap=has_next,
+                    ))
+
+        # Чистим окно эходава строго ПОСЛЕ проверки всех mic-слайсов батча и по горизонту BUF_CAP_S.
+        cutoff = now_mono - max(20.0, float(self.BUF_CAP_S))
+        while self._bh_intervals and self._bh_intervals[0][1] < cutoff:
+            self._bh_intervals.popleft()
         return out
 
     def pull_placed(self) -> list[Placed]:

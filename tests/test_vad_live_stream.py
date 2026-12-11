@@ -395,3 +395,147 @@ def test_transcript_adjacent_overlap_skipped_after_pause_and_kept_after_cap(tmp_
     # 2) Новая фраза через паузу (пропуск seq → 3) — совпадение начала НЕ режется как шов
     added_pause = tr.add("утром мы согласовали план", speaker="Собеседник", seq=("blackhole", 3))
     assert added_pause == "утром мы согласовали план"
+
+
+# ------------------------------------------------------------------ Регрессии выходного ревью №1234
+
+def test_trim_echo_spans_never_bridges_middle_echo_and_splits_clean_sides():
+    # Important #3: эхо посередине не должно склеивать левый и правый чистые отрезки в (10.0, 14.5)
+    assert sg.trim_echo_spans(10.0, 14.5, [(10.4, 13.8)], tail_s=0.35, min_keep_s=0.6) == ()
+    assert sg.trim_echo_span(10.0, 14.5, [(10.4, 13.8)], tail_s=0.35, min_keep_s=0.6) is None
+    # Оба чистых края >= 0.6 с возвращаются двумя отдельными чистыми отрезками без эха посередине
+    spans = sg.trim_echo_spans(10.0, 14.5, [(11.0, 12.0)], tail_s=0.35, min_keep_s=0.6)
+    assert len(spans) == 2
+    assert spans[0] == pytest.approx((10.0, 11.0), abs=1e-6)
+    assert spans[1] == pytest.approx((12.35, 14.5), abs=1e-6)
+
+
+def test_cutter_emits_closing_overlap_tail_after_max_cap_and_resets_from_cap_on_buf_jump():
+    # Important #4: остановка речи через 0.05 с (< SILERO_MIN_FRAMES) после срезки по max_s
+    # обязана выпустить закрывающий from_cap-слайс для 0.5 с придержанного хвоста
+    cutter = sg.VadPhraseCutter(_silero_gate(), pause_s=0.40, max_s=3.0, min_s=0.6, pad_s=0.12, overlap_s=0.5)
+    audio = np.concatenate([_silence(0.2), _tone(3.05), _silence(0.6)])
+    step = cutter.process(audio, 0)
+    assert len(step.slices) == 2
+    assert step.slices[0].has_next_overlap is True and step.slices[0].from_cap is False
+    assert step.slices[1].has_next_overlap is False and step.slices[1].from_cap is True
+    assert step.slices[1].end > step.slices[0].end
+
+    # Minor #1: скачок оси (BUF_CAP_S) сбрасывает незавершённую фразу с from_cap=True
+    cutter2 = sg.VadPhraseCutter(_silero_gate(), pause_s=0.40, max_s=3.0, min_s=0.6, pad_s=0.12, overlap_s=0.5)
+    part1 = np.concatenate([_silence(0.2), _tone(3.2)])
+    s1 = cutter2.process(part1, 0)
+    assert len(s1.slices) == 1 and s1.slices[0].has_next_overlap is True
+    # Теперь cutter2 внутри фразы с _from_cap=True; прыгаем через 5 с сброса буфера
+    jumped = len(part1) + 5 * SR
+    part2 = np.concatenate([_silence(0.2), _tone(1.0), _silence(0.6)])
+    s2 = cutter2.process(part2, jumped)
+    assert len(s2.slices) == 1
+    assert s2.slices[0].from_cap is False
+
+
+def test_audio_hub_vad_echo_drop_advances_seq_and_survives_25s_stall_and_middle_echo(monkeypatch):
+    # Important #1: отброшенный эхом slice 1 (max_s) сдвигает chunk_no, чтобы slice 2 не был смежным с prev
+    t_now = [100.0]
+    monkeypatch.setattr(a.time, "monotonic", lambda: t_now[0])
+    hub = _vad_hub(labels=("blackhole", "mic"), vad_max_chunk_seconds=3.0)
+    bh_cap = types.SimpleNamespace(label="blackhole")
+    mic_cap = types.SimpleNamespace(label="mic")
+
+    # Реплика 0 владельца (без эха)
+    t_now[0] = 102.0
+    hub._consume(bh_cap, _silence(2.0))
+    hub._consume(mic_cap, np.concatenate([_silence(0.2), _tone(1.0), _silence(0.8)]))
+    p0 = [p for p in hub.pull_placed() if p.speaker == hub.SPEAKER["mic"]]
+    assert len(p0) == 1 and p0[0].seq == ("mic", 0)
+
+    # Затем 3.0 с эха в обоих каналах + 1.2 с ответа владельца без паузы (> max_s=3.0)
+    t_now[0] = 107.0
+    hub._consume(bh_cap, np.concatenate([_silence(0.2), _tone(3.0), _silence(1.8)]))
+    hub._consume(mic_cap, np.concatenate([_silence(0.2), _tone(4.2), _silence(0.6)]))
+    p1 = [p for p in hub.pull_placed() if p.speaker == hub.SPEAKER["mic"]]
+    assert len(p1) == 1
+    # Номер не должен быть ("mic", 1) — иначе Transcript.add срежет совпадающее начало новой реплики!
+    assert p1[0].seq[1] >= p0[0].seq[1] + 2
+
+    # Important #2: задержка stt_loop на 25 с (в пределах BUF_CAP_S=60) не роняет подавление эха
+    hub2 = _vad_hub(labels=("blackhole", "mic"))
+    t_now[0] = 200.0
+    seg = np.concatenate([_silence(0.2), _tone(1.5), _silence(0.6)])
+    hub2._consume(bh_cap, seg)
+    hub2._consume(mic_cap, seg)
+    t_now[0] = 225.0  # 25 с пауза до вызова pull_placed()
+    batch_delayed = hub2.pull_placed()
+    assert [p.speaker for p in batch_delayed] == [hub2.SPEAKER["blackhole"]]
+
+    # Important #3 (end-to-end в AudioHub): эхо посередине фразы делит её на 2 чистых куска
+    hub3 = _vad_hub(labels=("blackhole", "mic"), vad_max_chunk_seconds=6.0)
+    t_now[0] = 300.0
+    bh_mid = np.concatenate([_silence(1.2), _tone(1.0), _silence(3.0)])
+    mic_long = np.concatenate([_silence(0.2), _tone(4.2), _silence(0.8)])
+    hub3._consume(bh_cap, bh_mid)
+    hub3._consume(mic_cap, mic_long)
+    mic_parts = [p for p in hub3.pull_placed() if p.speaker == hub3.SPEAKER["mic"]]
+    assert len(mic_parts) == 2
+    assert mic_parts[0].has_next_overlap is False
+    assert mic_parts[1].seq[1] - mic_parts[0].seq[1] >= 2
+
+
+def test_audio_hub_vad_buffer_eviction_step_s_config_modes_and_check_content(monkeypatch):
+    # Important #5 (mutation_critical src/audio.py) + Minor #3 (shed_chunk_s property)
+    # 1) Буфер реально очищается после pull_placed() (backlog падает почти к 0) + step_s заполнен
+    hub = _vad_hub(labels=("blackhole",), vad_max_chunk_seconds=4.0)
+    cap = types.SimpleNamespace(label="blackhole")
+    hub._consume(cap, np.concatenate([_silence(0.3), _tone(1.2), _silence(0.6)]))
+    before_len = len(hub._bufs["blackhole"])
+    placed = hub.pull_placed()
+    assert len(placed) == 1
+    assert placed[0].step_s is not None and placed[0].step_s == pytest.approx(len(placed[0].chunk) / SR, abs=0.05)
+    assert len(hub._bufs["blackhole"]) < before_len // 3
+    assert hub.health_snapshot()["backlog_seconds"] < 0.3
+
+    # 2) chunk_mode="fixed" при наличии Silero-гейта остаётся fixed и отдаёт фиксированный step_s
+    hub_fixed = _vad_hub(labels=("blackhole",), chunk_mode="fixed", vad_max_chunk_seconds=6.0)
+    assert hub_fixed.chunk_mode == "fixed"
+    assert hub_fixed.shed_chunk_s == hub_fixed.chunk_s == 3.0
+    hub_fixed._consume(cap, _tone(3.2))
+    p_fixed = hub_fixed.pull_placed()
+    assert len(p_fixed) == 1
+    assert p_fixed[0].step_s == pytest.approx(2.5, abs=1e-6)
+    assert p_fixed[0].has_next_overlap is True
+
+    # 3) vad_max_chunk_seconds < chunk_seconds → shed_chunk_s равен max(chunk_s, vad_max_s) == chunk_s
+    hub_small_max = _vad_hub(labels=("blackhole",), chunk_seconds=4.0, vad_max_chunk_seconds=2.5)
+    assert hub_small_max.chunk_mode == "vad"
+    assert hub_small_max.shed_chunk_s == 4.0
+
+    # 4) Рантайм-откат Silero обновляет shed_chunk_s обратно к chunk_s (Minor #3)
+    boom_hub = _vad_hub(gate=_silero_gate(_EnergySilero(boom=RuntimeError("boom"))),
+                        labels=("blackhole",), vad_max_chunk_seconds=6.0)
+    assert boom_hub.shed_chunk_s == 6.0
+    boom_hub._consume(cap, _tone(3.2))
+    boom_hub.pull_placed()
+    assert boom_hub.chunk_mode == "fixed"
+    assert boom_hub.shed_chunk_s == boom_hub.chunk_s == 3.0
+
+    # 5) _check_content суммирует переменный speech_s из кортежей (ts, speech_s) и чистит старые
+    now = a.time.time()
+    # 5a) 30 длинных VAD-фраз по 4.5 с = 135 с >= 120 с (при step=2.5 было бы 75 с < 120 с)
+    hub_long = _vad_hub(labels=("blackhole", "mic"))
+    hub_long._call = True
+    hub_long._content_ts["blackhole"] = now - a.CONTENT_SILENT_S - 1.0
+    hub_long._mic_speech.append((now - a.CONTENT_SILENT_S - 10.0, 50.0))  # просрочена, должна удалиться
+    for i in range(30):
+        hub_long._mic_speech.append((now - 10.0 - i, 4.5))
+    hub_long._check_content(now, "blackhole")
+    assert "blackhole" in hub_long._silent_open
+    assert len(hub_long._mic_speech) == 30
+
+    # 5b) 55 коротких VAD-фраз по 1.0 с = 55 с < 120 с (при step=2.5 было бы 137.5 с >= 120 с)
+    hub_short = _vad_hub(labels=("blackhole", "mic"))
+    hub_short._call = True
+    hub_short._content_ts["blackhole"] = now - a.CONTENT_SILENT_S - 1.0
+    for i in range(55):
+        hub_short._mic_speech.append((now - 10.0 - i, 1.0))
+    hub_short._check_content(now, "blackhole")
+    assert "blackhole" not in hub_short._silent_open

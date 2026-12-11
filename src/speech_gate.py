@@ -13,6 +13,7 @@ overlap_seconds` и зовёт гейт на каждом; пересборка 
 from __future__ import annotations
 
 from collections.abc import Callable
+import collections
 import dataclasses
 import pathlib
 import sys
@@ -171,6 +172,13 @@ class SpeechGate:
             return _rms_above(mono, self.vad_db)
         return self._silero_speech(mono)
 
+    def _trip_to_rms(self, exc: Exception) -> None:
+        """Снять сломанную сессию Silero ONNX и перейти на RMS без потери захвата."""
+        self._sess = None
+        self.backend = "rms"
+        self.refusal = f"сбой Silero VAD ONNX ({type(exc).__name__}): {exc}"
+        print(f"[vad] {self.refusal} — откат на RMS ({self.vad_db:g} дБFS)", file=sys.stderr)
+
     def _silero_speech(self, mono: np.ndarray) -> bool:
         win, ctx_len = SILERO_RATES[self.sr]
         rem = len(mono) % win
@@ -198,11 +206,7 @@ class SpeechGate:
                             return True
                 return False
             except Exception as exc:  # noqa: BLE001 — откат на RMS без потери захвата звука
-                self._sess = None
-                self.backend = "rms"
-                self.refusal = f"сбой Silero VAD ONNX ({type(exc).__name__}): {exc}"
-                print(f"[vad] {self.refusal} — откат на RMS ({self.vad_db:g} дБFS)",
-                      file=sys.stderr)
+                self._trip_to_rms(exc)
                 return _rms_above(mono, self.vad_db)
 
     def score_frames(self, frames: np.ndarray, *,
@@ -237,11 +241,7 @@ class SpeechGate:
                     out, cur_state = sess.run(None, {"input": inp, "state": cur_state, "sr": sr_arr})
                     probs[i] = float(out[0, 0])
             except Exception as exc:  # noqa: BLE001 — откат на RMS без потери захвата звука
-                self._sess = None
-                self.backend = "rms"
-                self.refusal = f"сбой Silero VAD ONNX ({type(exc).__name__}): {exc}"
-                print(f"[vad] {self.refusal} — откат на RMS ({self.vad_db:g} дБFS)",
-                      file=sys.stderr)
+                self._trip_to_rms(exc)
                 return None
         new_ctx = buf[n_frames * win:n_frames * win + ctx_len].copy()
         return probs, cur_state, new_ctx
@@ -302,6 +302,7 @@ class VadPhraseCutter:
         self._sp_start = 0
         self._last_speech_end = 0
         self._hits = 0
+        self._hit_ends: collections.deque[int] = collections.deque()
         self._sil = 0
         self._from_cap = False
         # Совместимый с speech_starts счётчик 3.0/0.5 с окон для note_gate.
@@ -316,6 +317,7 @@ class VadPhraseCutter:
     def _reset_speech(self) -> None:
         self._in_speech = False
         self._hits = 0
+        self._hit_ends.clear()
         self._sil = 0
         self._from_cap = False
 
@@ -344,14 +346,13 @@ class VadPhraseCutter:
             self._g_frame_idx = self._g_origin_f
             self._g_next_start_f = self._g_origin_f
         elif buf_start > self._cursor:
-            # Буфер обрезан потолком BUF_CAP_S: сбрасываем RNN-состояние и синхронизируем ось.
+            # Буфер обрезан потолком BUF_CAP_S: сбрасываем RNN-состояние, незавершённую
+            # фразу и синхронизируем ось, чтобы новая речь не наследовала чужое from_cap.
             self._state = np.zeros((2, 1, 128), dtype=np.float32)
             self._ctx = np.zeros(self._ctx_len, dtype=np.float32)
             self._cursor = buf_start
-            if self._in_speech:
-                self._sp_start = max(self._sp_start, buf_start)
-                if self._sp_start >= buf_end:
-                    self._reset_speech()
+            self._reset_speech()
+            self._last_speech_end = buf_start
             self._g_flags.clear()
             self._g_origin_f = buf_start // self._win
             self._g_frame_idx = self._g_origin_f
@@ -386,9 +387,11 @@ class VadPhraseCutter:
                     self._in_speech = True
                     self._sp_start = max(buf_start, f_start - self._pad_samples)
                     self._hits = 0
+                    self._hit_ends.clear()
                     self._sil = 0
                     self._from_cap = False
                 self._hits += 1
+                self._hit_ends.append(f_end)
                 self._sil = 0
                 self._last_speech_end = f_end
                 if f_end - self._sp_start >= self._max_samples:
@@ -402,13 +405,19 @@ class VadPhraseCutter:
                             speech_s=step_samples / self.sr,
                         ))
                     self._sp_start = max(buf_start, f_end - self._overlap_samples)
-                    self._hits = 0
+                    while self._hit_ends and self._hit_ends[0] <= self._sp_start:
+                        self._hit_ends.popleft()
+                    self._hits = len(self._hit_ends)
                     self._from_cap = True
             elif self._in_speech:
                 self._sil += 1
                 if self._sil >= self._pause_frames:
                     seg_end = min(f_end, self._last_speech_end + self._pad_samples)
-                    if self._hits >= min_frames and (seg_end - self._sp_start) >= self._min_samples:
+                    need_samples = (
+                        min(self._min_samples, max(self._win, self._overlap_samples))
+                        if self._from_cap else self._min_samples
+                    )
+                    if self._hits >= min_frames and (seg_end - self._sp_start) >= need_samples:
                         slices.append(PhraseSlice(
                             start=self._sp_start,
                             end=seg_end,
@@ -427,26 +436,25 @@ class VadPhraseCutter:
         return CutterStep(tuple(slices), consume, active, tuple(gate_ticks))
 
 
-def trim_echo_span(mic_start_t: float, mic_end_t: float,
-                   bh_intervals: list[tuple[float, float]] | tuple[tuple[float, float], ...],
-                   *, tail_s: float = DEFAULT_ECHO_TAIL_S,
-                   min_keep_s: float = DEFAULT_VAD_MIN_S) -> tuple[float, float] | None:
-    """Проверить микрофонную фразу `[mic_start_t, mic_end_t]` против интервалов речи `blackhole`.
+def trim_echo_spans(mic_start_t: float, mic_end_t: float,
+                    bh_intervals: list[tuple[float, float]] | tuple[tuple[float, float], ...],
+                    *, tail_s: float = DEFAULT_ECHO_TAIL_S,
+                    min_keep_s: float = DEFAULT_VAD_MIN_S) -> tuple[tuple[float, float], ...]:
+    """Вычесть интервалы речи `blackhole` (+акустический хвост `tail_s`) из `[mic_start_t, mic_end_t]`.
 
-    Интервалы `blackhole` расширяются на акустический хвост `tail_s` справа.
-    Если непокрытая речь владельца короче `min_keep_s` — фраза считается эхом (`None`).
-    Если эхо накрыло только голову или хвост, возвращается обрезанный непокрытый диапазон."""
+    Возвращает кортеж чистых непокрытых отрезков длиной `>= min_keep_s`, никогда
+    не склеивая края поверх эха посередине фразы."""
     if mic_end_t <= mic_start_t:
-        return None
+        return ()
     if not bh_intervals:
-        return mic_start_t, mic_end_t
+        return ((mic_start_t, mic_end_t),) if (mic_end_t - mic_start_t) >= min_keep_s else ()
     covered = sorted(
         (max(mic_start_t, a), min(mic_end_t, b + tail_s))
         for a, b in bh_intervals
         if b + tail_s > mic_start_t and a < mic_end_t
     )
     if not covered:
-        return mic_start_t, mic_end_t
+        return ((mic_start_t, mic_end_t),) if (mic_end_t - mic_start_t) >= min_keep_s else ()
     merged: list[list[float]] = []
     for a, b in covered:
         if merged and a <= merged[-1][1]:
@@ -456,15 +464,23 @@ def trim_echo_span(mic_start_t: float, mic_end_t: float,
     uncovered: list[tuple[float, float]] = []
     cur = mic_start_t
     for a, b in merged:
-        if a > cur:
+        if a > cur and (a - cur) >= min_keep_s:
             uncovered.append((cur, a))
         cur = max(cur, b)
-    if cur < mic_end_t:
+    if cur < mic_end_t and (mic_end_t - cur) >= min_keep_s:
         uncovered.append((cur, mic_end_t))
-    clean_s = sum(u1 - u0 for u0, u1 in uncovered)
-    if clean_s < min_keep_s:
+    return tuple(uncovered)
+
+
+def trim_echo_span(mic_start_t: float, mic_end_t: float,
+                   bh_intervals: list[tuple[float, float]] | tuple[tuple[float, float], ...],
+                   *, tail_s: float = DEFAULT_ECHO_TAIL_S,
+                   min_keep_s: float = DEFAULT_VAD_MIN_S) -> tuple[float, float] | None:
+    """Одиночная проекция `trim_echo_spans`: самый длинный чистый отрезок `>= min_keep_s` или `None`."""
+    spans = trim_echo_spans(mic_start_t, mic_end_t, bh_intervals, tail_s=tail_s, min_keep_s=min_keep_s)
+    if not spans:
         return None
-    return uncovered[0][0], uncovered[-1][1]
+    return max(spans, key=lambda item: item[1] - item[0])
 
 
 def _check_vad_file(path: pathlib.Path) -> tuple[str | None, bool]:
