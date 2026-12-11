@@ -193,10 +193,11 @@ def test_finalize_minutes_regenerates_when_only_bookmarks_change(tmp_path, monke
     live.write_text(speech, encoding="utf-8")
     cfg = {"sufler": {"user_name": "Анна"}}
 
-    # 1) Первая сборка без меток → запись паспорта
+    # 1) Первая сборка без меток → запись паспорта (без лишнего ключа minutes_bookmarks_sha256)
     assert rebuild_transcript.finalize_minutes(live, speech, {}, cfg, {}) == "regenerated"
     rebuild_transcript.record_minutes_passport(live, mpath, "regenerated", speech, cfg)
     meta1 = live_sidecar.read(live) or {}
+    assert "minutes_bookmarks_sha256" not in meta1
     # Повтор без изменений → fresh
     assert rebuild_transcript.finalize_minutes(live, speech, meta1, cfg, {}) == "fresh"
 
