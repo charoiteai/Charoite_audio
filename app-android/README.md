@@ -49,13 +49,13 @@ length into it.
 
 ## Build and install
 
-Requires JDK 17 and the Android SDK (compileSdk 37 — Compose from bom
-2026.08 on is built against that API level and fails `checkDebugAarMetadata`
+Requires JDK 17 and the Android SDK (compileSdk 37.1 — Compose from bom
+2026.12 on is built against that API level and fails `checkDebugAarMetadata`
 on anything older; `targetSdk` deliberately stays at 35, since 36 and 37
 change background-service rules and force edge-to-edge, and the companion
 records audio in the background). The SDK path lives
 in `app-android/local.properties` (`sdk.dir=...`), which is not in the
-repository. The toolchain is AGP 9 on Gradle 9.7 (the wrapper downloads it
+repository. The toolchain is AGP 9 on Gradle 9.9 (the wrapper downloads it
 on first run); AGP 9 ships Kotlin support itself, so the project declares
 no separate `org.jetbrains.kotlin.android` plugin — adding it back breaks
 the build.

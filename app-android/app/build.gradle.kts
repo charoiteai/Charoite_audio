@@ -7,10 +7,14 @@ plugins {
 
 android {
     namespace = "ai.charoite.companion"
-    // 37 — против чего КОМПИЛИРУЕМ: свежая Compose (bom 2026.08) собрана под
+    // 37.1 — против чего КОМПИЛИРУЕМ: свежая Compose (bom 2026.12) собрана под
     // этот уровень API и без него роняет сборку на checkDebugAarMetadata.
     // Поведение приложения от этого не меняется — за него отвечает targetSdk.
-    compileSdk = 37
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 1
+        }
+    }
 
     defaultConfig {
         applicationId = "ai.charoite.companion"
