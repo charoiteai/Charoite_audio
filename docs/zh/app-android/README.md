@@ -39,11 +39,11 @@
 
 ## 构建与安装
 
-需要 JDK 17 和 Android SDK（compileSdk 37——bom 2026.08 起的 Compose 基于该
+需要 JDK 17 和 Android SDK（compileSdk 37.1——bom 2026.12 起的 Compose 基于该
 API 级别构建，更低版本会在 `checkDebugAarMetadata` 失败；`targetSdk` 有意保持
 35：36 和 37 改变了后台服务规则并强制 edge-to-edge，而伴侣应用要在后台录音）。
 SDK 路径写在 `app-android/local.properties`（`sdk.dir=...`），该文件不在仓库中。
-工具链为 Gradle 9.7 上的 AGP 9（wrapper 首次运行时下载）；AGP 9 自带 Kotlin
+工具链为 Gradle 9.9 上的 AGP 9（wrapper 首次运行时下载）；AGP 9 自带 Kotlin
 支持，因此项目不声明单独的 `org.jetbrains.kotlin.android` 插件——加回去会导致
 构建失败。
 
