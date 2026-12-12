@@ -11,13 +11,17 @@ merging happens in memory during a single recording and is discarded.
 
 ## Near
 
+- **Windows client: from pilot MVP to signed release** — the Tauri v2 +
+  WASAPI loopback desktop client (`app-windows/`) and its portable CI bundle
+  shipped in `main` (December 2026). Next: live runs on Windows machines,
+  signing/installer polish, and feature parity with the macOS meeting card.
 - **Full English and Chinese faces** — the engine, the macOS UI and the phone
   speak all three; the archive summary follows `sufler.language`, and reading
   is separate from writing, so switching the language no longer breaks the
   archive retroactively. What's left: the graph's own folder and section
   names are Russian in every mode (the writer creates `Люди/`, `Встречи/`,
   `Ядра/` whatever `sufler.language` says — the config templates point
-  here), and the Chinese README still shows the Russian screenshots.
+  here).
 - **Direct Wi-Fi delivery to the Mac** — the phone hands recordings to
   the Mac daemon over the local network (Bonjour, pairing code); iCloud
   becomes the optional fallback. Measurement first: how long a recording
@@ -74,13 +78,6 @@ merging happens in memory during a single recording and is discarded.
 
 Better to say it than to keep it in "Mid" for years:
 
-- **Windows port.** The daemon and audio intake are abstracted (manifest +
-  raw PCM; a WASAPI-loopback producer on Windows could speak the same
-  protocol), but the audio hub, the daemon and transcript assembly still
-  address the far side by the literal channel label `blackhole` (recording
-  file names carry it), and above all the UI would have to be written
-  again: SwiftUI does not port, and it is larger than both mobile
-  companions together. Not without a second developer or explicit demand.
 - **Companion live mode** (the phone streams meeting audio to the Mac and
   mirrors the transcript). The companion has no live audio capture (it
   records to a file), the Mac has no network listener at all; this is a
@@ -88,6 +85,30 @@ Better to say it than to keep it in "Mid" for years:
   exist yet.
 
 ## Done (recent)
+
+- Streaming Silero VAD phrase chunking (`audio.chunk_mode: auto`) and
+  `gigaam-v4-e2e-rnnt` (`int8`) by default for both live recognition and
+  post-meeting rebuild (~2.5–3.5× faster STT, halved live WER, automatic
+  offline fallback to v3) (December 2026)
+- Manual mid-meeting bookmarks (`🔖`, button + `⌘⇧M` / daemon `mark [note]`)
+  carried into minutes and debrief without an extra LLM call (December 2026)
+- Read-only MCP memory tools (`sufler_search_memory`, `sufler_dossier`,
+  `sufler_meetings`, `sufler_tasks`) in `src/mcp_server.py` (December 2026)
+- Meeting card and Settings upgrades: built-in read-only audio playback by
+  utterance timestamp (±10 s seek, channel switch), in-app speaker rename and
+  merge (`scripts/rename_speaker.py`), and validated replacement dictionary
+  editor (`sufler.vocabulary`) (December 2026)
+- Windows desktop client pilot MVP (`app-windows/`): cross-platform core
+  compatibility layer, Tauri v2 shell, WASAPI loopback capture, 4-tab zero-npm
+  UI and portable CI bundle on `windows-latest` (December 2026)
+- 64 GB+ preset and local chat default updated to `qwen4:35b-a3b` on Ollama
+  0.40.21+ (December 2026)
+- Confirmed meeting deletion plans bound by filesystem metadata fingerprint
+  under graph locks (`forget_meeting.py --plan-json` / `--expected-plan`)
+  (December 2026)
+- Lightweight Refined Debrief (`sufler.refined_debrief`) editing the live
+  thread against the final transcript, plus structured JSON-patch dossier
+  appends with refusal quarantine (November–December 2026)
 
 - Decision gate for instant answers in shadow mode: a verdict logged beside
   every ⚡ answer and `scripts/gate_bench.py` to measure what it would have

@@ -1,12 +1,10 @@
 # Charoite（紫龙晶）
 
-实验性的[会议纪要](../live-feed.md)仅在本机运行，示例配置已启用；现有配置未包含该开关时仍使用原有模式。
-
-[![CI](https://github.com/charoiteai/Charoite_audio/actions/workflows/ci.yml/badge.svg)](https://github.com/charoiteai/Charoite_audio/actions/workflows/ci.yml) [![swift-tests](https://github.com/charoiteai/Charoite_audio/actions/workflows/swift-tests.yml/badge.svg)](https://github.com/charoiteai/Charoite_audio/actions/workflows/swift-tests.yml) [![CodeQL](https://github.com/charoiteai/Charoite_audio/actions/workflows/codeql.yml/badge.svg)](https://github.com/charoiteai/Charoite_audio/actions/workflows/codeql.yml) ![License](https://img.shields.io/badge/license-Apache--2.0-blue) ![Platform](https://img.shields.io/badge/platform-macOS%20Apple%20Silicon-lightgrey) ![Local](https://img.shields.io/badge/cloud-none%20by%20default-success) [![Release](https://img.shields.io/github/v/release/charoiteai/Charoite_audio)](https://github.com/charoiteai/Charoite_audio/releases)
+[![CI](https://github.com/charoiteai/Charoite_audio/actions/workflows/ci.yml/badge.svg)](https://github.com/charoiteai/Charoite_audio/actions/workflows/ci.yml) [![swift-tests](https://github.com/charoiteai/Charoite_audio/actions/workflows/swift-tests.yml/badge.svg)](https://github.com/charoiteai/Charoite_audio/actions/workflows/swift-tests.yml) [![windows-app](https://github.com/charoiteai/Charoite_audio/actions/workflows/windows-app.yml/badge.svg)](https://github.com/charoiteai/Charoite_audio/actions/workflows/windows-app.yml) [![CodeQL](https://github.com/charoiteai/Charoite_audio/actions/workflows/codeql.yml/badge.svg)](https://github.com/charoiteai/Charoite_audio/actions/workflows/codeql.yml) ![License](https://img.shields.io/badge/license-Apache--2.0-blue) ![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20preview%20%7C%20iOS%20%C2%B7%20Android-lightgrey) ![Local](https://img.shields.io/badge/cloud-none%20by%20default-success) [![Release](https://img.shields.io/github/v/release/charoiteai/Charoite_audio)](https://github.com/charoiteai/Charoite_audio/releases)
 
 **本地优先的 AI 会议助手：说话人分离 + 自更新知识图谱。会议处理默认在本机进行。**
 
-启用云端或远程模型功能后，逐字稿或图谱文本会发送到 Mac 之外。更新检查和模型下载也会使用网络。接收方、设置与限制见 [PRIVACY.md](PRIVACY.md)。
+启用云端或远程模型功能后，逐字稿或图谱文本会发送到本机之外。更新检查和模型下载也会使用网络。接收方、设置与限制见 [PRIVACY.md](PRIVACY.md)。
 
 *[English](../../README.md) · [Русский](../ru/README.md)*
 
@@ -14,22 +12,22 @@
 > 事：本地模型在哪里出色、为什么知识图谱由强模型维护。数字、边界，
 > 以及能证明我们错了的那个测试。
 
-![Charoite 应用 — 实时逐字稿、要点、档案问答](../img/app-main.png)
+![Charoite 应用 — 带来源引用的档案问答（英文界面）](../img/app-main-en.png)
 
-![会议任务 — 图谱中所有复选框汇于一窗](../img/app-tasks.png)
+![会议任务 — 图谱中所有复选框汇于一窗（英文界面）](../img/app-tasks-en.png)
 
 Charoite 倾听您的会议（麦克风 + 系统声音，无需机器人入会），本地转写、区分说话人、会议进行中即时回答问题，会后自动构建 Obsidian 知识图谱：人物、系统、决定和贯穿性主题在所有会议之间被持续记住。
 
 ## 为什么选 Charoite
 
-- **默认 100% 本地。** 音频、语音识别、说话人分离、LLM 摘要——全部在您的机器上（Ollama + ONNX）。无云端、无遥测、无账号。可选的云端层默认关闭。
-- **真正可用的说话人分离。** 会议中实时显示「说话人 1/2/…」标签，会后对完整录音离线重建——每位说话人的段落干净利落。有人自我介绍时姓名自动关联——绝不靠猜。
+- **默认 100% 本地。** 音频、语音识别（俄语支持流式 Silero VAD + GigaAM v4 int8）、说话人分离、LLM 摘要——全部在您的机器上（Ollama + ONNX）。无云端、无遥测、无账号。可选的云端层默认关闭。
+- **真正可用的说话人分离。** 会议中实时显示「说话人 1/2/…」标签，会后对完整录音离线重建——每位说话人的段落干净利落。有人自我介绍时姓名自动关联——绝不靠猜，并可在会议卡片中直接重命名或合并说话人。
 - **知识图谱，而不是笔记堆。** 会议成为episode；人物、系统、决定成为节点；反复出现的主题成为带状态和历史的「核心」。会议中 Charoite 会低声提示：「⏮ 7月15日讨论过，当时的状态是……」。
 - **主题档案。** 夜间由本地模型为每个贯穿性主题生成综述：当前状态、时间线、已定事项、未决问题、相关人员——每一条都链接到来源节点。检索**优先**查询档案索引，因此「这个主题现在怎么样」由一份写好的综述回答，而不是十几个零散片段。重建是增量的：档案带有其来源的指纹，未变动的主题不会惊动模型。手工补充写在「作者修改」小节，重建时保留。
 - **云端模型——可选，每一步都可选。** 五个开关默认全部关闭，逐项启用：会后复盘（`cloud_enrich`）、对话节奏中的第二意见（`cloud_live`，另有 `cloud_hints` 细化每条提示）、带修改权限的档案复核（`cloud_edit_graph`）——这些通过 Claude CLI 按订阅运行，环境中不放 API 密钥。第五个 `cloud_engine` 把整个对话交给你指定的 OpenAI 兼容网关（密钥放在单独文件里），笔记本从此不必常驻大模型。哪些内容会上云、哪些永不上云——见 [PRIVACY.md](PRIVACY.md)。
-- **每场会议的分层文档**：一分钟摘要（含与过往会议的关联）→ 会议纪要 → 复盘 → 完整逐字稿。想读多深读多深。
-- **实时辅助**：屏幕上的会议脉络、对方向您提问时的即时本地回答（⚡）、按需生成的最近几分钟摘要、实时纪要草稿、语音笔记和听写。
-- **Claude Code 工具。** MCP 服务器（`src/mcp_server.py`）把进行中的会议交给 Claude Code：状态、逐字稿、提示、纪要以及图谱更新。只有在注册时指定了数据文件夹（`CHAROITE_ROOT`）才会工作——见[安装](SETUP.md)。
+- **每场会议的分层文档**：一分钟摘要（含与过往会议的关联）→ 会议纪要 → 复盘（基于实时脉络精修）→ 带按句时间轴音频回放的完整逐字稿。想读多深读多深。
+- **实时辅助**：屏幕上的会议脉络与实验性[时间线动态](../live-feed.md)（示例配置已启用；未设置该开关时保留经典模式）、对方向您提问时的即时本地回答（⚡）、会中一键手动书签（`🔖`、`⌘⇧M`，自动带入纪要与复盘）、按需生成的最近几分钟摘要、实时纪要草稿、语音笔记和听写。
+- **Claude Code 与 MCP 工具。** MCP 服务器（`src/mcp_server.py`）提供进行中的会议工具（状态、逐字稿、笔记、提示、纪要、图谱更新）以及只读记忆检索工具（`sufler_search_memory`、`sufler_dossier`、`sufler_meetings`、`sufler_tasks`）。只有在注册时指定了数据文件夹（`CHAROITE_ROOT`）才会工作——见[安装](SETUP.md)。
 - **中文原生的 LLM。** 默认主模型是 Qwen（阿里巴巴出品）——中文就是它的母语；语音识别用 Whisper（`stt.backend: whisper`，`language: zh`），或专为中文的 SenseVoice（`stt.backend: sensevoice`，模型用 `get_models.py --stt sensevoice` 安装）。
 
 ## 与其他方案的对比
@@ -52,7 +50,7 @@ Charoite 倾听您的会议（麦克风 + 系统声音，无需机器人入会�
 
 ## 系统要求
 
-- Apple Silicon Mac（M1 及以上），应用需要 macOS 14+；建议 16 GB 内存——8 GB 可运行一个轻量模型，32 GB 与 64 GB 可用更大的方案（见下表）
+- Apple Silicon Mac（M1 及以上），原生 macOS 应用需要 macOS 14+（Windows x86_64 试点客户端位于 [app-windows/](app-windows/README.md)）；建议 16 GB 内存——8 GB 可运行一个轻量模型，32 GB 与 64 GB 可用更大的方案（见下表）
 - [Ollama](https://ollama.com) — 哪些模型放得下，见下方内存表
 - Python 3.11+（仅在从源码运行时需要——应用自带运行环境）
 - 通话声音通过 macOS 自身（ScreenCaptureKit）捕获，无需设置：系统只会请求一次权限。仅在权限被拒绝、或不经应用直接在终端运行时（ScreenCaptureKit 音频流由应用建立）才需要 [BlackHole](https://existential.audio/blackhole/)
@@ -159,6 +157,10 @@ STT 模型首次运行自动下载。实时说话人分离（按声音区分的�
 
 没有这两个文件 Charoite 也能工作，只是标签按声道区分（你 vs. 对方），并且守护进程会在会议开始时说明这一点。只有嵌入、没有分段时，实时标注停留在简化模式，会后也不会重新标注说话人。详见 [docs/zh/DIARIZATION.md](DIARIZATION.md)。
 
+## Windows 客户端（app-windows/，试点 MVP）
+
+面向 Windows x86_64 的轻量 Tauri v2 桌面客户端（[app-windows/](app-windows/README.md)）通过 NDJSON 驱动同一 Python 守护进程，并使用原生 WASAPI loopback 捕获系统通话音频与麦克风（无需虚拟音频驱动）。界面包含四个无 npm 依赖的标签页（录音与实时逐字稿、会议与纪要、记忆检索、设置与诊断），CI 在 `windows-latest` 上自动构建独立便携包 `Charoite-Windows-Pilot-x86_64.zip`。架构与构建见 [app-windows/README.md](app-windows/README.md)。
+
 ## iPhone 伴侣应用（app-ios/）
 
 手机是桌上的麦克风，大脑仍在 Mac。SwiftUI 伴侣应用
@@ -200,7 +202,7 @@ Siri、快捷指令或操作按钮做同样的事。录音途中来电是暂停�
 - [安全](SECURITY.md) — 威胁模型：什么会离开本机、prompt injection 隔离、供应链
 - [说话人分离](DIARIZATION.md) — 嵌入与分段模型、Nemotron 和调优
 - [设计](DESIGN.md) — macOS 与 iOS 共用的设计令牌和界面约定
-- [包](../../packages/README.md) · [脚本](scripts/README.md) · [测试](tests/README.md) · [开发日志](../../devlog/README.md)
+- [包](../../packages/README.md) · [脚本](scripts/README.md) · [测试](tests/README.md) · [开发日志](../../devlog/README.md) · [macOS 应用](app/README.md) · [Windows 客户端](app-windows/README.md) · [iOS](app-ios/README.md) · [Android](app-android/README.md)
 
 ## 隐私
 
@@ -208,7 +210,7 @@ Siri、快捷指令或操作按钮做同样的事。录音途中来电是暂停�
 
 ## 状态
 
-公开测试版——当前版本见[发布页](https://github.com/charoiteai/Charoite_audio/releases/latest)。欢迎 Issues 和反馈；提问请到 [Discussions](https://github.com/charoiteai/Charoite_audio/discussions)。原生 macOS 应用在 [app/](app/README.md)，构建命令 `app/make_app.sh`；iPhone 伴侣应用在 [app-ios/](app-ios/README.md)，安卓伴侣应用在 [app-android/](app-android/README.md)。macOS 界面、手机应用、会议文档、图谱内容和提示已支持中文。路线图见 [ROADMAP.md](ROADMAP.md)：手机经 Wi-Fi 直接投递录音、结合图谱链接的档案回答、iPhone 伴侣应用上架 App Store，以及在应用内查看图谱节点。
+公开测试版——当前版本见[发布页](https://github.com/charoiteai/Charoite_audio/releases/latest)。欢迎 Issues 和反馈；提问请到 [Discussions](https://github.com/charoiteai/Charoite_audio/discussions)。原生 macOS 应用在 [app/](app/README.md)，构建命令 `app/make_app.sh`；Windows 试点客户端在 [app-windows/](app-windows/README.md)；iPhone 伴侣应用在 [app-ios/](app-ios/README.md)，安卓伴侣应用在 [app-android/](app-android/README.md)。macOS 界面、手机应用、会议文档、图谱内容和提示已支持中文。路线图见 [ROADMAP.md](ROADMAP.md)：Windows 试点稳定化、手机经 Wi-Fi 直接投递录音、结合图谱链接的档案回答、iPhone 伴侣应用上架 App Store，以及在应用内查看图谱节点。
 
 如果 Charoite 对您有用，一颗 ⭐ 能帮助更多人找到它。
 

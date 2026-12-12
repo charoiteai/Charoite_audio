@@ -67,7 +67,8 @@ environment flags are set and are run only by hand.
      `llm.allow_remote: true` is set in the config;
    - the "Check" button verifies the daemon, Ollama, bge-m3 and the graph;
    - the nightly cycle (a launchd job at 04:15), the import folder, the
-     calendar and "What leaves this Mac" live here too.
+     replacement dictionary editor (`sufler.vocabulary`), the calendar and
+     "What leaves this Mac" live here too.
 3. The graph path lives in `config/config.yaml` (`sufler.graph_dir`) inside
    the data folder — the wizard writes it, the daemon reads it. A relative
    path is resolved from the data folder.
@@ -119,7 +120,8 @@ separate chat window. The local chat pane stays one click away.
   on it), the latest results, whether last night's processing ran and which
   version is running, the update offer.
 - **Meeting** — transcript, a growing meeting thread, hints and instant
-  answers to the other side's questions, Digest (⌘⏎) and Minutes on demand,
+  answers to the other side's questions, one-click manual bookmarks (`🔖`,
+  `⌘⇧M`) forwarded into minutes and debrief, Digest (⌘⏎) and Minutes on demand,
   questions about this meeting and the graph, the opt-in Claude layer (marked
   "leaves this Mac"), a recording timer and honest post-meeting processing
   stages; chat with memory opens as a side panel.
@@ -127,8 +129,10 @@ separate chat window. The local chat pane stays one click away.
   and action items, a week strip, search over summaries, minutes, analyses
   and graph notes. The meeting card beside it shows title, date, duration,
   participants, gist, decisions and action items at four depths (Summary ·
-  Minutes · Analysis · Transcript), with copy actions, transcript and Obsidian
-  links, coherent renaming across meeting files and retry for a failed run.
+  Minutes · Analysis · Transcript), built-in read-only audio playback by
+  utterance timestamp (±10 s seek, track switch), speaker rename/merge, copy
+  actions, transcript and Obsidian links, coherent renaming across meeting
+  files and retry for a failed run.
   Forgetting a meeting builds a dry-run deletion plan first and binds
   confirmation to that meeting and the folder paths shown in the dialog.
   The feed is a status history of up to 20 runs from the last 14 days, not a

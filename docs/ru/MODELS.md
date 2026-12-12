@@ -8,10 +8,11 @@ LLM в заголовках — это профиль «Полный» (64 ГБ)
 свой набор из пресетов по памяти ниже, а шаблон конфига стартует с набора
 16 ГБ.
 
-## STT: GigaAM v3 (по умолчанию)
+## STT: GigaAM v4 int8 (по умолчанию, откат на v3)
 
-`gigaam-v3-e2e-rnnt` через [onnx_asr](https://github.com/istupakov/onnx-asr) —
-русская ASR-модель [Сбера](https://github.com/salute-developers/GigaAM), MIT.
+`gigaam-v4-e2e-rnnt` (`int8`, с автоматическим откатом на `gigaam-v3-e2e-rnnt`)
+через [onnx_asr](https://github.com/istupakov/onnx-asr) — семейство русских
+ASR-моделей [Сбера](https://github.com/salute-developers/GigaAM), MIT.
 
 - **Скорость**: 3-секундный чанк распознаётся за ~0.1–0.6 с на M1 Max
   (реалтайм с большим запасом) — латентность живой стенограммы задаёт STT.

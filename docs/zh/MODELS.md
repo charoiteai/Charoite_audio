@@ -7,10 +7,10 @@
 配置（64 GB）；内存较小的机器从下文按 RAM 划分的预设中取用自己的组合，配置
 模板则从 16 GB 组合起步。
 
-## STT:GigaAM v3(默认)
+## STT: GigaAM v4 int8（默认，自动回退 v3）
 
-`gigaam-v3-e2e-rnnt`,通过 [onnx_asr](https://github.com/istupakov/onnx-asr) 运行 —
-由 [Sber](https://github.com/salute-developers/GigaAM) 开发的俄语 ASR 模型,MIT 许可。
+`gigaam-v4-e2e-rnnt`（`int8`，离线或无 VAD 时自动回退 `gigaam-v3-e2e-rnnt`），通过 [onnx_asr](https://github.com/istupakov/onnx-asr) 运行 —
+由 [Sber](https://github.com/salute-developers/GigaAM) 开发的俄语 ASR 模型系列，MIT 许可。
 
 - **速度**:3 秒的音频块在 M1 Max 上约 0.1–0.6 秒完成转写 — 实时逐字稿的
   延迟主要由 STT 决定,这留出了充足余量。刻意使用 CPU 执行提供程序：CoreML

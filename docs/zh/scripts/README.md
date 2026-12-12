@@ -17,6 +17,7 @@
 - `import_meeting.py` — 把已录制的会议（音频 / 文本 / Zoom 或 Teams 字幕）导入档案和图谱；`note_`/`diary_` 音频进入笔记流水线。`--date`/`--time`/`--title` 覆盖录音自身携带的信息。`--scan <文件夹>` 导入整个导入文件夹：成功的文件连同 sidecar 移入 `done/`，失败的带标记留下，直到 `--retry-failed`；`--prune` 只删除 `done/` 中超过 `audio.import_keep_days` 的副本。扫描文件夹时会等 WAV 长到 RIFF 头声明的完整大小，正在同步的录音不会被转写一半。再次导入同一录音（文件名与大小相同）会落到已有会议上，而不会新建第二场。手机录音的停止清单 `<文件>.json` 随音频一起送达，在 Mac 上成为录音轨迹事件。
 - `protocol.py` — 从摘要与纪要生成适合发给参会者的协议；去掉 wiki 语法，绝不包含原始逐字稿。默认最近一场会议，也可给日期或文件夹名的一部分。支持 `--style plain`、`--copy`、`--out` 和 `--graph`。
 - `rename_meeting.py` — 协同重命名逐字稿、归档、图谱笔记和应用状态；默认只显示计划，`--yes` 才应用。
+- `rename_speaker.py` — 单遍重命名或合并说话人（支持 A ↔ B 互换），同步更新逐字稿、纪要参会者行、归档文件夹与 `meeting.meta.json`，无需调用 LLM 且保留手工编辑保护；供会议卡片界面与 CLI 调用。
 - `forget_meeting.py` — 从逐字稿、录音、归档、图谱引用和云端复盘快照中删除一场会议；默认只显示计划，`--yes` 才应用，并在修改幸存节点前先备份。`--keep-graph` 只处理逐字稿和录音；`--import-folder` 同时删除 `done/` 中的导入副本。
 
 ## 图谱维护
@@ -26,7 +27,10 @@
 - `dedup_graph.py` — 两条规则，各自需要单独许可：`--apply-copies` / `sufler.dedup_copies` 把 iCloud 冲突副本（与 `Имя.md` 逐字节相同的 `Имя 2.md`）移出图谱，放入 `backups/<图谱>-<hash>/dedup_copies/` 并写清单；`--apply` / `sufler.dedup_files` 把逐字节相同的归档副本换成硬链接，此后从任一路径编辑改的都是同一个文件。`--all-graphs` 遍历医生检查的所有图谱（夜间任务即如此调用）。不带参数时只输出报告。
 - `merge_graphs.py` — 把分裂出去的图谱并回主图谱：新文件直接移入，Markdown 同名冲突时把捐赠方内容以「迁自……」小节追加（去掉捐赠方 frontmatter），会议条目迁入接收方的 `_MOC.md`，捐赠方的 `_MOC.md` 变为「已并入……」标记。不加 `--apply` 只显示计划；应用前会验证整个计划，拒绝二进制和非 Markdown 冲突，创建恢复备份，并在部分失败时回滚。
 - `fix_action_items.py` — 一次性规范化守护进程开始规范化之前写下的纪要中的行动项格式；只改格式，已设定的状态（完成 `[x]`、取消 `[-]`、手动重开、方括号里的任何其他标记）保持不变；若改写会改变状态，该文件被跳过并列出，退出码 1。默认为空跑；`--apply` 需要 `CHAROITE_ROOT`，在图谱共享锁下写入，并把原件连同清单存入图谱备份。
+- `tasks_control.py` — 按期限规则将陈旧或无主行动项标记为 `[-]` 并附带撤销日期（默认空跑；`--apply` 在共享图谱锁下写入并生成备份清单，支持用 `restore.py` 回滚；`--selftest` 在临时图谱上验证规则与回滚）。
+- `task_reviser.py` — 用本地模型以两种独立表述复核未完成行动项 `[ ]`（默认空跑；`--apply` 每次最多修改 12 条并经 `tasks_control.apply` 与 `restore.py` 保护；支持 `--watch`、`--selftest`）。
 - `migrate_placeholders.py` — 清理积累的说话人分离标签节点（`Люди/Собеседник N`）：它们把不同会议中的不同人粘成一个人。每个指向这类节点的链接变为纯文本，节点本身连同清单移入备份，`Люди/_ЛЮДИ.md` 重建。默认只显示计划；`--apply --backup 目录` 要求备份目录在图谱之外、数据根目录明确（`--root` 或 `CHAROITE_ROOT`），持有图谱共享锁，会议录制中则拒绝（退出码 3）。
+- `decision_evidence_audit.py` — 对导出的决策引文及替代链接（`supersedes`）做只读审计，不推断也不修改图谱。
 
 ## 夜间流程与云端处理
 
@@ -44,11 +48,15 @@
 
 - `get_models.py` — 一条命令装模型：`--diar`（嵌入模型；若未给出 `--url` 或 `--dest`，随后再装分段模型；没有嵌入就无法按声音实时标注；`--model` 可选 `eres2net-base`、`eres2net-en` 或 `eres2netv2`）、`--segmentation`（仅分段）、`--stt sensevoice`（中文识别，228 MB）。另有 `--list`、`--check`（不联网；所选目标全部检查完才退出）、`--url` 与 `--dest`（只作用于一个模型——同一个地址和路径若分给多个模型，会把同一个文件写到每一处）。
 - `memory_bench.py` — 用 `config/memory_bench.yaml` 中的参考问题，或在演示图谱上（`--demo`、`--demo-en`、`--demo-zh`）对整个检索闭环做基准测试。`--stats` 跳过合成，逐条打印覆盖率与闸门判定。
+- `memory_case_suite.py` — 校验冻结的演示问题集（`config/memory_quality_cases.json`），加 `--collect` 导出与 `retrieval_compare.py` 兼容的词法检索排序结果（不调用 LLM 或网络）。
+- `retrieval_compare.py` — 在同一组冻结相关性标注上离线比较不同检索排序结果（`--k 5`），不调用模型与网络。
+- `runtime_profile.py` — 通过 Charoite 实际流式传输层在固定提示词上剖析本地运行时（Ollama、MLX）性能（`--repeats`），无云端或下载。
 - `diar_bench.py` — 说话人分离的 DER：被错误标注的语音时间占比。`--make` 在本地生成合成测试样本——本仓库不可能存放会议录音；`--crosstalk` 加入重叠语音，`--wav`/`--truth` 测量你自己的录音，`--engine compare` 让当前引擎与实验性的 Nemotron 3 Diarization 对比（[详情，英文](../../DIARIZATION.md#crosstalk-and-the-nemotron-experiment)）。
 - `nemotron_shadow_replay.py` 与 `nemotron_shadow_check.py` —— 无需通话即可得到 Nemotron 实时流的数据：回放脚本把会议录音送入真实的音频中枢、声纹跟踪器和 Nemotron 影子，输出到新的缓存目录（日志、跟踪器决策、墙钟见证）；核对脚本将影子日志与最终分离结果比对——标签延迟、“槽位 × 说话人”矩阵、与最终标注的一致度。只有数字：没有音频、没有文本，不写入数据根目录；输出只进入回放缓存目录，会议录音不存在后（保留期、“遗忘”），下次回放会删除该会议的目录；核对脚本把最终标签改名为 `f0..fN`。
 - `stt_bench.py` — 识别的 CER：识别错误的字符占比。`--compare` 用同一批合成语句把 SenseVoice 与 Whisper 跑一遍对比。与说话人分离同样的提醒：合成语音比真实语音干净，这是下限而非基准。
 - `bench_models.py` — 用我们自己的负载而非合成 tok/s 比较 Ollama 模型：短提示、中等抽取、真实长逐字稿，测首个 token 时间与总时间，冷启动的首次运行单独显示。
 - `bench_extract.py` — 比较模型的会议分析质量而非速度：同一个 `graph_updater.extract`、同一批逐字稿（最近 3 场、`--meetings N` 或 `--files`），检查那些悄悄出错的地方——逐字稿中不存在的引文、不存在的 HH:MM 时间、抽取了多少、JSON 能否解析。原始回答写入 `logs/bench_extract/`，供人阅读。第二轮解析（`sufler.graph_second_pass`）由基准自行设定，不取自您的配置：默认单轮，与预设数字一致，即使在守护进程默认开启第二轮的 `qwen3.6:35b-mlx` 上也是如此；`--second-pass` 测量两轮（12000 与 6000 分块）。
+- `bench_task_reviser.py` — 在 `tests/fixtures/task_reviser_cases.jsonl` 合成集上通过完整的 `plan_edits` + `apply` 路径评估 `task_reviser.py`，要求有害修改为 0。
 - `gate_bench.py` — 测量决策闸门（`src/decision_gate.py`）：在每个置信阈值下，它能省掉多少次空的模型调用、会丢掉多少真实问题。`harvest` 从逐字稿收集候选供手工标注，`eval` 在已标注的 JSONL 上评分，`shadow` 读取守护进程日志中的闸门影子记录（`sufler.decision_gate_shadow: true`）。
 
 驱动模型的基准需要空闲的机器：实时会议期间测到的是排队，而不是模型。
@@ -56,7 +64,8 @@
 ## 构建与发布
 
 - `build_embedded_python.sh` — 依据带哈希的 `requirements-runtime.lock` 组装随 `Charoite.app` 一同发布的可移植 python 运行环境；自行构建应用包时先运行它，再运行 `app/make_app.sh`。
-- `lock_runtime_deps.py` — 按 `pyproject.toml` 中的版本范围重建带版本与哈希的 `requirements-runtime.lock`，让签名包里装的正是审核过的依赖，而不是构建那一刻 PyPI 上的东西。需要 `uv`；结果提交到仓库。
+- `lock_runtime_deps.py` — 按 `pyproject.toml` 中的版本范围重建带版本与哈希的 `requirements-runtime.lock`，让签名包里装的正是审核过的依赖；`lock_runtime_deps.py nemotron` 重建 `requirements-nemotron.lock`，`lock_runtime_deps.py windows` 重建 `requirements-runtime-windows.lock`。需要 `uv`；结果提交到仓库。
+- `install_engine.py nemotron` — 将可选的 Nemotron 说话人分离引擎安装到隔离目录 `engines/nemotron`（使用 `--require-hashes` 与权重 sha256 校验；`--check` 离线检查安装状态，详见 [DIARIZATION.md](../DIARIZATION.md)）。
 - `build_app_icon.sh` — 由 Icon Composer 文档 `app/Resources/AppIcon.icon` 生成 macOS 应用图标：`actool`（Xcode 26+）输出供 macOS 26 使用的 `Assets.car`（没有它，Tahoe 会把旧 `.icns` 画在灰色底板里）和供 macOS ≤ 15 使用的旧版 `AppIcon.icns`；两者均已提交到仓库，macos-15 上的 CI 不会重新生成。
 - `make_dmg.sh` — 由构建好的 `app/build/Charoite.app` 生成 `Charoite.dmg` 安装器（窗口里是应用和「应用程序」链接），有 Developer ID 时用同一身份签名，并为 DMG 和 zip 生成 `.sha256` 文件，供应用内更新校验。
 - `notarize.sh` — 用 App Store Connect API 密钥把 zip 或 DMG 提交 Apple 公证，等待结果，被拒时打印 Apple 日志，并装订票据。由发布工作流调用。
@@ -69,5 +78,6 @@
 - `mutate_check.py` — 在独立的 git worktree 中把缺陷放回 `--range`（默认 `origin/main...HEAD`）中改动过的行，并要求测试变红。数据根目录由 `CHAROITE_ROOT` 指明（没有它：代码 5 并打印做法）；会议锁和 `logs/mutation.lock` 都在那里。机器正忙于会议、处理或夜间流程时拒绝启动（`--force` 可越过这一点，但越不过其他变异器的锁）；`--budget-s` 限制总时长，`--report` 在每个变异体之后重写。CI 在每个 PR 的改动行上运行它。
 - `layout_map.py` — 代码布局：分层、导入边、入口点，以及代码和文档中提到的所有可执行文件路径，与 `docs/design/layout.json` 对照。不带参数时写出地图 `docs/design/layout.md`；`--check` 是闸门（CI），`--regen` 按代码刷新白名单与运行契约，`--report` 测量接缝。
 - `preflight.sh` — 评审前的本地汇总：机器是否繁忙、ruff、布局闸门、隐私标记、完整 pytest、改动 `app/` 时的 Swift、区间上的变异检查。输出 `preflight: ok` 或 `FAIL: <步骤>`；重跑时 `PREFLIGHT_SKIP=mutation,swift` 可跳过步骤。
+- `build_fake_pool.py` — 离线一次性脚本，从 pymorphy3/Navec 词典生成用于 PII 脱敏的二级西里尔假名池（`src/pii_fake_pool.py`）。
 
 闸门的细节——运行契约、退出码、变异预算——见[参与贡献](../CONTRIBUTING.md)。

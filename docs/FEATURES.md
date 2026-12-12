@@ -6,13 +6,14 @@
 
 - **Recording nudge** — optional calendar integration reminds you to start recording when a scheduled call begins.
 - **Native system audio (ScreenCaptureKit)** — captures call audio (and microphone on macOS 15+) directly without virtual drivers; BlackHole remains the fallback for headless or denied-permission runs, with an explicit notice when used.
-- **Live transcript** — utterances merge into clean per-speaker paragraphs; consecutive lines from the same voice flow without repeating the speaker prefix, and dropped audio spans are noted explicitly.
+- **Live transcript** — streaming Silero VAD phrase chunking (`audio.chunk_mode: auto`) with live `gigaam-v4-e2e-rnnt` (`int8`, automatic fallback to v3) merges utterances into clean per-speaker paragraphs; consecutive lines from the same voice flow without repeating the speaker prefix, and dropped audio spans are noted explicitly.
 - **Live diarization and names (`src/speaker_names.py`)** — labels voices as `Speaker 1/2/…` from the first seconds, then assigns names automatically once someone introduces themselves or is addressed (vetoed if voice pitch contradicts the name; silent model refusals are never disguised as success). Details: [DIARIZATION.md](DIARIZATION.md).
 - **The meeting thread** — the single live canvas that grows incrementally as topics emerge: `●` topic, `-` point, `⚑` decision/deadline, `?` open question, `⏮` archive recall with date. Earlier topics collapse with counters; restated thoughts are deduplicated. With `sufler.live_feed: true`, the experimental grounded chronological feed runs locally (see [live-feed.md](live-feed.md)).
 - **Instant answers (`⚡`) and live hints** — detects questions directed at you and weaves concise local answers into the thread alongside topic context, relevant archive history and open items.
 - **Live archive context** — searches your knowledge graph as the meeting topic emerges and surfaces matching people, systems, decisions and past discussions.
 - **Opening brief** — pre-populates the hint area at meeting start from calendar context and prior notes.
 - **Auto-theses and live draft minutes** — extracts 📌 checkpoints (decisions, deadlines, action items) and 💭 key thoughts, and refreshes draft minutes roughly every 10 minutes.
+- **Manual mid-meeting bookmarks (`🔖`, `⌘⇧M`)** — mark a key decision, figure or risk mid-call (button in the ask bar, `⌘⇧M`, or daemon `mark [note]`) without invoking the LLM; bookmarks survive transcript rebuilds and feed directly into minutes and debrief.
 - **Ask the assistant** — type any question mid-meeting to query the live transcript and graph memory (`src/brain.py`).
 - **Decision gate in shadow (opt-in, research)** — `sufler.decision_gate_shadow: true` evaluates when an instant answer should fire without logging conversation text (`scripts/gate_bench.py`; see [research/decision-gate.md](research/decision-gate.md)).
 - **Optional cloud assist (`☁️`, off by default)** — `cloud_live` and `cloud_hints` (`src/privacy.py`) provide a second opinion or refine thread lines in place with highlighted edits (`==...==`).
@@ -36,7 +37,7 @@
 - **Archive Q&A and briefs (`src/brain.py`, `src/charoite_graph/graph_search.py`)** — hybrid lexical + semantic search (`bge-m3`, `scripts/graph_search_index.py`) with Russian morphology, CJK support, dossier-first lookup and 40%-per-source context budgeting.
 - **Nightly cycle (`scripts/nightly.sh`)** — installed via `launchd` in one click from Settings: refreshes topic dossiers (`src/charoite_graph/dossier.py`, `scripts/nightly_dossier.py`, optional cloud review via `scripts/nightly_dossier_review.py`), runs Tier-3 semantic core revision (`src/tier3.py`, `src/nli.py`, `scripts/tier3_cores.py`), deduplicates graph/archive (`scripts/dedup_graph.py`, `scripts/dedup_archive.py`), checks graph health (`scripts/graph_doctor.py`), and prepares a morning brief (`scripts/morning_brief.py`).
 - **Multiple chat engines (`src/llm.py`)** — `llm.engine: ollama` (default), MLX server, or opt-in `cloud` gateway (`sufler.cloud_engine: true`).
-- **Claude Code MCP server** — exposes live status, transcript, hints, minutes and graph updates strictly within `CHAROITE_ROOT`.
+- **Claude Code & MCP server (`src/mcp_server.py`)** — exposes live meeting tools (status, transcript, notes, hints, minutes, graph update) plus read-only memory tools (`sufler_search_memory`, `sufler_dossier`, `sufler_meetings`, `sufler_tasks`) strictly within `CHAROITE_ROOT`.
 
 ### Dictation, notes and import
 
@@ -46,8 +47,9 @@
 - **Replacement dictionary (`sufler.vocabulary`)** — fixes recurring STT domain terms and proper names across all outputs; editable in Settings → Replacement dictionary (`config/config.yaml` verified before write).
 - **Multilingual STT** — GigaAM (Russian), SenseVoice (Chinese and four other languages), plus Parakeet and Whisper from source.
 
-### Mobile companions
+### Windows client and mobile companions
 
+- **Windows desktop client (pilot MVP, `app-windows/`)** — thin Tauri v2 shell over the Python daemon with native WASAPI loopback system-audio + microphone capture, a 4-tab zero-npm UI (Recording, Meetings & Protocol, Memory Search, Settings & Diagnostics), and a portable CI bundle (`Charoite-Windows-Pilot-x86_64.zip`).
 - **iPhone companion (`app-ios/`)** — background-safe recording with Live Activity and Dynamic Island controls, call-interruption recovery, stalled-recording watchdog, iCloud Drive outbox queue with manual Share fallback, plus read-only Meetings feed and Tasks checkboxes.
 - **Android companion (`app-android/`)** — foreground-service 16 kHz mono WAV recorder with an on-device queue, Meetings feed and Tasks checkboxes synced via any folder sync tool (zero network permissions).
 
@@ -75,6 +77,7 @@ Maintenance, migration, diagnostics and benchmarking tools (full reference in [s
 | `scripts/fix_action_items.py` | Normalizes legacy minutes assignments into `- [ ]` checkboxes |
 | `scripts/forget_meeting.py` | Removes a meeting from transcripts, archive, recordings and graph backups |
 | `scripts/rename_meeting.py` | Renames a meeting across transcript, sidecar, archive and graph |
+| `scripts/rename_speaker.py` | Renames or merges speakers across transcript, minutes, archive and metadata |
 | `scripts/cloud_review.py` | Bounded cloud review of a meeting (called by the graph pipeline) |
 | `scripts/decision_evidence_audit.py` | Read-only audit of exported decision quotes and replacement links |
 | `scripts/memory_bench.py` | Validates end-to-end retrieval and answer quality (`--demo`, `--demo-en`, `--demo-zh`) |

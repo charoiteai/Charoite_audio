@@ -1,12 +1,10 @@
 # Charoite
 
-The experimental [chronological meeting feed](docs/live-feed.md) runs locally and is enabled in the example configurations; existing configurations without its switch retain classic mode.
-
-[![CI](https://github.com/charoiteai/Charoite_audio/actions/workflows/ci.yml/badge.svg)](https://github.com/charoiteai/Charoite_audio/actions/workflows/ci.yml) [![swift-tests](https://github.com/charoiteai/Charoite_audio/actions/workflows/swift-tests.yml/badge.svg)](https://github.com/charoiteai/Charoite_audio/actions/workflows/swift-tests.yml) [![CodeQL](https://github.com/charoiteai/Charoite_audio/actions/workflows/codeql.yml/badge.svg)](https://github.com/charoiteai/Charoite_audio/actions/workflows/codeql.yml) ![License](https://img.shields.io/badge/license-Apache--2.0-blue) ![Platform](https://img.shields.io/badge/platform-macOS%20Apple%20Silicon-lightgrey) ![Local](https://img.shields.io/badge/cloud-none%20by%20default-success) [![Release](https://img.shields.io/github/v/release/charoiteai/Charoite_audio)](https://github.com/charoiteai/Charoite_audio/releases)
+[![CI](https://github.com/charoiteai/Charoite_audio/actions/workflows/ci.yml/badge.svg)](https://github.com/charoiteai/Charoite_audio/actions/workflows/ci.yml) [![swift-tests](https://github.com/charoiteai/Charoite_audio/actions/workflows/swift-tests.yml/badge.svg)](https://github.com/charoiteai/Charoite_audio/actions/workflows/swift-tests.yml) [![windows-app](https://github.com/charoiteai/Charoite_audio/actions/workflows/windows-app.yml/badge.svg)](https://github.com/charoiteai/Charoite_audio/actions/workflows/windows-app.yml) [![CodeQL](https://github.com/charoiteai/Charoite_audio/actions/workflows/codeql.yml/badge.svg)](https://github.com/charoiteai/Charoite_audio/actions/workflows/codeql.yml) ![License](https://img.shields.io/badge/license-Apache--2.0-blue) ![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20preview%20%7C%20iOS%20%C2%B7%20Android-lightgrey) ![Local](https://img.shields.io/badge/cloud-none%20by%20default-success) [![Release](https://img.shields.io/github/v/release/charoiteai/Charoite_audio)](https://github.com/charoiteai/Charoite_audio/releases)
 
 **Local-first AI meeting assistant with speaker diarization and a self-updating knowledge graph. Meeting processing is local by default.**
 
-Enabling cloud or remote-model features sends transcript or graph text off your Mac. Update checks and model downloads also use the network. See [PRIVACY.md](PRIVACY.md) for destinations, controls and limitations.
+Enabling cloud or remote-model features sends transcript or graph text off your machine. Update checks and model downloads also use the network. See [PRIVACY.md](PRIVACY.md) for destinations, controls and limitations.
 
 Charoite listens to your meetings (microphone + system audio, no bots joining calls), transcribes them locally, tells speakers apart, answers questions mid-meeting, and after each meeting builds an Obsidian knowledge graph that remembers people, systems, decisions and recurring topics — across all your meetings.
 
@@ -23,14 +21,14 @@ Charoite listens to your meetings (microphone + system audio, no bots joining ca
 
 ## Why Charoite
 
-- **100% local by default.** Audio, transcription, diarization, LLM summaries — all on your machine (Ollama + ONNX). No cloud, no telemetry, no accounts. The optional cloud layer is off unless you turn it on.
-- **Speaker diarization that ships.** Live "Speaker 1/2/…" labels during the meeting, plus an offline re-pass over the full recording after the meeting for clean paragraphs per speaker. Names are assigned automatically when someone introduces themselves — never guessed.
+- **100% local by default.** Audio, transcription (streaming Silero VAD + GigaAM v4 int8 for Russian), diarization, LLM summaries — all on your machine (Ollama + ONNX). No cloud, no telemetry, no accounts. The optional cloud layer is off unless you turn it on.
+- **Speaker diarization that ships.** Live "Speaker 1/2/…" labels during the meeting, plus an offline re-pass over the full recording after the meeting for clean paragraphs per speaker. Names are assigned automatically when someone introduces themselves — never guessed — and speakers can be renamed or merged straight from the meeting card.
 - **A knowledge graph, not a pile of notes.** Meetings become episodes; people, systems and decisions become nodes; recurring topics become "Cores" with status and history. During a meeting Charoite whispers "⏮ this was discussed on Jul 15, status was …".
 - **Topic dossiers.** At night a local model builds a summary per cross-cutting topic: current state, chronology, decisions, open questions, who is involved — each point linked to its source node. Search consults the dossier index **first**, so "where does this topic stand" is answered by a written summary instead of a dozen scattered fragments. Rebuilds are incremental: a dossier carries a fingerprint of its sources, and an unchanged topic never wakes the model. Hand-written additions live in the "Author edits" section and survive rebuilds.
 - **Cloud models — optional, at every step.** All five permission switches are off by default and enabled one by one: post-meeting review (`cloud_enrich`), a second opinion at conversation speed (`cloud_live`), refinement of every hint (`cloud_hints`), dossier review with the right to edit (`cloud_edit_graph`) — these run through the Claude CLI on a subscription, with no API key in the environment. The fifth, `cloud_engine`, moves the whole chat to an OpenAI-compatible gateway you name (its key lives in a separate file), so the laptop no longer holds a large model. What leaves for the cloud and what never does — see [PRIVACY.md](PRIVACY.md).
-- **Layered output per meeting**: one-minute Summary (with links to what changed since past meetings) → Minutes → Debrief → full Transcript. Read as deep as you need.
-- **Real-time help**: the meeting thread on screen, an instant local answer when the other side asks you a question (⚡), a digest of the last minutes on demand, live draft minutes, voice notes and dictation.
-- **Claude Code tools.** An MCP server (`src/mcp_server.py`) gives Claude Code the live meeting: status, transcript, hints, minutes and a graph update. It works only with the data folder named at registration (`CHAROITE_ROOT`) — see [Setup](docs/SETUP.md).
+- **Layered output per meeting**: one-minute Summary (with links to what changed since past meetings) → Minutes → Debrief (refined from the live thread) → full Transcript with built-in per-utterance audio playback. Read as deep as you need.
+- **Real-time help**: the meeting thread and experimental [chronological live feed](docs/live-feed.md) (enabled in example configs; classic mode stays default without the key), instant local answers when the other side asks you a question (⚡), one-click manual bookmarks (`🔖`, `⌘⇧M`) forwarded into minutes and debrief, a digest of the last minutes on demand, live draft minutes, voice notes and dictation.
+- **Claude Code & MCP tools.** An MCP server (`src/mcp_server.py`) exposes the live meeting (status, transcript, notes, hints, minutes, graph update) plus read-only memory tools (`sufler_search_memory`, `sufler_dossier`, `sufler_meetings`, `sufler_tasks`). It works only with the data folder named at registration (`CHAROITE_ROOT`) — see [Setup](docs/SETUP.md).
 
 ## How it compares
 
@@ -54,7 +52,7 @@ where meeting text is sent; see [PRIVACY.md](PRIVACY.md).
 
 ## Requirements
 
-- Apple Silicon Mac (M1 or newer), macOS 14+ for the app; 16 GB RAM recommended — 8 GB works with one small model, 32 and 64 GB unlock the larger sets (table below)
+- Apple Silicon Mac (M1 or newer), macOS 14+ for the native macOS app (a pilot Windows x86_64 client lives in [app-windows/](app-windows)); 16 GB RAM recommended — 8 GB works with one small model, 32 and 64 GB unlock the larger sets (table below)
 - [Ollama](https://ollama.com) — see the RAM table below for which models fit
 - Python 3.11+ (only for running from sources — the app ships its own runtime)
 - Call audio — through macOS itself (ScreenCaptureKit), nothing to set up: the system asks for permission once. [BlackHole](https://existential.audio/blackhole/) is only needed when that permission is denied or when you run from the terminal without the app (the ScreenCaptureKit stream is the app's)
@@ -182,6 +180,10 @@ Without both files Charoite still works, but labels follow channels (you vs. the
 
 Optional: the post-meeting pass can run on [Nemotron 3 Diarization](https://huggingface.co/nvidia/Nemotron-3-Diarization) (MLX port) instead of sherpa — `sufler.diarize_backend: nemotron`. Its environment is installed once on your command (`scripts/install_engine.py nemotron`, or the Nemotron button in the app, which checks the config first); when selected it also covers microphone-only recordings. Details in [docs/DIARIZATION.md](docs/DIARIZATION.md#post-meeting-pass-on-nemotron).
 
+## Windows client (app-windows/, pilot MVP)
+
+A thin Tauri v2 desktop client for Windows x86_64 ([app-windows/](app-windows)) runs the same Python daemon over NDJSON with native WASAPI loopback capture (system call audio + microphone without virtual audio drivers). It ships a four-tab zero-npm UI (Recording & Live Transcript, Meetings & Protocol, Memory Search, Settings & Diagnostics) and a self-contained portable pilot bundle (`Charoite-Windows-Pilot-x86_64.zip`) built in CI on `windows-latest`. See [app-windows/README.md](app-windows/README.md) for architecture and build instructions.
+
 ## iPhone companion (app-ios/)
 
 The phone is the microphone on the table, the Mac stays the brain. The
@@ -231,7 +233,7 @@ Build: `cd app-android && ./gradlew assembleDebug`.
 - [Security](SECURITY.md) — the threat model: what leaves the machine, prompt-injection isolation, supply chain
 - [Diarization](docs/DIARIZATION.md) — embeddings, segmentation, Nemotron and tuning
 - [Design](docs/DESIGN.md) — shared tokens and UI conventions for macOS and iOS
-- [Packages](packages/README.md) · [Scripts](scripts/README.md) · [Tests](tests/README.md) · [Devlog](devlog/README.md)
+- [Packages](packages/README.md) · [Scripts](scripts/README.md) · [Tests](tests/README.md) · [Devlog](devlog/README.md) · [macOS app](app/README.md) · [Windows client](app-windows/README.md) · [iOS](app-ios/README.md) · [Android](app-android/README.md)
 
 ## Privacy
 
@@ -239,7 +241,7 @@ See [PRIVACY.md](PRIVACY.md). Short version: no telemetry; meeting processing us
 
 ## Status
 
-Public beta — the current version is on the [Releases page](https://github.com/charoiteai/Charoite_audio/releases/latest). Issues and feedback welcome; questions go to [Discussions](https://github.com/charoiteai/Charoite_audio/discussions). The native macOS app lives in [app/](app) — build with `app/make_app.sh`; the iPhone companion is in [app-ios/](app-ios) and the Android one in [app-android/](app-android). Roadmap in [ROADMAP.md](ROADMAP.md): direct Wi-Fi delivery from phones, graph-aware archive answers, the iPhone companion in the App Store and graph nodes inside the app.
+Public beta — the current version is on the [Releases page](https://github.com/charoiteai/Charoite_audio/releases/latest). Issues and feedback welcome; questions go to [Discussions](https://github.com/charoiteai/Charoite_audio/discussions). The native macOS app lives in [app/](app) — build with `app/make_app.sh`; the pilot Windows client is in [app-windows/](app-windows); the iPhone companion is in [app-ios/](app-ios) and the Android one in [app-android/](app-android). Roadmap in [ROADMAP.md](ROADMAP.md): Windows pilot stabilization, direct Wi-Fi delivery from phones, graph-aware archive answers, the iPhone companion in the App Store and graph nodes inside the app.
 
 If Charoite is useful to you, a ⭐ helps other people find it.
 
