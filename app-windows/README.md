@@ -1,5 +1,7 @@
 # Charoite Windows Client (`app-windows/`)
 
+*[**English**] · [Русский](../docs/ru/app-windows/README.md) · [中文](../docs/zh/app-windows/README.md)*
+
 Thin Tauri v2 desktop client for Charoite on Windows x86_64 (pilot MVP).
 
 ## Architecture & MVP Screens

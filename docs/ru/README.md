@@ -1,12 +1,10 @@
 # Charoite (Чароит)
 
-Экспериментальная [лента встречи](../live-feed.md) работает локально и включена в примерах конфигурации; существующие конфигурации без её ключа сохраняют классический режим.
-
-[![CI](https://github.com/charoiteai/Charoite_audio/actions/workflows/ci.yml/badge.svg)](https://github.com/charoiteai/Charoite_audio/actions/workflows/ci.yml) [![swift-tests](https://github.com/charoiteai/Charoite_audio/actions/workflows/swift-tests.yml/badge.svg)](https://github.com/charoiteai/Charoite_audio/actions/workflows/swift-tests.yml) [![CodeQL](https://github.com/charoiteai/Charoite_audio/actions/workflows/codeql.yml/badge.svg)](https://github.com/charoiteai/Charoite_audio/actions/workflows/codeql.yml) ![License](https://img.shields.io/badge/license-Apache--2.0-blue) ![Platform](https://img.shields.io/badge/platform-macOS%20Apple%20Silicon-lightgrey) ![Local](https://img.shields.io/badge/cloud-none%20by%20default-success) [![Release](https://img.shields.io/github/v/release/charoiteai/Charoite_audio)](https://github.com/charoiteai/Charoite_audio/releases)
+[![CI](https://github.com/charoiteai/Charoite_audio/actions/workflows/ci.yml/badge.svg)](https://github.com/charoiteai/Charoite_audio/actions/workflows/ci.yml) [![swift-tests](https://github.com/charoiteai/Charoite_audio/actions/workflows/swift-tests.yml/badge.svg)](https://github.com/charoiteai/Charoite_audio/actions/workflows/swift-tests.yml) [![windows-app](https://github.com/charoiteai/Charoite_audio/actions/workflows/windows-app.yml/badge.svg)](https://github.com/charoiteai/Charoite_audio/actions/workflows/windows-app.yml) [![CodeQL](https://github.com/charoiteai/Charoite_audio/actions/workflows/codeql.yml/badge.svg)](https://github.com/charoiteai/Charoite_audio/actions/workflows/codeql.yml) ![License](https://img.shields.io/badge/license-Apache--2.0-blue) ![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20preview%20%7C%20iOS%20%C2%B7%20Android-lightgrey) ![Local](https://img.shields.io/badge/cloud-none%20by%20default-success) [![Release](https://img.shields.io/github/v/release/charoiteai/Charoite_audio)](https://github.com/charoiteai/Charoite_audio/releases)
 
 **AI-ассистент встреч с локальной обработкой по умолчанию: диаризация спикеров и самообновляемый граф знаний.**
 
-При включении облачных функций или удалённой модели текст стенограммы или графа передаётся за пределы Mac. Проверка обновлений и загрузка моделей тоже используют сеть. Адресаты, настройки и ограничения описаны в [PRIVACY.md](PRIVACY.md).
+При включении облачных функций или удалённой модели текст стенограммы или графа передаётся за пределы вашей машины. Проверка обновлений и загрузка моделей тоже используют сеть. Адресаты, настройки и ограничения описаны в [PRIVACY.md](PRIVACY.md).
 
 *[English](../../README.md) · [中文](../zh/README.md)*
 
@@ -25,14 +23,14 @@
 
 ## Что умеет
 
-- **Всё локально по умолчанию.** Аудио, распознавание (GigaAM — лучший русский STT), диаризация, саммари на Ollama — на вашей машине. Без облака, телеметрии и аккаунтов. Облачный слой — опция, по умолчанию выключен.
-- **Диаризация, которая работает.** Живые метки «Собеседник 1/2/…» во время встречи + оффлайн-пересборка полной записи после — чистые абзацы по говорящим. Имя подставляется автоматически, когда человек представился, — и никогда не угадывается.
+- **Всё локально по умолчанию.** Аудио, распознавание (потоковый Silero VAD + GigaAM v4 int8 — лучший русский STT), диаризация, саммари на Ollama — на вашей машине. Без облака, телеметрии и аккаунтов. Облачный слой — опция, по умолчанию выключен.
+- **Диаризация, которая работает.** Живые метки «Собеседник 1/2/…» во время встречи + оффлайн-пересборка полной записи после — чистые абзацы по говорящим. Имя подставляется автоматически, когда человек представился, — и никогда не угадывается; переименовать или слить спикеров можно прямо из карточки встречи.
 - **Граф знаний, а не свалка заметок.** Встречи — эпизоды; люди, системы, решения — узлы; сквозные темы — «Ядра» со статусом и хроникой. По ходу встречи суфлёр подсказывает: «⏮ уже обсуждалось 15.07, статус был такой».
 - **Досье по темам.** Ночью локальная модель собирает по каждой сквозной теме сводку: состояние, хроника, решения, открытые вопросы, кто в теме — со ссылками на узлы-источники. Поиск смотрит в индекс досье **первым**, поэтому на «что в итоге по этой теме» отвечает готовая сводка, а не десяток разрозненных фрагментов. Пересборка инкрементальная: досье несёт отпечаток своих источников, и неизменившаяся тема модель не тревожит. Дописанное руками живёт в разделе «Правки автора» и переживает пересборку.
 - **Облачные модели — опционально, на любом шаге.** По умолчанию выключены все пять рубильников до единого. Включаются по отдельности: разбор встречи после стопа (`cloud_enrich`), второе мнение в темпе разговора (`cloud_live`, плюс `cloud_hints` — уточнение каждой подсказки), ревизия досье с правом правки (`cloud_edit_graph`) — эти идут через Claude CLI по подписке, без API-ключа в окружении. Пятый, `cloud_engine`, переносит весь чат на названный вами OpenAI-совместимый шлюз (ключ — в отдельном файле), и ноутбук перестаёт держать большую модель. Что уходит в облако и что не уходит никогда — в [PRIVACY.md](PRIVACY.md).
-- **Слои документов на каждую встречу**: Саммари на минуту чтения (со связью с прошлыми встречами) → Минутки → Разбор → полная Стенограмма. Читайте на ту глубину, которая нужна.
-- **Помощь в реальном времени**: нить встречи на экране, мгновенный локальный ответ на вопрос собеседника (⚡), конспект последних минут по запросу, живой черновик минуток, голосовые заметки и диктовка.
-- **Инструменты для Claude Code.** MCP-сервер (`src/mcp_server.py`) даёт Claude Code живую встречу: статус, стенограмму, подсказки, минутки и обновление графа. Работает только с папкой данных, названной при регистрации (`CHAROITE_ROOT`), — см. [установку](SETUP.md).
+- **Слои документов на каждую встречу**: Саммари на минуту чтения (со связью с прошлыми встречами) → Минутки → Разбор (отредактированный по живой нити) → полная Стенограмма со встроенным аудиоплеером по таймкодам реплик. Читайте на ту глубину, которая нужна.
+- **Помощь в реальном времени**: нить встречи и экспериментальная [хронологическая лента](../live-feed.md) (включена в примерах конфигурации; без ключа сохраняется классический режим), мгновенный локальный ответ на вопрос собеседника (⚡), ручные метки момента (`🔖`, `⌘⇧M`) с пробросом в минутки и разбор, конспект последних минут по запросу, живой черновик минуток, голосовые заметки и диктовка.
+- **Инструменты для Claude Code и MCP.** MCP-сервер (`src/mcp_server.py`) даёт доступ к живой встрече (статус, стенограмма, заметки, подсказки, минутки, обновление графа) и read-only инструменты памяти (`sufler_search_memory`, `sufler_dossier`, `sufler_meetings`, `sufler_tasks`). Работает только с папкой данных, названной при регистрации (`CHAROITE_ROOT`), — см. [установку](SETUP.md).
 
 ## Как это соотносится с другими
 
@@ -56,7 +54,7 @@
 
 ## Требования
 
-- Mac на Apple Silicon (M1+), macOS 14+ для приложения; рекомендуется 16 ГБ RAM — на 8 ГБ работает одна лёгкая модель, 32 и 64 ГБ открывают наборы крупнее (таблица ниже)
+- Mac на Apple Silicon (M1+), macOS 14+ для нативного macOS-приложения (пилотный клиент для Windows x86_64 живёт в [app-windows/](app-windows/README.md)); рекомендуется 16 ГБ RAM — на 8 ГБ работает одна лёгкая модель, 32 и 64 ГБ открывают наборы крупнее (таблица ниже)
 - [Ollama](https://ollama.com) — какие модели поместятся, см. таблицу по RAM ниже
 - Python 3.11+ (только для запуска из исходников — приложение несёт свой контур)
 - Звук звонков — средствами macOS (ScreenCaptureKit), настраивать нечего: система один раз спросит разрешение. [BlackHole](https://existential.audio/blackhole/) нужен только при отказе в разрешении или при запуске из терминала без приложения (поток ScreenCaptureKit поднимает приложение)
@@ -181,6 +179,10 @@ STT-модели скачаются сами при первом запуске 
 
 Без обоих файлов Чароит работает, но метки идут по каналам (вы и другая сторона), и демон говорит об этом на старте встречи. Одни эмбеддинги без сегментации оставляют живые метки в упрощённом режиме и не размечают голоса заново после встречи. Подробности — [docs/ru/DIARIZATION.md](DIARIZATION.md).
 
+## Клиент для Windows (app-windows/, пилотный MVP)
+
+Тонкий десктопный клиент на Tauri v2 для Windows x86_64 ([app-windows/](app-windows/README.md)) запускает тот же Python-демон по NDJSON с нативным захватом системного звука через WASAPI loopback (звук звонка + микрофон без виртуальных драйверов). Включает четырёхвкладочный интерфейс без npm-зависимостей (Запись и стенограмма, Встречи и протокол, Поиск по памяти, Настройки и диагностика) и переносимый пилотный бандл (`Charoite-Windows-Pilot-x86_64.zip`), собираемый в CI на `windows-latest`. Подробности архитектуры и сборки — в [app-windows/README.md](app-windows/README.md).
+
 ## Компаньон для iPhone (app-ios/)
 
 Телефон — микрофон на столе, мозг остаётся на Mac. SwiftUI-компаньон
@@ -229,7 +231,7 @@ App Intent «Начать запись в Charoite» делает то же из
 - [Безопасность](SECURITY.md) — модель угроз: что покидает машину, изоляция prompt injection, supply chain
 - [Диаризация](DIARIZATION.md) — эмбеддинги, сегментация, Nemotron и настройка
 - [Дизайн](DESIGN.md) — общие токены и правила интерфейса для macOS и iOS
-- [Пакеты](../../packages/README.md) · [Скрипты](scripts/README.md) · [Тесты](tests/README.md) · [Девлог](../../devlog/README.md)
+- [Пакеты](../../packages/README.md) · [Скрипты](scripts/README.md) · [Тесты](tests/README.md) · [Девлог](../../devlog/README.md) · [macOS-приложение](app/README.md) · [Windows-клиент](app-windows/README.md) · [iOS](app-ios/README.md) · [Android](app-android/README.md)
 
 ## Приватность
 
@@ -237,7 +239,7 @@ App Intent «Начать запись в Charoite» делает то же из
 
 ## Статус
 
-Публичная бета — текущая версия на [странице релизов](https://github.com/charoiteai/Charoite_audio/releases/latest). Issues и фидбек приветствуются; вопросы — в [Discussions](https://github.com/charoiteai/Charoite_audio/discussions). Нативное macOS-приложение — в [app/](app/README.md), сборка `app/make_app.sh`; компаньон для iPhone — в [app-ios/](app-ios/README.md), компаньон для Android — в [app-android/](app-android/README.md). Планы — в [ROADMAP.md](ROADMAP.md): прямая доставка записей с телефонов по Wi-Fi, ответы по архиву с учётом связей графа, компаньон для iPhone в App Store и узлы графа прямо в приложении.
+Публичная бета — текущая версия на [странице релизов](https://github.com/charoiteai/Charoite_audio/releases/latest). Issues и фидбек приветствуются; вопросы — в [Discussions](https://github.com/charoiteai/Charoite_audio/discussions). Нативное macOS-приложение — в [app/](app/README.md), сборка `app/make_app.sh`; пилотный Windows-клиент — в [app-windows/](app-windows/README.md); компаньон для iPhone — в [app-ios/](app-ios/README.md), компаньон для Android — в [app-android/](app-android/README.md). Планы — в [ROADMAP.md](ROADMAP.md): стабилизация Windows-клиента, прямая доставка записей с телефонов по Wi-Fi, ответы по архиву с учётом связей графа, компаньон для iPhone в App Store и узлы графа прямо в приложении.
 
 Если Charoite вам полезен — ⭐ помогает другим его найти.
 

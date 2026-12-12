@@ -25,6 +25,7 @@ body:
       label: Component
       options:
         - macOS app
+        - Windows client
         - Python daemon / pipeline
         - iPhone companion
         - Android companion

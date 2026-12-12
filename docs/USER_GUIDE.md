@@ -113,6 +113,11 @@ space serves them.
 The main window may be closed; state remains in the menu bar. Quitting the app
 during a recording asks for confirmation because it stops the meeting.
 
+To pin a key decision, figure or risk mid-call without waking the LLM, click the
+bookmark button (`🔖`) in the ask bar or press `⌘⇧M` (typing text first attaches
+a note; leaving the field empty bookmarks the current moment). Bookmarks survive
+transcript rebuilds and are passed straight into minutes and debrief.
+
 Forgetting to stop is not a problem: the recording ends by itself — after 5
 minutes if nobody ever spoke, after 15 once the conversation goes quiet, and
 after 6 hours in any case. There is a fourth case: if nothing was ever heard
@@ -165,6 +170,11 @@ The card exposes the part of a result people usually need:
 - participants found in the transcript;
 - four reading depths in place — Summary · Minutes · Analysis · Transcript;
   the card remembers the one you read last;
+- built-in read-only audio playback on the Transcript tab: jump to any utterance
+  by timestamp, seek ±10 s, and switch between microphone and system-audio tracks
+  while the recording is still retained;
+- speaker rename and merge right from the card (also available via
+  `scripts/rename_speaker.py`), preserving manual edits across rebuilds;
 - gist, decisions and action items from `Саммари.md`, with a jump to the
   meeting's tasks;
 - **Open in editor** for the depth that is open; **More** holds Obsidian,

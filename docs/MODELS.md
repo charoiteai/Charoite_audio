@@ -8,10 +8,11 @@ replaceable in the config. The LLMs named in the headings are the Full
 profile (64 GB); a smaller machine gets its set from the RAM presets below,
 and the config template starts on the 16 GB set.
 
-## STT: GigaAM v3 (default)
+## STT: GigaAM v4 int8 (default, v3 fallback)
 
-`gigaam-v3-e2e-rnnt` via [onnx_asr](https://github.com/istupakov/onnx-asr) —
-a Russian ASR model by [Sber](https://github.com/salute-developers/GigaAM), MIT.
+`gigaam-v4-e2e-rnnt` (`int8`, with automatic fallback to `gigaam-v3-e2e-rnnt`)
+via [onnx_asr](https://github.com/istupakov/onnx-asr) — a Russian ASR family by
+[Sber](https://github.com/salute-developers/GigaAM), MIT.
 
 - **Speed**: a 3-second chunk transcribes in ~0.1–0.6 s on M1 Max — live
   transcript latency is dominated by STT, and this leaves headroom. It runs
