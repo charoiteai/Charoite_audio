@@ -424,8 +424,14 @@ def _record_plan(g: _GraphRun, theme: str, loaded: dossier.DossierLoad,
     elif decision.action == "hold":
         g.отказы += int(decision.reason == "unreadable")
         g.broken_manual += int(decision.reason in ("unparsed", "no_composition"))
-        reason = "прежнее досье не прочитано" if decision.reason == "unreadable" else decision.reason
-        print(f"  ⏸ {g.graph.name} · {theme}: {reason}; ушли {list(decision.gone)} — не трогаю")
+        if decision.reason == "rebuild_no_coverage":
+            print(f"  ⏸ {g.graph.name} · {theme}: пересборка не вместит ни одной встречи в бюджет; "
+                  f"ушли {list(decision.gone)} — не трогаю")
+        elif decision.reason == "rebuild_stalled":
+            print(f"  ⏸ {g.graph.name} · {theme}: пересборка не добавит новых встреч сверх состава (отложено {len(decision.new)}) — не трогаю")
+        else:
+            reason = "прежнее досье не прочитано" if decision.reason == "unreadable" else decision.reason
+            print(f"  ⏸ {g.graph.name} · {theme}: {reason}; ушли {list(decision.gone)} — не трогаю")
 
 
 def _count_input(g: _GraphRun, loaded: dossier.DossierLoad) -> None:
@@ -738,6 +744,7 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT) -> float | Non
             with telemetry.stage(telemetry.Stage.APPEND_COMMIT):
                 text = _append_result(loaded, body if accepted else None, accepted, rejected, g, fp)
         except Exception as e:  # noqa: BLE001
+            g.отказы += 1
             if isinstance(e, dossier_incremental.Refused):
                 if e.detail is not None:
                     telemetry.detail(e.detail)
@@ -748,10 +755,9 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT) -> float | Non
             telemetry.request_refusal(telemetry.Reason.VALIDATION if isinstance(e, dossier_incremental.Refused)
                                       else telemetry.exception_reason(e))
             print(f"  ✗ {theme}: добавка не принята ({type(e).__name__}: {e}) — источники остаются для повтора")
-            g.отказы += 1
             return clock() - g0
     else:
-        supplied = dossier.prompt_members(members, g.files)
+        supplied = dossier.prompt_members(members, g.files, schema=CHAROITE)
         last_rebuild_detail: telemetry.Detail | None = None
         for temperature in dossier.GEN_TEMPERATURES:
             telemetry.begin_attempt()
@@ -796,9 +802,9 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT) -> float | Non
         # осталась без разбора. Раньше он не считался, ночь при
         # «Принято, что дальше?» на всех темах выходила с кодом 0 и
         # статусом «ok» (аудит 17.08). Прежнее досье в индексе остаётся.
+        g.отказы += 1
         if last_rebuild_detail in _QUARANTINABLE_DETAILS and topic_key and input_key:
             g.quarantine_failures[topic_key] = (g.graph_key, input_key, last_rebuild_detail.value)
-        g.отказы += 1
         return clock() - g0
     gen_s = clock() - g0
 
@@ -932,7 +938,8 @@ def _why_short(budget: float | None, started: float) -> str:
 
 
 def _drive(queue: list[Candidate], c: dict, *, full: bool, dry: bool,
-           limit: int | None, budget_s: float | None, started: float) -> int:
+           limit: int | None, budget_s: float | None, started: float,
+           on_attempt=None) -> int:
     """Пройти очередь; вернуть число попыток с моделью — знаменатель порога
     «модель молчала» (выход out1 №621: «занят» и «изменилось» тоже попытки)."""
     c_telemetry = telemetry.current() or telemetry.Collector()
@@ -981,14 +988,19 @@ def _drive(queue: list[Candidate], c: dict, *, full: bool, dry: bool,
             return live_gate.night_wait_cap(
                 LOCK_WAIT if rest is None else min(LOCK_WAIT, rest), now=wall_clock)
         refused, before = g.отказы, g.built
-        with c_telemetry.topic():
-            gen_s = _build(cand, c, lock_wait)
-            c_telemetry.complete_topic(attempted=gen_s is not None or g.отказы > refused,
-                                       committed=g.built - before, refused=g.отказы - refused)
-        called = gen_s is not None   # флаг «звали модель» дублировал это (мутанты #819)
-        if called:                 # цена темы — генерация, без ожидания замка (Haiku I1)
+        gen_s: float | None = None
+        try:
+            with c_telemetry.topic():
+                gen_s = _build(cand, c, lock_wait)
+                c_telemetry.complete_topic(attempted=gen_s is not None or g.отказы > refused,
+                                           committed=g.built - before, refused=g.отказы - refused)
+        finally:
+            if gen_s is not None or g.отказы > refused:   # нечитаемое досье — отказ без модели
+                attempts += 1
+                if on_attempt is not None:
+                    on_attempt()
+        if gen_s is not None:      # цена темы — генерация, без ожидания замка (Haiku I1)
             spent.append(gen_s)
-        attempts += called or g.отказы > refused   # нечитаемое досье — отказ без модели
         built += g.built - before
         g.done(dry)
     return attempts
@@ -1036,6 +1048,11 @@ def run_all(paths: list[pathlib.Path], c: dict, *, full: bool, dry: bool,
         quarantine_entries = {} if full else graphs.read_dossier_quarantine(_root(), now=run_now)
         candidates: list[Candidate] = []
         original_error = False
+        interrupted = False
+
+        def _count_attempt() -> None:
+            out.attempts += 1
+
         try:
             for path in paths:
                 # Граф — единица отказа: прежний цикл по графам успевал собрать
@@ -1054,7 +1071,11 @@ def run_all(paths: list[pathlib.Path], c: dict, *, full: bool, dry: bool,
                 candidates += found
                 print(f"скан {path.name}: тем {len(g.cl)}, к сборке {len(found)}")
             out.attempts = _drive(queue_order(candidates), c, full=full, dry=dry, limit=limit,
-                                  budget_s=budget_s, started=started)
+                                  budget_s=budget_s, started=started, on_attempt=_count_attempt)
+        except SystemExit as exc:
+            original_error = True
+            interrupted = exc.code == 143
+            raise
         except BaseException:
             original_error = True
             raise
@@ -1079,7 +1100,7 @@ def run_all(paths: list[pathlib.Path], c: dict, *, full: bool, dry: bool,
                         quarantinable_refusals = sum(len(g.quarantine_failures) for g in out.graphs)
                         non_quarantinable_refusals = max(0, total_refusals - quarantinable_refusals)
                         failures: dict[str, tuple[str, str, str]] = {}
-                        if (not full and not original_error
+                        if (not full and (not original_error or interrupted)
                                 and not any(g.index_failed for g in out.graphs)
                                 and not is_mass_refusal(out.attempts, non_quarantinable_refusals)):
                             for g in out.graphs:
