@@ -119,9 +119,10 @@ def _эталон_отбора(members: list[str], files: dict[str, dict]) -> li
         meta = files.get(m)
         if not meta:
             continue
-        block = f"### [[{m}]] ({meta['kind']})\n{dossier.source_text(meta, full=True)}\n"
+        full = CHAROITE.is_meeting_folder(meta.get("kind", ""))
+        block = f"### [[{m}]] ({meta['kind']})\n{dossier.source_text(meta, full=full)}\n"
         if total + len(block) > dossier.PROMPT_CHARS:
-            break
+            continue
         out.append(m)
         total += len(block)
     return out

@@ -499,16 +499,25 @@ def source_text(meta: dict, *, full: bool = False) -> str:
     return text if full else text[:SRC_CHARS]
 
 
-def prompt_members(members: list[str], files: dict[str, dict]) -> list[str]:
+def _prompt_block(name: str, meta: dict, *, schema: GraphSchema | None = None) -> str:
+    """Один блок источника в промпте rebuild: встречи идут целиком (чтобы в `состав:`
+    никогда не штамповался обрезанный источник, PR #909), а ядро и прочие узлы
+    ограничиваются `SRC_CHARS`, чтобы крупное ядро не вытесняло встречи (№1303)."""
+    full = True if schema is None else schema.is_meeting_folder(meta.get("kind", ""))
+    return f"### [[{name}]] ({meta['kind']})\n{source_text(meta, full=full)}\n"
+
+
+def prompt_members(members: list[str], files: dict[str, dict], *,
+                   schema: GraphSchema | None = None) -> list[str]:
     """Exactly the members admitted to the bounded rebuild prompt."""
     selected, total = [], 0
     for name in members[:MAX_SOURCES]:
         meta = files.get(name)
         if meta is None:
             continue
-        block = f"### [[{name}]] ({meta['kind']})\n{source_text(meta, full=True)}\n"
+        block = _prompt_block(name, meta, schema=schema)
         if total + len(block) > PROMPT_CHARS:
-            break
+            continue
         selected.append(name)
         total += len(block)
     return selected
@@ -524,12 +533,11 @@ def build_prompt(theme: str, members: list[str], files: dict[str, dict], *,
     дате от старой к новой, встречи без даты и прочие — в порядке отбора.
     """
     selected: list[tuple[str, dict, str]] = []
-    for m in prompt_members(members, files):
+    for m in prompt_members(members, files, schema=schema):
         meta = files.get(m)
         if not meta:
             continue
-        block = f"### [[{m}]] ({meta['kind']})\n{source_text(meta, full=True)}\n"
-        selected.append((m, meta, block))
+        selected.append((m, meta, _prompt_block(m, meta, schema=schema)))
 
     core: list[str] = []
     dated: list[tuple[str, str, str]] = []
@@ -1107,7 +1115,8 @@ ADD_CHARS = 1_300                  # замер пилота 30.10: стольк
 
 Action = Literal["skip", "add", "rebuild", "hold"]
 Reason = Literal["new", "forced", "unreadable", "unparsed", "no_composition", "gone", "same",
-                 "labeled", "grown", "damaged", "appendable"]
+                 "labeled", "grown", "damaged", "appendable",
+                 "rebuild_no_coverage", "rebuild_stalled"]
 
 
 @dataclass(frozen=True)
@@ -1185,6 +1194,15 @@ def membership_delta(composed: list[str], rejected: list[str], members: list[str
     return new, sorted(n for n in had if left(n))
 
 
+def _rebuild_meetings(members: list[str], snap: GraphSnapshot, *, schema: GraphSchema) -> set[str]:
+    """Канонические встречи, которые реально попадут в промпт rebuild при текущем бюджете."""
+    return {
+        _canon(n, snap)
+        for n in prompt_members(members, snap.files, schema=schema)
+        if n in snap.files and schema.is_meeting_folder(snap.files[n].get("kind", ""))
+    }
+
+
 def plan(loaded: DossierLoad, members: list[str], snap: GraphSnapshot, *, schema: GraphSchema,
          on_disk: bool, force: bool = False) -> Plan:
     """Судьба тела досье этой ночью — одно решение на сборку, сверку под замком и
@@ -1202,6 +1220,10 @@ def plan(loaded: DossierLoad, members: list[str], snap: GraphSnapshot, *, schema
       повреждённого файла (UTF-8 с заменой) — rebuild, с ревизией hold: дописка
       вернула бы в тело знаки замены (out1 Haiku C1). «Правки автора» на rebuild
       держит ночь (`preserve_manual`), её разбор заголовка — №856, до вызова `plan`.
+    - при существующем досье пересборка не допускается, если при наличии встреч в
+      кластере в бюджет промпта не попадает ни одна встреча (`rebuild_no_coverage`),
+      а при `grown` — если пересборка не добавит ни одной новой встречи сверх
+      текущего `состав:` (`rebuild_stalled`, №1303).
     """
     if loaded.state == "missing":
         return Plan("rebuild", "new")
@@ -1221,19 +1243,34 @@ def plan(loaded: DossierLoad, members: list[str], snap: GraphSnapshot, *, schema
     # ушедшее идёт в план и при hold: отчёт обязан назвать забытое (out2 Haiku C3)
     if not loaded.parsed.complete or loaded.newline is None:
         return Plan("hold", "unparsed", tuple(new), tuple(gone))
+    cluster_meetings = {
+        m for m in members
+        if m in snap.files and schema.is_meeting_folder(snap.files[m].get("kind", ""))
+    }
+
+    def _rebuild_or_hold(reason: Reason, *, require_progress: bool = False) -> Plan:
+        if held:
+            return Plan("hold", reason, tuple(new), tuple(gone))
+        covered = _rebuild_meetings(members, snap, schema=schema)
+        if cluster_meetings and not covered:
+            return Plan("hold", "rebuild_no_coverage", tuple(new), tuple(gone))
+        if require_progress and not (covered & set(new)):
+            return Plan("hold", "rebuild_stalled", tuple(new), tuple(gone))
+        return Plan("rebuild", reason, tuple(new), tuple(gone))
+
     if gone:
-        return Plan("hold" if held else "rebuild", "gone", tuple(new), tuple(gone))
+        return _rebuild_or_hold("gone")
     labeled = labeled_body(text)
     if force and not held and not labeled:
         return Plan("rebuild", "forced", tuple(new))
     if not new:
         return Plan("skip", "same")
     if labeled:
-        return Plan("hold" if held else "rebuild", "labeled", tuple(new))
+        return _rebuild_or_hold("labeled")
     if len(split_dossier(text)[1]) + ADD_CHARS * len(new) > GROW_LIMIT:
-        return Plan("hold" if held else "rebuild", "grown", tuple(new))
+        return _rebuild_or_hold("grown", require_progress=True)
     if loaded.state == "damaged":
-        return Plan("hold" if held else "rebuild", "damaged", tuple(new))
+        return _rebuild_or_hold("damaged")
     return Plan("add", "appendable", tuple(new))
 
 

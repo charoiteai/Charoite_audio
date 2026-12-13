@@ -442,3 +442,105 @@ def test_single_arrow_stub_is_judged_by_its_canon(tmp_path):
     snap.files[NEW]["path"].unlink()
     p = _plan(text, [THEME, OLD, NEW], snap, on_disk=True)
     assert (p.action, p.gone) == ("rebuild", (NEW,))
+
+
+def test_large_core_and_oversized_meeting_do_not_starve_or_loop_rebuild(tmp_path):
+    """№1303: крупное ядро режется по SRC_CHARS, встречи идут целиком (PR #909),
+    переполняющая встреча пропускается (continue), а повторный grown без прогресса уходит в hold."""
+    g = tmp_path / "Граф"
+    for d in ("Ядра", "Встречи"):
+        (g / d).mkdir(parents=True)
+    big_core = f"# {THEME}\n" + ("описание контура и регламента " * 800)  # ~24 КБ
+    (g / "Ядра" / f"{THEME}.md").write_text(big_core, encoding="utf-8")
+    # Новейшая встреча > PROMPT_CHARS (35 КБ) + 13 встреч по 6 КБ (вмещаются 3–4 полных встречи)
+    huge_meeting = "длинная стенограмма встречи " * 1300  # ~36 КБ > PROMPT_CHARS
+    normal_meeting = "заметки по встрече " * 310 + "TAIL_MARKER"  # ~6 КБ
+    assert len(huge_meeting) > dossier.PROMPT_CHARS
+    (g / "Встречи" / "2026-08-19_1000.md").write_text(
+        f"# Встреча 19\n[[Ядра/{THEME}]]\n{huge_meeting}\n", encoding="utf-8")
+    for day in range(6, 19):
+        (g / "Встречи" / f"2026-08-{day:02d}_1000.md").write_text(
+            f"# Встреча {day}\n[[Ядра/{THEME}]]\n{normal_meeting}\n", encoding="utf-8")
+
+    snap = dossier.scan_snapshot(g, schema=CHAROITE)
+    members = dossier.clusters(snap.files, snap.backlinks, schema=CHAROITE)[THEME]
+    supplied = dossier.prompt_members(members, snap.files, schema=CHAROITE)
+    supplied_meetings = [n for n in supplied if CHAROITE.is_meeting_folder(snap.files[n]["kind"])]
+    assert THEME in supplied
+    assert "2026-08-19_1000" not in supplied_meetings  # > PROMPT_CHARS не штампуется
+    assert len(supplied_meetings) >= 3 and "2026-08-18_1000" in supplied_meetings
+    prompt = dossier.build_prompt(THEME, supplied, snap.files, schema=CHAROITE)
+    assert "TAIL_MARKER" in prompt  # встречи в rebuild идут целиком (PR #909)
+
+    # 1. Испорченное досье с пустым составом (после бага break+full) пересобирается 1 раз
+    stale = dossier.with_composition(_dossier(snap, [THEME]), [])
+    p1 = _plan(stale, members, snap)
+    assert p1.action == "rebuild" and p1.reason == "grown"
+
+    # 2. После rebuild (10 неучтённых встреч -> 10*1300 > GROW_LIMIT): прогресса нет -> hold(rebuild_stalled)
+    rebuilt = dossier.with_composition(_dossier(snap, supplied), supplied_meetings)
+    p2 = _plan(rebuilt, members, snap)
+    assert p2.action == "hold" and p2.reason == "rebuild_stalled" and len(p2.new) == 14 - len(supplied_meetings)
+
+    # 2b. Отклонённая встреча внутри covered не считается прогрессом для grown
+    rej_meeting = supplied_meetings[-1]
+    rebuilt_minus = dossier.with_composition(_dossier(snap, supplied), supplied_meetings[:-1])
+    rebuilt_rej = frontmatter.set_list_field(rebuilt_minus, dossier.REJECTED_FIELD, [rej_meeting])
+    ver = dossier.rejection_version(rebuilt_rej, rej_meeting, snap.files[rej_meeting])
+    rebuilt_rej = frontmatter.set_list_field(rebuilt_rej, dossier.REJECTION_VERSIONS_FIELD, [f"{ver}:{rej_meeting}"])
+    p_rej = _plan(rebuilt_rej, members, snap)
+    assert p_rej.action == "hold" and p_rej.reason == "rebuild_stalled"
+
+    # 3. Пришла новая вмещающаяся встреча 2026-08-20_1000: covered & set(new) непусто -> rebuild(grown) 1 раз
+    (g / "Встречи" / "2026-08-20_1000.md").write_text(
+        f"# Встреча 20\n[[Ядра/{THEME}]]\n{normal_meeting}\n", encoding="utf-8")
+    snap3 = dossier.scan_snapshot(g, schema=CHAROITE)
+    members3 = dossier.clusters(snap3.files, snap3.backlinks, schema=CHAROITE)[THEME]
+    p3 = _plan(rebuilt, members3, snap3)
+    assert p3.action == "rebuild" and p3.reason == "grown" and "2026-08-20_1000" in p3.new
+
+    supplied3 = dossier.prompt_members(members3, snap3.files, schema=CHAROITE)
+    supplied3_meetings = [n for n in supplied3 if CHAROITE.is_meeting_folder(snap3.files[n]["kind"])]
+    assert "2026-08-20_1000" in supplied3_meetings
+    rebuilt3 = dossier.with_composition(_dossier(snap3, supplied3), supplied3_meetings)
+    p4 = _plan(rebuilt3, members3, snap3)
+    assert p4.action == "hold" and p4.reason == "rebuild_stalled"
+
+    # 4. Если ВСЕ встречи в кластере > PROMPT_CHARS -> hold(rebuild_no_coverage), не обнуляем досье
+    g_huge = tmp_path / "AllHuge"
+    for d in ("Ядра", "Встречи"):
+        (g_huge / d).mkdir(parents=True)
+    (g_huge / "Ядра" / f"{THEME}.md").write_text(f"# {THEME}\n", encoding="utf-8")
+    for day in range(1, 15):
+        (g_huge / "Встречи" / f"2026-08-{day:02d}_1000.md").write_text(
+            f"# Встреча {day}\n[[Ядра/{THEME}]]\n{huge_meeting}\n", encoding="utf-8")
+    snap_h = dossier.scan_snapshot(g_huge, schema=CHAROITE)
+    members_h = dossier.clusters(snap_h.files, snap_h.backlinks, schema=CHAROITE)[THEME]
+    existing_h = dossier.with_composition(_dossier(snap_h, [THEME]), ["2026-08-01_1000"])
+    assert _plan(existing_h, members_h, snap_h).reason == "rebuild_no_coverage"
+
+
+def test_zero_meeting_rebuild_is_held_for_existing_dossier(world, monkeypatch):
+    """№1303: автоматический rebuild не обнуляет состав существующего досье; force=True сохраняет PR #909."""
+    snap, built, members = world
+    text = dossier.with_composition(_dossier(snap, built), [OLD])
+    core_only = f"### [[{THEME}]] (Ядра)\n{dossier.source_text(snap.files[THEME])}\n"
+    monkeypatch.setattr(dossier, "PROMPT_CHARS", len(core_only))
+    assert dossier.prompt_members(members, snap.files, schema=CHAROITE) == [THEME]
+
+    # grown, labeled, damaged, gone при not force защищены от обнуления состава
+    big = dossier.with_composition(_dossier(snap, built, BODY.replace("- 403", "- 403 " + "х" * dossier.GROW_LIMIT)), [OLD])
+    assert _plan(big, members, snap).reason == "rebuild_no_coverage"
+    labeled = dossier.with_composition(_dossier(snap, built, BODY.replace("- Пётр", "- Собеседник 2")), [OLD])
+    assert _plan(labeled, members, snap).reason == "rebuild_no_coverage"
+    damaged_p = dossier.plan(dossier.DossierLoad("damaged", text), members, snap, schema=CHAROITE, on_disk=False)
+    assert damaged_p.action == "hold" and damaged_p.reason == "rebuild_no_coverage"
+    gone_text = dossier.with_composition(_dossier(snap, built), [OLD, "2026-07-01_0900"])
+    gone_p = _plan(gone_text, members, snap)
+    assert gone_p.action == "hold" and gone_p.reason == "rebuild_no_coverage"
+
+    # Явный --full (force=True) сохраняет контракт PR #909; ревизия сохраняет приоритет hold(grown)
+    assert _plan(text, built, snap, force=True) == dossier.Plan("rebuild", "forced")
+    assert _plan(dossier.with_revision(big, "2026-07-23"), members, snap) == dossier.Plan("hold", "grown", (NEW,))
+    no_meetings_text = dossier.with_composition(_dossier(snap, [THEME, "Пётр"]), [])
+    assert _plan(no_meetings_text, [THEME, "Пётр"], snap, force=True) == dossier.Plan("rebuild", "forced")

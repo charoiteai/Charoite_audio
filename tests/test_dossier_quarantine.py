@@ -910,5 +910,221 @@ def test_presplit_large_multisource_batch_and_no_timeout_retry(tmp_path, monkeyp
     assert len(seen_to) == 1 and len(seen_to[0]) == 2 and seq_calls["n"] == 0
 
 
+def test_sigterm_commits_completed_quarantine_failures_and_tracks_attempts(tmp_path, monkeypatch, isolated_env):
+    """№1304: при SIGTERM (SystemExit(143)) завершённые отказы пишутся в карантин, а прерванная тема — нет."""
+    data_root, nd, _mb, now_box = isolated_env
+    g = tmp_path / "SigtermVault"
+    for d in ("Ядра", "Встречи", CHAROITE.dossier_dir):
+        (g / d).mkdir(parents=True, exist_ok=True)
+    (g / "Встречи" / "2026-08-01_1000.md").write_text("# В1\n", encoding="utf-8")
+    (g / "Встречи" / "2026-08-02_1000.md").write_text("# В2\n", encoding="utf-8")
+
+    themes = ["ТемаА", "ТемаБ", "ТемаВ"]
+    for idx, t in enumerate(themes):
+        (g / "Ядра" / f"{t}.md").write_text(f"# {t}\n", encoding="utf-8")
+        for m in ("2026-08-01_1000", "2026-08-02_1000"):
+            p = g / "Встречи" / f"{m}.md"
+            p.write_text(p.read_text(encoding="utf-8") + f"[[Ядра/{t}]]\n", encoding="utf-8")
+        dtext = dossier.render(
+            t, GOOD_BODY, ["2026-08-01_1000", t],
+            {t: {"kind": "Ядра"}, "2026-08-01_1000": {"kind": "Встречи"}},
+            "old-fp", f"2026-08-0{idx + 1}", "",
+        )
+        dtext = dossier.with_composition(dtext, ["2026-08-01_1000"])
+        (g / CHAROITE.dossier_dir / f"{t}.md").write_text(dtext, encoding="utf-8")
+
+    monkeypatch.setattr(dossier_incremental, "source_relevance", lambda *a, **k: True)
+
+    def fail_then_sigterm(theme, *a, **k):
+        if theme in ("ТемаА", "ТемаБ"):
+            raise dossier_incremental.Refused(
+                "independent claim audit was not accepted (supported)",
+                detail=telemetry.Detail.AUDIT_SUPPORT_REJECTED,
+            )
+        nd._terminate(15, None)
+
+    monkeypatch.setattr(dossier_incremental, "append", fail_then_sigterm)
+
+    # 1-й прерванный прогон: ТемаА и ТемаБ завершили отказы -> count=1, ТемаВ прервана -> не записана
+    with pytest.raises(SystemExit) as ei1:
+        nd.run_all([g], CFG, full=False, dry=False)
+    assert ei1.value.code == 143
+    gk = graphs.quarantine_graph_key(g)
+    tk_a = graphs.quarantine_topic_key(gk, "ТемаА")
+    tk_b = graphs.quarantine_topic_key(gk, "ТемаБ")
+    tk_v = graphs.quarantine_topic_key(gk, "ТемаВ")
+    q1 = graphs.read_dossier_quarantine(data_root, now=now_box["t"])
+    assert q1[tk_a]["count"] == 1 and q1[tk_b]["count"] == 1 and tk_v not in q1
+
+    # 2-й прерванный прогон: ТемаА и ТемаБ достигают count=2 (карантин), ТемаВ всё ещё не в карантине
+    with pytest.raises(SystemExit) as ei2:
+        nd.run_all([g], CFG, full=False, dry=False)
+    assert ei2.value.code == 143
+    q2 = graphs.read_dossier_quarantine(data_root, now=now_box["t"])
+    assert q2[tk_a]["count"] == 2 and q2[tk_b]["count"] == 2 and tk_v not in q2
+    assert graphs.active_dossier_quarantine_count(data_root, g, now=now_box["t"]) == 2
+
+    # Не-SIGTERM исключения (SystemExit(1), RuntimeError) НЕ пишут failures
+    g_crash = _make_graph(tmp_path / "CrashVault", theme="ТемаКрах", with_dossier=True)
+    # Добавим вторую тему, на которой упадёт краш
+    (g_crash / "Ядра" / "ТемаКрах2.md").write_text("# ТемаКрах2\n", encoding="utf-8")
+    for m in ("2026-08-01_1000", "2026-08-02_1000"):
+        p = g_crash / "Встречи" / f"{m}.md"
+        p.write_text(p.read_text(encoding="utf-8") + "[[Ядра/ТемаКрах2]]\n", encoding="utf-8")
+    d2 = dossier.with_composition(
+        dossier.render(
+            "ТемаКрах2", GOOD_BODY, ["2026-08-01_1000", "ТемаКрах2"],
+            {"ТемаКрах2": {"kind": "Ядра"}, "2026-08-01_1000": {"kind": "Встречи"}},
+            "old-fp", "2026-08-02", "",
+        ),
+        ["2026-08-01_1000"],
+    )
+    (g_crash / CHAROITE.dossier_dir / "ТемаКрах2.md").write_text(d2, encoding="utf-8")
+
+    for crash_exc in (SystemExit(1), KeyboardInterrupt("unexpected interrupt")):
+        def _fail_then_crash(theme, *a, _exc=crash_exc, **k):
+            if theme == "ТемаКрах":
+                raise dossier_incremental.Refused(
+                    "independent claim audit was not accepted (supported)",
+                    detail=telemetry.Detail.AUDIT_SUPPORT_REJECTED,
+                )
+            raise _exc
+
+        monkeypatch.setattr(dossier_incremental, "append", _fail_then_crash)
+        with pytest.raises(type(crash_exc)):
+            nd.run_all([g_crash], CFG, full=False, dry=False)
+        gk_c = graphs.quarantine_graph_key(g_crash)
+        tk_c = graphs.quarantine_topic_key(gk_c, "ТемаКрах")
+        assert tk_c not in graphs.read_dossier_quarantine(data_root, now=now_box["t"])
+
+
+@pytest.mark.parametrize("completed_attempts,expected_saved", [(39, False), (40, True)])
+def test_sigterm_respects_incremental_attempts_denominator_and_mass_refusal_gate(
+    tmp_path, monkeypatch, isolated_env, completed_attempts, expected_saved,
+):
+    """№1304: точные границы знаменателя is_mass_refusal при SIGTERM: 39/3 блокирует, 40/3 сохраняет."""
+    data_root, nd, _mb, now_box = isolated_env
+    g = tmp_path / f"DenomVault_{completed_attempts}"
+    for d in ("Ядра", "Встречи", CHAROITE.dossier_dir):
+        (g / d).mkdir(parents=True, exist_ok=True)
+    (g / "Встречи" / "2026-08-01_1000.md").write_text("# В1\n", encoding="utf-8")
+    (g / "Встречи" / "2026-08-02_1000.md").write_text("# В2\n", encoding="utf-8")
+
+    # completed_attempts тем (N-4 успехов + 3 не-карантинных TimeoutError + 1 карантинный отказ)
+    # и SIGTERM на следующей теме:
+    # - 39/3 -> max(3, 39 // 10) == 3 -> is_mass_refusal(39, 3) == True (запись заблокирована)
+    # - 40/3 -> max(3, 40 // 10) == 4 -> is_mass_refusal(40, 3) == False (запись сохранена)
+    total_topics = completed_attempts + 1
+    for idx in range(total_topics):
+        t = f"Т{idx + 1:02d}"
+        (g / "Ядра" / f"{t}.md").write_text(f"# {t}\n", encoding="utf-8")
+        for m in ("2026-08-01_1000", "2026-08-02_1000"):
+            p = g / "Встречи" / f"{m}.md"
+            p.write_text(p.read_text(encoding="utf-8") + f"[[Ядра/{t}]]\n", encoding="utf-8")
+        dtext = dossier.with_composition(
+            dossier.render(
+                t, GOOD_BODY, ["2026-08-01_1000", t],
+                {t: {"kind": "Ядра"}, "2026-08-01_1000": {"kind": "Встречи"}},
+                "old-fp", f"2026-07-{(idx % 28) + 1:02d}", "",
+            ),
+            ["2026-08-01_1000"],
+        )
+        (g / CHAROITE.dossier_dir / f"{t}.md").write_text(dtext, encoding="utf-8")
+
+    monkeypatch.setattr(dossier_incremental, "source_relevance", lambda *a, **k: True)
+    ok_count = completed_attempts - 4
+    step = {"n": 0}
+    quarantined_theme = {"name": ""}
+
+    def drive_then_sigterm(theme, *a, **k):
+        step["n"] += 1
+        if step["n"] <= ok_count:
+            return GOOD_BODY
+        if step["n"] <= ok_count + 3:
+            raise TimeoutError("transient timeout")
+        if step["n"] == completed_attempts:
+            quarantined_theme["name"] = theme
+            raise dossier_incremental.Refused(
+                "independent claim audit was not accepted (supported)",
+                detail=telemetry.Detail.AUDIT_SUPPORT_REJECTED,
+            )
+        nd._terminate(15, None)
+
+    monkeypatch.setattr(dossier_incremental, "append", drive_then_sigterm)
+    with pytest.raises(SystemExit) as ei:
+        nd.run_all([g], CFG, full=False, dry=False)
+    assert ei.value.code == 143
+    gk = graphs.quarantine_graph_key(g)
+    tk_q = graphs.quarantine_topic_key(gk, quarantined_theme["name"])
+    saved = graphs.read_dossier_quarantine(data_root, now=now_box["t"])
+    assert (tk_q in saved) is expected_saved
+    if expected_saved:
+        assert saved[tk_q]["count"] == 1
+
+
+def test_nightly_large_oversized_topic_rebuilds_once_and_holds_next_night(tmp_path, monkeypatch, isolated_env):
+    """№1303 сквозной тест nightly_dossier.run(): ядро 24 КБ + встреча 36 КБ + 13 встреч 6 КБ -> 1 rebuild, далее hold."""
+    _data_root, nd, _mb, _now_box = isolated_env
+    g = tmp_path / "LargeTopicVault"
+    theme = "КрупныйКонтур"
+    for d in ("Ядра", "Встречи", CHAROITE.dossier_dir):
+        (g / d).mkdir(parents=True, exist_ok=True)
+    (g / "Ядра" / f"{theme}.md").write_text(f"# {theme}\n" + ("описание контура " * 1400), encoding="utf-8")
+    huge_meeting = "подробный текст стенограммы " * 1400  # ~39 КБ > PROMPT_CHARS
+    normal_meeting = "заметки по встрече " * 310  # ~6 КБ
+    (g / "Встречи" / "2026-08-19_1000.md").write_text(
+        f"# Встреча 19\n[[Ядра/{theme}]]\n{huge_meeting}\n", encoding="utf-8")
+    for day in range(6, 19):
+        (g / "Встречи" / f"2026-08-{day:02d}_1000.md").write_text(
+            f"# Встреча {day}\n[[Ядра/{theme}]]\n{normal_meeting}\n", encoding="utf-8")
+    # Имитируем испорченное досье с пустым составом (после бага break+full)
+    stale = dossier.with_composition(
+        dossier.render(theme, GOOD_BODY, [theme], {theme: {"kind": "Ядра"}}, "old-fp", "2026-08-01", ""),
+        [],
+    )
+    dpath = g / CHAROITE.dossier_dir / f"{theme}.md"
+    dpath.write_text(stale, encoding="utf-8")
+
+    gen_calls = {"n": 0}
+
+    def fake_gen(*a, **k):
+        gen_calls["n"] += 1
+        return GOOD_BODY
+
+    monkeypatch.setattr(nd, "generate", fake_gen)
+    r1 = nd.run(g, CFG, full=False, dry=False, limit=None)
+    assert r1["собрано"] == 1 and r1["отказы"] == 0 and gen_calls["n"] == 1
+    comp1 = dossier.composition(dpath.read_text(encoding="utf-8"), schema=CHAROITE)
+    assert comp1 is not None and len(comp1) >= 3 and "2026-08-18_1000" in comp1 and "2026-08-19_1000" not in comp1
+
+    before_bytes = dpath.read_bytes()
+    r2 = nd.run(g, CFG, full=False, dry=False, limit=None)
+    assert r2["собрано"] == 0 and r2["пропущено"] == 1 and r2["отказы"] == 0 and gen_calls["n"] == 1
+    assert dpath.read_bytes() == before_bytes
+
+
+def test_record_plan_rebuild_no_coverage_names_gone_meetings(tmp_path, monkeypatch, capsys, isolated_env):
+    """№1303: при gone + rebuild_no_coverage отчёт hold обязан называть ушедшие встречи."""
+    _data_root, nd, _mb, _now_box = isolated_env
+    g = _make_graph(tmp_path / "GoneNoCov", theme="УшедшаяТема", with_dossier=True)
+    dpath = g / CHAROITE.dossier_dir / "УшедшаяТема.md"
+    gone_name = "2026-07-01_0900"
+    dpath.write_text(
+        dossier.with_composition(dpath.read_text(encoding="utf-8"), ["2026-08-01_1000", gone_name]),
+        encoding="utf-8",
+    )
+    core_meta = {"kind": "Ядра", "text": (g / "Ядра" / "УшедшаяТема.md").read_text(encoding="utf-8")}
+    core_only = f"### [[УшедшаяТема]] (Ядра)\n{dossier.source_text(core_meta)}\n"
+    monkeypatch.setattr(dossier, "PROMPT_CHARS", len(core_only))
+
+    before = dpath.read_bytes()
+    r = nd.run(g, CFG, full=False, dry=False, limit=None)
+    out = capsys.readouterr().out
+    assert r["собрано"] == 0 and r["пропущено"] == 1 and r["отказы"] == 0
+    assert dpath.read_bytes() == before
+    assert "пересборка не вместит ни одной встречи в бюджет" in out
+    assert gone_name in out
+
+
 
 
