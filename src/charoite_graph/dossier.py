@@ -503,7 +503,7 @@ def _prompt_block(name: str, meta: dict, *, schema: GraphSchema | None = None) -
     """Один блок источника в промпте rebuild: встречи идут целиком (чтобы в `состав:`
     никогда не штамповался обрезанный источник, PR #909), а ядро и прочие узлы
     ограничиваются `SRC_CHARS`, чтобы крупное ядро не вытесняло встречи (№1303)."""
-    full = True if schema is None else schema.is_meeting_folder(meta.get("kind", ""))
+    full = schema is None or schema.is_meeting_folder(meta.get("kind", ""))
     return f"### [[{name}]] ({meta['kind']})\n{source_text(meta, full=full)}\n"
 
 

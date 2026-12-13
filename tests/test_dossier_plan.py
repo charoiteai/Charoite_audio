@@ -544,3 +544,8 @@ def test_zero_meeting_rebuild_is_held_for_existing_dossier(world, monkeypatch):
     assert _plan(dossier.with_revision(big, "2026-07-23"), members, snap) == dossier.Plan("hold", "grown", (NEW,))
     no_meetings_text = dossier.with_composition(_dossier(snap, [THEME, "Пётр"]), [])
     assert _plan(no_meetings_text, [THEME, "Пётр"], snap, force=True) == dossier.Plan("rebuild", "forced")
+
+    # Без schema prompt_members сохраняет полнотекстовый контракт (full=True), не режет по SRC_CHARS
+    long_files = {"LongMeeting": {"kind": "Встречи", "text": "x" * (dossier.SRC_CHARS + 200)}}
+    monkeypatch.setattr(dossier, "PROMPT_CHARS", dossier.SRC_CHARS + 100)
+    assert dossier.prompt_members(["LongMeeting"], long_files) == []
