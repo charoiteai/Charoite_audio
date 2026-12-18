@@ -1116,7 +1116,7 @@ ADD_CHARS = 1_300                  # замер пилота 30.10: стольк
 Action = Literal["skip", "add", "rebuild", "hold"]
 Reason = Literal["new", "forced", "unreadable", "unparsed", "no_composition", "gone", "same",
                  "labeled", "grown", "damaged", "appendable",
-                 "rebuild_no_coverage", "rebuild_stalled"]
+                 "rebuild_no_coverage", "rebuild_loss", "rebuild_stalled"]
 
 
 @dataclass(frozen=True)
@@ -1220,8 +1220,9 @@ def plan(loaded: DossierLoad, members: list[str], snap: GraphSnapshot, *, schema
       повреждённого файла (UTF-8 с заменой) — rebuild, с ревизией hold: дописка
       вернула бы в тело знаки замены (out1 Haiku C1). «Правки автора» на rebuild
       держит ночь (`preserve_manual`), её разбор заголовка — №856, до вызова `plan`.
-    - при существующем досье пересборка не допускается, если при наличии встреч в
+    - ночная пересборка существующего досье не допускается, если при наличии встреч в
       кластере в бюджет промпта не попадает ни одна встреча (`rebuild_no_coverage`),
+      если ночью в промпт не вошла ранее учтённая встреча этой темы (`rebuild_loss`),
       а при `grown` — если пересборка не добавит ни одной новой встречи сверх
       текущего `состав:` (`rebuild_stalled`, №1303).
     """
@@ -1251,9 +1252,14 @@ def plan(loaded: DossierLoad, members: list[str], snap: GraphSnapshot, *, schema
     def _rebuild_or_hold(reason: Reason, *, require_progress: bool = False) -> Plan:
         if held:
             return Plan("hold", reason, tuple(new), tuple(gone))
+        if force:
+            return Plan("rebuild", reason, tuple(new), tuple(gone))
         covered = _rebuild_meetings(members, snap, schema=schema)
         if cluster_meetings and not covered:
             return Plan("hold", "rebuild_no_coverage", tuple(new), tuple(gone))
+        retained = {_canon(name, snap) for name in composed} & cluster_meetings
+        if not retained <= covered:
+            return Plan("hold", "rebuild_loss", tuple(new), tuple(gone))
         if require_progress and not (covered & set(new)):
             return Plan("hold", "rebuild_stalled", tuple(new), tuple(gone))
         return Plan("rebuild", reason, tuple(new), tuple(gone))

@@ -427,6 +427,9 @@ def _record_plan(g: _GraphRun, theme: str, loaded: dossier.DossierLoad,
         if decision.reason == "rebuild_no_coverage":
             print(f"  ⏸ {g.graph.name} · {theme}: пересборка не вместит ни одной встречи в бюджет; "
                   f"ушли {list(decision.gone)} — не трогаю")
+        elif decision.reason == "rebuild_loss":
+            print(f"  {g.graph.name} · {theme} — в промпт не помещаются ранее учтённые встречи. "
+                  f"Сохраняю досье. Ушли {list(decision.gone)}")
         elif decision.reason == "rebuild_stalled":
             print(f"  ⏸ {g.graph.name} · {theme}: пересборка не добавит новых встреч сверх состава (отложено {len(decision.new)}) — не трогаю")
         else:
@@ -995,7 +998,8 @@ def _drive(queue: list[Candidate], c: dict, *, full: bool, dry: bool,
                 c_telemetry.complete_topic(attempted=gen_s is not None or g.отказы > refused,
                                            committed=g.built - before, refused=g.отказы - refused)
         finally:
-            if gen_s is not None or g.отказы > refused:   # нечитаемое досье — отказ без модели
+            # A signal can interrupt reporting after the dossier has already been written.
+            if gen_s is not None or g.отказы > refused or g.built > before:
                 attempts += 1
                 if on_attempt is not None:
                     on_attempt()

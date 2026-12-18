@@ -491,17 +491,19 @@ def test_large_core_and_oversized_meeting_do_not_starve_or_loop_rebuild(tmp_path
     p_rej = _plan(rebuilt_rej, members, snap)
     assert p_rej.action == "hold" and p_rej.reason == "rebuild_stalled"
 
-    # 3. Пришла новая вмещающаяся встреча 2026-08-20_1000: covered & set(new) непусто -> rebuild(grown) 1 раз
+    # Новая встреча помещается за счёт уже учтённой. Ночью сохраняем досье.
     (g / "Встречи" / "2026-08-20_1000.md").write_text(
         f"# Встреча 20\n[[Ядра/{THEME}]]\n{normal_meeting}\n", encoding="utf-8")
     snap3 = dossier.scan_snapshot(g, schema=CHAROITE)
     members3 = dossier.clusters(snap3.files, snap3.backlinks, schema=CHAROITE)[THEME]
     p3 = _plan(rebuilt, members3, snap3)
-    assert p3.action == "rebuild" and p3.reason == "grown" and "2026-08-20_1000" in p3.new
+    assert p3.action == "hold" and p3.reason == "rebuild_loss" and "2026-08-20_1000" in p3.new
+    assert _plan(rebuilt, members3, snap3, force=True) == dossier.Plan("rebuild", "forced", p3.new)
 
     supplied3 = dossier.prompt_members(members3, snap3.files, schema=CHAROITE)
     supplied3_meetings = [n for n in supplied3 if CHAROITE.is_meeting_folder(snap3.files[n]["kind"])]
     assert "2026-08-20_1000" in supplied3_meetings
+    assert set(supplied_meetings) - set(supplied3_meetings)
     rebuilt3 = dossier.with_composition(_dossier(snap3, supplied3), supplied3_meetings)
     p4 = _plan(rebuilt3, members3, snap3)
     assert p4.action == "hold" and p4.reason == "rebuild_stalled"
@@ -518,6 +520,24 @@ def test_large_core_and_oversized_meeting_do_not_starve_or_loop_rebuild(tmp_path
     members_h = dossier.clusters(snap_h.files, snap_h.backlinks, schema=CHAROITE)[THEME]
     existing_h = dossier.with_composition(_dossier(snap_h, [THEME]), ["2026-08-01_1000"])
     assert _plan(existing_h, members_h, snap_h).reason == "rebuild_no_coverage"
+
+
+@pytest.mark.parametrize("on_disk", [False, True])
+def test_night_rebuild_checks_live_composition_after_redirect(world, monkeypatch, on_disk):
+    snap, built, _ = world
+    members = [THEME, NEW, OLD]
+    previous = "2026-01-01_0100"
+    gone = "2026-01-02_0100"
+    snap.redirects[previous] = OLD
+    text = dossier.with_composition(_dossier(snap, built), [previous, gone])
+    budget = sum(len(dossier._prompt_block(n, snap.files[n], schema=CHAROITE)) for n in members[:2])
+    monkeypatch.setattr(dossier, "PROMPT_CHARS", budget)
+    assert dossier.prompt_members(members, snap.files, schema=CHAROITE) == members[:2]
+    assert _plan(text, members, snap, on_disk=on_disk) == dossier.Plan("hold", "rebuild_loss", (NEW,), (gone,))
+    assert _plan(text, members, snap, on_disk=on_disk, force=True) == dossier.Plan("rebuild", "gone", (NEW,), (gone,))
+    # A meeting that has left the topic must not block removal from the dossier.
+    monkeypatch.setattr(dossier, "PROMPT_CHARS", 100_000)
+    assert _plan(text, members, snap, on_disk=on_disk) == dossier.Plan("rebuild", "gone", (NEW,), (gone,))
 
 
 def test_zero_meeting_rebuild_is_held_for_existing_dossier(world, monkeypatch):
@@ -538,6 +558,10 @@ def test_zero_meeting_rebuild_is_held_for_existing_dossier(world, monkeypatch):
     gone_text = dossier.with_composition(_dossier(snap, built), [OLD, "2026-07-01_0900"])
     gone_p = _plan(gone_text, members, snap)
     assert gone_p.action == "hold" and gone_p.reason == "rebuild_no_coverage"
+
+    assert _plan(gone_text, members, snap, force=True) == dossier.Plan("rebuild", "gone", (NEW,), ("2026-07-01_0900",))
+    assert _plan(labeled, members, snap, force=True) == dossier.Plan("rebuild", "labeled", (NEW,))
+    assert _plan(dossier.with_revision(gone_text, "2026-07-23"), members, snap, force=True).action == "hold"
 
     # Явный --full (force=True) сохраняет контракт PR #909; ревизия сохраняет приоритет hold(grown)
     assert _plan(text, built, snap, force=True) == dossier.Plan("rebuild", "forced")

@@ -998,9 +998,11 @@ def test_sigterm_commits_completed_quarantine_failures_and_tracks_attempts(tmp_p
         assert tk_c not in graphs.read_dossier_quarantine(data_root, now=now_box["t"])
 
 
-@pytest.mark.parametrize("completed_attempts,expected_saved", [(39, False), (40, True)])
+@pytest.mark.parametrize("completed_attempts,expected_saved,after_write", [
+    (39, False, False), (40, True, False), (39, True, True),
+])
 def test_sigterm_respects_incremental_attempts_denominator_and_mass_refusal_gate(
-    tmp_path, monkeypatch, isolated_env, completed_attempts, expected_saved,
+    tmp_path, monkeypatch, isolated_env, completed_attempts, expected_saved, after_write,
 ):
     """№1304: точные границы знаменателя is_mass_refusal при SIGTERM: 39/3 блокирует, 40/3 сохраняет."""
     data_root, nd, _mb, now_box = isolated_env
@@ -1048,8 +1050,16 @@ def test_sigterm_respects_incremental_attempts_denominator_and_mass_refusal_gate
                 "independent claim audit was not accepted (supported)",
                 detail=telemetry.Detail.AUDIT_SUPPORT_REJECTED,
             )
+        if after_write:
+            return GOOD_BODY
         nd._terminate(15, None)
 
+    if after_write:
+        def interrupt_success(message, *args, **kwargs):
+            if step["n"] == total_topics and "✓" in message:
+                nd._terminate(15, None)
+
+        monkeypatch.setattr(nd, "print", interrupt_success, raising=False)
     monkeypatch.setattr(dossier_incremental, "append", drive_then_sigterm)
     with pytest.raises(SystemExit) as ei:
         nd.run_all([g], CFG, full=False, dry=False)
@@ -1126,5 +1136,22 @@ def test_record_plan_rebuild_no_coverage_names_gone_meetings(tmp_path, monkeypat
     assert gone_name in out
 
 
-
-
+def test_night_keeps_dossier_when_new_meeting_displaces_old(tmp_path, monkeypatch, capsys, isolated_env):
+    _, nd, _, _ = isolated_env
+    theme = "Контур"
+    graph = _make_graph(tmp_path / "Partial", theme=theme)
+    path = graph / CHAROITE.dossier_dir / f"{theme}.md"
+    old, new, gone = "2026-08-01_1000", "2026-08-02_1000", "2026-07-01_0900"
+    path.write_text(dossier.with_composition(path.read_text(encoding="utf-8"), [old, gone]), encoding="utf-8")
+    before = path.read_bytes()
+    (graph / "Встречи" / f"{new}.md").write_text(f"[[Ядра/{theme}]]\n", encoding="utf-8")
+    snap = dossier.scan_snapshot(graph, schema=CHAROITE)
+    members = dossier.clusters(snap.files, snap.backlinks, schema=CHAROITE)[theme]
+    budget = sum(len(dossier._prompt_block(n, snap.files[n], schema=CHAROITE)) for n in (theme, new))
+    monkeypatch.setattr(dossier, "PROMPT_CHARS", budget)
+    assert dossier.prompt_members(members, snap.files, schema=CHAROITE) == [theme, new]
+    result = nd.run(graph, CFG, full=False, dry=False, limit=None)
+    assert result["собрано"] == 0 and result["пропущено"] == 1 and result["отказы"] == 0
+    assert path.read_bytes() == before
+    output = capsys.readouterr().out
+    assert "не помещаются ранее учтённые встречи" in output and gone in output
