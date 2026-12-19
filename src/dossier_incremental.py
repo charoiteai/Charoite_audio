@@ -1514,13 +1514,14 @@ def _audit_batch_prompt(theme: str, loaded: dossier.DossierLoad, claims: list[di
     }, ensure_ascii=False)
 
 
-def _audit_batch_config(c: dict, prompt: str, count: int) -> dict:
-    longest_system = max(len(SUPPORT_BATCH_AUDIT_SYSTEM), len(TOPIC_BATCH_AUDIT_SYSTEM))
-    predict = min(AUDIT_PREDICT * max(1, min(count, 2)), MAIN_JUDGE_LARGE_PREDICT)
-    return _stage_config(c, longest_system, prompt, predict, strict_cap=True)
-
-
+# Singletons use audit_claim. All larger batches reserve two claim windows, capped at the large judge limit.
+BATCH_SUPPORT_PREDICT = min(2 * AUDIT_PREDICT, MAIN_JUDGE_LARGE_PREDICT)
 MAX_AUDIT_BATCH_CLAIMS = 8
+
+
+def _audit_batch_config(c: dict, prompt: str) -> dict:
+    longest_system = max(len(SUPPORT_BATCH_AUDIT_SYSTEM), len(TOPIC_BATCH_AUDIT_SYSTEM))
+    return _stage_config(c, longest_system, prompt, BATCH_SUPPORT_PREDICT, strict_cap=True)
 
 
 def _audit_claims_batch_chunk(theme: str, loaded: dossier.DossierLoad, claims: list[dict], c: dict, *,
@@ -1528,11 +1529,10 @@ def _audit_claims_batch_chunk(theme: str, loaded: dossier.DossierLoad, claims: l
     if not isinstance(quote_context, str) or not quote_context.strip():
         raise Refused("complete source context is required for claim audits")
     chunk_prompt = prompt if prompt is not None else _audit_batch_prompt(theme, loaded, claims, quote_context)
-    audit_config = _audit_batch_config(c, chunk_prompt, len(claims))
-    support_predict = min(AUDIT_PREDICT * max(1, min(len(claims), 2)), MAIN_JUDGE_LARGE_PREDICT)
+    audit_config = _audit_batch_config(c, chunk_prompt)
     topic_predict = min(350 * len(claims), AUDIT_PREDICT)
     for field, system, think, num_predict, st, fail_detail in (
-            ("supported", SUPPORT_BATCH_AUDIT_SYSTEM, True, support_predict,
+            ("supported", SUPPORT_BATCH_AUDIT_SYSTEM, True, BATCH_SUPPORT_PREDICT,
              telemetry.Stage.AUDIT_SUPPORT, telemetry.Detail.AUDIT_SUPPORT_REJECTED),
             ("relevant", TOPIC_BATCH_AUDIT_SYSTEM, False, topic_predict,
              telemetry.Stage.AUDIT_TOPIC, telemetry.Detail.AUDIT_TOPIC_REJECTED)):
@@ -1591,11 +1591,6 @@ def _audit_claims_batch_chunk(theme: str, loaded: dossier.DossierLoad, claims: l
 def audit_claims_batch(theme: str, loaded: dossier.DossierLoad, claims: list[dict], c: dict, *,
                        quote_context: str) -> None:
     """Verify all claims from one source in bounded batches (<= MAX_AUDIT_BATCH_CLAIMS) without relaxing strictness."""
-    if not claims:
-        return
-    if len(claims) == 1:
-        audit_claim(theme, loaded, claims[0], c, quote_context=quote_context)
-        return
     for start in range(0, len(claims), MAX_AUDIT_BATCH_CLAIMS):
         chunk = claims[start:start + MAX_AUDIT_BATCH_CLAIMS]
         if len(chunk) == 1:
@@ -1797,16 +1792,10 @@ def semantic_check(theme: str, loaded: dossier.DossierLoad, names: list[str],
     planned_chunks: list[tuple[list[dict], str, str | None]] = []
     if use_batch:
         by_src: dict[str, tuple[list[dict], str]] = {}
-        grouped: list[tuple[list[dict], str]] = []
         for claim, source_context in audits:
-            src_name = claim["source"]
-            if src_name not in by_src:
-                entry = ([claim], source_context)
-                by_src[src_name] = entry
-                grouped.append(entry)
-            else:
-                by_src[src_name][0].append(claim)
-        for grp, src in grouped:
+            group, _ = by_src.setdefault(claim["source"], ([], source_context))
+            group.append(claim)
+        for grp, src in by_src.values():
             for start in range(0, len(grp), MAX_AUDIT_BATCH_CLAIMS):
                 chunk = grp[start:start + MAX_AUDIT_BATCH_CLAIMS]
                 prompt = _audit_batch_prompt(theme, loaded, chunk, src) if len(chunk) > 1 else None
@@ -1817,7 +1806,7 @@ def semantic_check(theme: str, loaded: dossier.DossierLoad, names: list[str],
     if audits:
         if use_batch:
             windows = [
-                _audit_batch_config(c, prompt, len(chunk))["llm"]["num_ctx"]
+                _audit_batch_config(c, prompt)["llm"]["num_ctx"]
                 if prompt is not None
                 else _audit_config(c, _audit_prompt(theme, loaded, chunk[0], src))["llm"]["num_ctx"]
                 for chunk, src, prompt in planned_chunks
@@ -1828,7 +1817,7 @@ def semantic_check(theme: str, loaded: dossier.DossierLoad, names: list[str],
         audit_c = {**c, "llm": {**(c.get("llm") or {}), "num_ctx": max(windows)}}
     if use_batch:
         for chunk, source_context, prompt in planned_chunks:
-            if len(chunk) > 1:
+            if prompt is not None:
                 _audit_claims_batch_chunk(theme, loaded, chunk, audit_c, quote_context=source_context, prompt=prompt)
             else:
                 audit_claim(theme, loaded, chunk[0], audit_c, quote_context=source_context)

@@ -101,17 +101,23 @@ def test_audit_claims_batch_uses_two_calls_for_multiple_claims(monkeypatch):
     calls: list[tuple[bool, int]] = []
 
     def fake_complete(prompt, cfg, *, system, num_predict=1800, think=False, output_schema=None, **kw):
+        assert cfg["llm"]["num_ctx"] >= num_predict
+        assert "Решили X" in prompt
         calls.append((think, num_predict))
         field = "supported" if think else "relevant"
+        schema = output_schema["properties"]["items"]
+        assert schema["minItems"] == schema["maxItems"] == len(claims)
+        item_schema = schema["items"]
+        assert item_schema["properties"]["idx"] == {"type": "integer", "minimum": 0, "maximum": 2}
+        assert set(item_schema["required"]) == {"idx", "verdict", field, "reason"}
+        assert not output_schema["additionalProperties"] and not item_schema["additionalProperties"]
         items = [{"idx": i, "verdict": "accept", field: True, "reason": f"ok {i}"} for i in range(len(claims))]
-        return json.dumps({"items": items})
+        return "```json\n" + json.dumps({"items": items}) + "\n```"
 
     monkeypatch.setattr(inc, "local_complete", fake_complete)
     inc.audit_claims_batch("Альфа", loaded, claims, LOCAL_CFG, quote_context="Решили X\nРешили Y\nРешили Z")
 
-    assert len(calls) == 2
-    assert calls[0][0] is True
-    assert calls[1][0] is False
+    assert calls == [(True, 6144), (False, 1050)]
 
 
 def test_audit_claims_batch_rejects_any_failed_or_missing_claim(monkeypatch):
@@ -167,7 +173,7 @@ def test_partial_append_result_preserves_prior_fingerprint():
     assert dossier.read_fingerprint(dossier.DossierLoad("ok", partial_text)) == "fp1"
 
     full_text = nd._append_result(
-        loaded, loaded.parsed.body, ["2026-09-02_шаг1"], [], _FakeGraphRun(), "fp_full_new", partial=False,
+        loaded, loaded.parsed.body, ["2026-09-02_шаг1"], [], _FakeGraphRun(), "fp_full_new",
     )
     assert dossier.read_fingerprint(dossier.DossierLoad("ok", full_text)) == "fp_full_new"
 
@@ -231,8 +237,12 @@ def test_audit_claims_batch_chunks_above_cap(monkeypatch):
 
 
 def test_budget_remaining_caps_transport_timeout_and_stops_on_zero():
+    with inc.budget_guard(None, remaining_s=lambda: None):
+        assert inc._remaining_budget_s() is None
+    with inc.budget_guard(None, remaining_s=lambda: 5.0):
+        assert inc._remaining_budget_s() == 5.0
     with inc.budget_guard(None, remaining_s=lambda: 0.0):
-        with pytest.raises(inc.BudgetExhausted):
+        with pytest.raises(inc.BudgetExhausted, match="бюджет времени"):
             inc._remaining_budget_s()
     # Remaining budget below minimum call floor (5s) must stop instead of stretching timeout to 5s
     with inc.budget_guard(None, remaining_s=lambda: 0.2):
@@ -290,3 +300,110 @@ def test_budget_caps_both_transport_timeouts_and_stops_stream(monkeypatch):
         with pytest.raises(inc.BudgetExhausted, match="expired"):
             inc.local_complete("prompt", LOCAL_CFG, system="test")
     assert calls == [(10.0, 12.5)]
+
+
+@pytest.mark.parametrize("bad", [
+    None, [], [None, None], [{"idx": 0}, {"idx": 1}],
+    {"idx": -1}, {"idx": 2}, {"idx": False}, {"reason": None},
+    {"reason": "  "}, {"verdict": "uncertain"}, {"supported": 1}, {"extra": True},
+])
+def test_batch_refuses_incomplete_or_ambiguous_evidence(monkeypatch, bad):
+    claims = [{"text": s, "quote": s, "source": "m"} for s in ("first", "second")]
+    good = {"idx": 0, "verdict": "accept", "supported": True, "reason": "exact"}
+    items = [{**good, **bad}, {**good, "idx": 1}] if isinstance(bad, dict) else bad
+    monkeypatch.setattr(inc, "local_complete", lambda *a, **kw: json.dumps({"items": items}))
+    with pytest.raises(inc.Refused) as stopped:
+        inc.audit_claims_batch("Topic", _old_dossier(), claims, LOCAL_CFG, quote_context="first second")
+    assert stopped.value.detail == telemetry.Detail.AUDIT_SUPPORT_REJECTED
+    assert "first" in stopped.value.rejected_claims
+
+
+def test_batch_maps_rejections_by_index_and_keeps_the_first_reason(monkeypatch):
+    claims = [{"text": s, "quote": s, "source": "m"} for s in ("first", "second")]
+
+    def judge(prompt, cfg, *, think, **kwargs):
+        field = "supported" if think else "relevant"
+        return json.dumps({"items": [
+            {"idx": idx, "verdict": "accept", field: think, "reason": note}
+            for idx, note in [(1, "unrelated"), (0, "off topic")]
+        ]})
+
+    monkeypatch.setattr(inc, "local_complete", judge)
+    with pytest.raises(inc.Refused) as stopped:
+        inc.audit_claims_batch("Topic", _old_dossier(), claims, LOCAL_CFG, quote_context="first second")
+    assert stopped.value.detail == telemetry.Detail.AUDIT_TOPIC_REJECTED
+    assert stopped.value.rejected_claims == ("second", "first")
+    assert stopped.value.validator_note == "unrelated"
+    assert stopped.value.rejected_claim_notes == (("second", "unrelated"), ("first", "off topic"))
+
+
+def test_batch_empty_and_singleton_tails_do_not_start_a_second_batch(monkeypatch):
+    calls = []
+    monkeypatch.setattr(inc, "audit_claim", lambda t, d, row, *a, **k: calls.append(row["text"]))
+    monkeypatch.setattr(inc, "_audit_claims_batch_chunk", lambda t, d, rows, *a, **k: calls.append(len(rows)))
+    for count in (0, 1, 9):
+        claims = [{"text": str(i)} for i in range(count)]
+        inc.audit_claims_batch("Topic", _old_dossier(), claims, LOCAL_CFG, quote_context="text")
+    assert calls == ["0", 8, "8"]
+
+
+def test_semantic_audit_groups_by_source_and_pins_one_window(monkeypatch):
+    loaded = _old_dossier()
+    files = {"alpha": {"text": "first source"}, "beta": {"text": "second source"}}
+    claims = [
+        {"source": source, "quote": text, "text": text}
+        for source, text in (("alpha", "one"), ("beta", "two"), ("alpha", "three"))
+    ]
+    initial = dict(verdict="accept", conserved=True, supported=True, corrections_valid=True, reason="ok", claims=[])
+    monkeypatch.setattr(inc, "local_complete", lambda *a, **k: json.dumps(initial))
+    monkeypatch.setattr(inc, "_resolve_judge_claims", lambda *a, **kw: claims)
+    monkeypatch.setattr(inc, "_check_claims", lambda *a, **kw: None)
+    monkeypatch.setattr(inc, "_audit_batch_config", lambda *a: {"llm": {"num_ctx": 16384}})
+    monkeypatch.setattr(inc, "_audit_config", lambda *a: {"llm": {"num_ctx": 8192}})
+    seen = []
+
+    def batch(theme, old, rows, cfg, *, quote_context, prompt):
+        payload = json.loads(prompt)
+        assert payload["source_context"] == quote_context
+        assert [r["source_quotation"] for r in payload["claims"]] == ["one", "three"]
+        seen.append(([r["text"] for r in rows], quote_context, cfg["llm"]["num_ctx"]))
+
+    def single(theme, old, row, cfg, *, quote_context):
+        seen.append(([row["text"]], quote_context, cfg["llm"]["num_ctx"]))
+
+    monkeypatch.setattr(inc, "_audit_claims_batch_chunk", batch)
+    monkeypatch.setattr(inc, "audit_claim", single)
+    args = ("Topic", loaded, list(files), files, LOCAL_CFG, loaded.parsed.body, [])
+    with inc.batch_audit_mode():
+        inc.semantic_check(*args)
+        assert seen == [(["one", "three"], "first source", 16384), (["two"], "second source", 16384)]
+        seen.clear()
+        inc.semantic_check(*args, batch_audit=False)
+        assert seen == [(["one"], "first source", 8192), (["two"], "second source", 8192),
+                        (["three"], "first source", 8192)]
+
+
+@pytest.mark.parametrize("override", [None, False, True])
+def test_validation_forwards_explicit_audit_mode_only(monkeypatch, override):
+    seen = []
+    monkeypatch.setattr(inc, "deterministic_check", lambda *a: None)
+    monkeypatch.setattr(inc, "semantic_check", lambda *a, **kw: seen.append(kw))
+    monkeypatch.setattr(inc, "local_complete", lambda *a, **kw: '{"additions": [], "corrections": []}')
+    monkeypatch.setattr(inc, "_apply_patch", lambda old, *a: (old.parsed.body, [], []))
+    inc.append("Topic", _old_dossier(), ["new"], {"new": {"text": "new"}}, LOCAL_CFG, batch_audit=override)
+    assert seen == [{} if override is None else {"batch_audit": override}]
+
+
+@pytest.mark.parametrize("context", ["  ", None])
+def test_batch_requires_source_context_before_inference(monkeypatch, context):
+    monkeypatch.setattr(inc, "local_complete", lambda *a, **kw: pytest.fail("no evidence"))
+    with pytest.raises(inc.Refused, match="complete source context"):
+        inc.audit_claims_batch("Topic", _old_dossier(), [{}, {}], LOCAL_CFG, quote_context=context)
+
+
+def test_batch_rejects_configured_window_above_cap_before_inference(monkeypatch):
+    monkeypatch.setattr(inc, "local_complete", lambda *a, **kw: pytest.fail("over budget"))
+    claims = [{"text": s, "quote": s} for s in ("one", "two")]
+    config = {"llm": {**LOCAL_CFG["llm"], "num_ctx": inc.MAX_AUDIT_CONTEXT + 1}}
+    with pytest.raises(inc.Refused, match="maximum context budget"):
+        inc.audit_claims_batch("Topic", _old_dossier(), claims, config, quote_context="one two")

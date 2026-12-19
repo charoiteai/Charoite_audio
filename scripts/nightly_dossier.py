@@ -624,7 +624,7 @@ def _append_sequential(theme: str, loaded: dossier.DossierLoad, accepted: list[s
         try:
             body = dossier_incremental.append(theme, current, [name], files, c, **extra)
         except dossier_incremental.BudgetExhausted as exc:
-            if committed is not None and committed:
+            if committed:
                 if stop_exc is not None:
                     stop_exc.append(exc)
                 return body
@@ -731,6 +731,8 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT, *,
     g0 = clock()
     body = ""
     fell_back: list = []
+    entry_members = members
+    is_partial = False
     if decision.action == "add":
         with dossier_incremental.budget_guard(budget_check, remaining_s=remaining_s), \
              dossier_incremental.batch_audit_mode(True):
@@ -747,52 +749,41 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT, *,
                                 detail=telemetry.Detail.RELEVANCE_INCOMPLETE,
                             )
                     (accepted if relevant else rejected).append(name)
-                committed_accepted: list[str] = accepted
-                tail_stop: list[Exception] = []
+                committed_accepted = accepted
                 if accepted:
-                    if _should_presplit(loaded, accepted, g.files):
-                        partial: list[str] = []
-                        body = _append_sequential(theme, loaded, accepted, g.files, c,
-                                                  committed=partial, stop_exc=tail_stop)
-                        committed_accepted = partial
-                    else:
+                    split = _should_presplit(loaded, accepted, g.files)
+                    if not split:
                         try:
                             body = dossier_incremental.append(theme, loaded, accepted, g.files, c)
                         except dossier_incremental.BudgetExhausted:
                             raise
                         except dossier_incremental.Refused as exc:
-                            exc_detail = _refusal_detail(exc)
-                            can_split = (
+                            split = len(accepted) > 1 and (
                                 exc.reason == telemetry.Reason.CONTEXT
-                                or exc_detail in _SPLITTABLE_DETAILS
+                                or _refusal_detail(exc) in _SPLITTABLE_DETAILS
                             )
-                            if not can_split or len(accepted) <= 1:
+                            if not split:
                                 raise
-                            partial = []
-                            body = _append_sequential(theme, loaded, accepted, g.files, c,
-                                                      committed=partial, stop_exc=tail_stop)
-                            committed_accepted = partial
-                    is_partial = len(committed_accepted) < len(accepted)
-                    if is_partial:
-                        stop_e = tail_stop[0] if tail_stop else None
-                        if isinstance(stop_e, dossier_incremental.BudgetExhausted):
+                    if split:
+                        committed_accepted = []
+                        tail_stop: list[Exception] = []
+                        body = _append_sequential(theme, loaded, accepted, g.files, c,
+                                                  committed=committed_accepted, stop_exc=tail_stop)
+                        # Only budget exhaustion can return a prefix. Validation failures propagate.
+                        if tail_stop:
+                            is_partial = True
                             g.late += 1
                             print(f"  ◐ {theme}: частичный прогресс {len(committed_accepted)}/{len(accepted)} "
-                                  f"источников (остановлено по бюджету: {stop_e}) — без карантина, остаток на следующую ночь")
-                        else:
-                            if isinstance(stop_e, dossier_incremental.Refused):
-                                if stop_e.detail is not None:
-                                    telemetry.detail(stop_e.detail)
-                                telemetry.record_refusal_message(str(stop_e))
-                            why = f" ({type(stop_e).__name__}: {stop_e})" if stop_e is not None else ""
-                            print(f"  ◐ {theme}: частичный прогресс {len(committed_accepted)}/{len(accepted)} "
-                                  f"источников{why} — остаток на следующую ночь")
-                else:
-                    body = ""
-                    is_partial = False
+                                  f"источников (остановлено по бюджету: {tail_stop[0]}) — без карантина, остаток на следующую ночь")
                 with telemetry.stage(telemetry.Stage.APPEND_COMMIT):
                     text = _append_result(loaded, body if committed_accepted else None,
                                           committed_accepted, rejected, g, fp, partial=is_partial)
+                    if is_partial:
+                        composed = dossier.composition(text, schema=CHAROITE)
+                        if not composed:
+                            raise dossier_incremental.Refused("missing partial dossier composition",
+                                                               detail=telemetry.Detail.RENDER_INVALID)
+                        entry_members = composed
             except dossier_incremental.BudgetExhausted as e:
                 print(f"  ⏹ {theme}: остановлено по бюджету ({e}) — без карантина, продолжим позже")
                 g.skipped += 1
@@ -816,7 +807,6 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT, *,
         last_rebuild_detail: telemetry.Detail | None = None
         budget_stopped = False
         called_model = False
-        is_partial = False
         with dossier_incremental.budget_guard(budget_check, remaining_s=remaining_s):
             for temperature in dossier.GEN_TEMPERATURES:
                 if budget_check is not None:
@@ -972,10 +962,6 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT, *,
         g.quarantine_failures.pop(topic_key, None)
     if copy is not None:
         print(f"  копия прежнего досье: {CHAROITE.dossier_dir}/.backup/{g.stamp}/")
-    entry_members = (
-        sorted(dossier.composition(text, schema=CHAROITE) or [])
-        if is_partial else members
-    ) or members
     print(f"  ✓ {g.graph.name} · {theme}: {len(entry_members)} источников, {len(body)} зн., {gen_s:.0f}с")
     stored_fp = dossier.read_fingerprint(loaded) if is_partial else fp
     g.entries[theme] = {
@@ -1072,11 +1058,10 @@ def _drive(queue: list[Candidate], c: dict, *, full: bool, dry: bool,
 
         def topic_remaining_s() -> float | None:
             step_rem = _rest(budget, started)
-            topic_rem = None if budget is None else max(0.0, TOPIC_BUDGET_S - (clock() - topic_started))
-            if step_rem is None:
-                return topic_rem
-            if topic_rem is None:
+            if budget is None:
                 return step_rem
+            # A finite step always has a deadline, even without a night window.
+            topic_rem = max(0.0, TOPIC_BUDGET_S - (clock() - topic_started))
             return min(step_rem, topic_rem)
 
         def topic_budget_check() -> str | None:
