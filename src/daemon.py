@@ -3553,12 +3553,11 @@ def main():
         # (⚡ и авто ждут тот же lock), а сам поиск в модели не нуждается
         block = ""
         search_failed = False
-        live_tail = tr.tail(3000)
         try:  # граф и документы — память по графу в процессе демона (№250)
             search_q = brain.anchor_query(
                 question,
                 topic=getattr(thread, "last_topic_title", ""),
-                speakers=_speech_speakers(live_tail),
+                speakers=lambda: _speech_speakers(tr.tail(3000)),
             )
             mem = brain.search(brain.ANSWER, search_q, cfg=cfg)
             # шапка и оговорка — из таблицы фасада по статусу (круги 3–4 по #577):
@@ -3592,7 +3591,7 @@ def main():
                 # побеждает; выбор демона — умолчание.
                 kw = brain.stream_kwargs(brain.ANSWER, llm)
                 kw.setdefault("system", llm.system if search_failed else system_base)
-                for tok in llm.stream(brain.answer_prompt(question, block, live_tail), **kw):
+                for tok in llm.stream(brain.answer_prompt(question, block, tr.tail(3000)), **kw):
                     emit({"type": "hint", "text": tok, "manual": True})
                     parts.append(tok)
             except Exception as e:  # noqa: BLE001

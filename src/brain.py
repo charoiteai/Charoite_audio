@@ -15,7 +15,7 @@ Ollama свободна. Сеть и второй сервер не нужны.
 """
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import pathlib
 import re
 import sys
@@ -333,7 +333,8 @@ def _strip_deictics(text: str) -> tuple[bool, str]:
     return found, " ".join(out.split()).strip(" ?!.,;:")
 
 
-def anchor_query(query: str, *, topic: str = "", speakers: Sequence[str] = ()) -> str:
+def anchor_query(query: str, *, topic: str = "",
+                 speakers: Sequence[str] | Callable[[], Sequence[str]] = ()) -> str:
     """Anchor explicitly anaphoric live questions to the current meeting context.
 
     Triggers only when a deictic reference (`это`, `там`, `него`, `this`, `that`, ...)
@@ -357,7 +358,7 @@ def anchor_query(query: str, *, topic: str = "", speakers: Sequence[str] = ()) -
     if not extras:
         named_speakers: list[str] = []
         seen_sp: set[str] = set()
-        for raw_sp in speakers:
+        for raw_sp in speakers() if callable(speakers) else speakers:
             sp = " ".join((raw_sp or "").split())
             if not sp or _NEUTRAL_SPEAKER_RE.match(sp):
                 continue

@@ -171,3 +171,17 @@ def test_answer_search_uses_configured_ppr(tmp_path, monkeypatch):
     for enabled in (False, True):
         brain.search(brain.ANSWER, "Indexer", cfg={"sufler": {"graph_ppr": enabled}}, embedder=emb)
     assert calls == [False, True]
+
+
+def test_anchor_reads_speakers_only_for_unresolved_references():
+    reads = []
+
+    def speakers():
+        reads.append(True)
+        return ("Alex",)
+
+    assert brain.anchor_query("PostgreSQL", speakers=speakers) == "PostgreSQL"
+    assert "Storage" in brain.anchor_query("What about this?", topic="Storage", speakers=speakers)
+    assert not reads
+    assert "Alex" in brain.anchor_query("What about this?", speakers=speakers)
+    assert reads == [True]
