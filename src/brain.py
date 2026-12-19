@@ -423,7 +423,7 @@ def search(profile: Profile, query: str, *, cfg: dict | None = None,
                          snippet_chars=profile.snippet_chars, timeout=profile.timeout,
                          dossiers=profile.dossiers, dossier_limit=profile.dossier_limit,
                          dossier_chars=profile.dossier_chars, graph=graph, embedder=embedder,
-                         ppr=profile.ppr)
+                         ppr=profile.ppr or ((cfg or {}).get("sufler") or {}).get("graph_ppr") is True)
 
 
 def pack(profile: Profile, result: graph_search.Result | None, *, nodes: str = "") -> Packed:

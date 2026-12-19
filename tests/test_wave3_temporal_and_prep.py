@@ -173,7 +173,12 @@ def test_sleep_time_meeting_prep_contract_and_daemon_context(tmp_path: pathlib.P
     monkeypatch.setattr(daemon.graphs, "graph_dir", lambda cfg: g)
 
     # Matching (today, graph_id) augments _MOC.md instead of blindly wiping it
-    ctx_fresh = daemon.load_graph_context({"sufler": {"graph_context_chars": 2500}})
+    cfg = {"sufler": {"graph_context_chars": 2500, "daily_graph_prep": True}}
+    assert "Подготовка к встречам дня" not in daemon.load_graph_context({"sufler": {}})
+    cloud = {**cfg, "llm": {"engine": "cloud"}}
+    assert "Подготовка к встречам дня" not in daemon.load_graph_context(cloud)
+    ctx_fresh = daemon.load_graph_context(cfg)
+    assert ctx_fresh.startswith("# Общий MOC")
     assert "Подготовка к встречам дня" in ctx_fresh
     assert "SLA 200 мс" in ctx_fresh
     assert "Общий MOC" in ctx_fresh
@@ -193,7 +198,7 @@ def test_sleep_time_meeting_prep_contract_and_daemon_context(tmp_path: pathlib.P
     # Stale prep (> 18h) is rejected and daemon falls back cleanly to _MOC.md only
     old_ts = time.time() - 24 * 3600
     os.utime(prep_file, (old_ts, old_ts))
-    ctx_stale = daemon.load_graph_context({"sufler": {"graph_context_chars": 2500}})
+    ctx_stale = daemon.load_graph_context(cfg)
     assert "Общий MOC" in ctx_stale
     assert "Подготовка к встречам дня" not in ctx_stale
 
@@ -227,3 +232,13 @@ def test_reconcile_allows_re_adoption_after_superseded():
     assert conflicts == []
     assert len(updated) == 2
     assert any(e.status == "active" and e.valid_from == "2026-10-15" for e in updated)
+
+
+def test_source_and_dates_do_not_reactivate_superseded_decision(tmp_path):
+    old = tl.FactEntry("decision", "Use v1", "2026-10-11", "Meetings/start", status="superseded")
+    graph = tmp_path / "graph"
+    _write(graph / "Meetings/start.md", tl.format_entry(old))
+    proj = gp.open_projection(graph, tmp_path / "cache", schema=CHAROITE)
+    assert not proj.decisions(status="active")
+    assert len(proj.decisions(status="superseded")) == 1
+    assert not tl.build_default_prep(proj)

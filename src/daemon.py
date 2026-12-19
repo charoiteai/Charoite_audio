@@ -449,7 +449,7 @@ def start_brief(cfg: dict) -> str:
 
 
 def load_graph_context(cfg: dict) -> str:
-    """Память прошлых встреч из Obsidian-графа: MOC + свежая предсборка дня (по дате и ID графа) + последние встречи."""
+    """Память прошлых встреч из Obsidian-графа: MOC, последние встречи и по выбору локальная сводка дня."""
     from charoite_graph import temporal_ledger
 
     gdir = graphs.graph_dir(cfg)
@@ -457,23 +457,24 @@ def load_graph_context(cfg: dict) -> str:
     if gdir is None or not gdir.exists():
         return ""
     parts: list[str] = []
-    data_dir = _root() / "data"
-    prep_text = temporal_ledger.read_valid_meeting_prep(
-        data_dir / "meeting_prep_today.md",
-        data_dir=data_dir,
-        expected_graph_id=temporal_ledger.graph_identity_hash(gdir),
-        today=dt.date.today().isoformat(),
-    )
-    if prep_text:
-        parts.append(prep_text[:min(1200, limit)])
     moc = gdir / "_MOC.md"
     if moc.exists():
-        moc_cap = 800 if prep_text else 1200
-        parts.append(moc.read_text(encoding="utf-8")[:moc_cap])
+        parts.append(moc.read_text(encoding="utf-8")[:1200])
     meetings = sorted((gdir / "Встречи").glob("*.md")) if (gdir / "Встречи").exists() else []
-    tail_count = 1 if prep_text else 2
-    for m in meetings[-tail_count:]:
+    for m in meetings[-2:]:
         parts.append(m.read_text(encoding="utf-8")[:900])
+    if (cfg["sufler"].get("daily_graph_prep") is True
+            and not privacy.cloud_live_enabled(cfg)
+            and privacy.llm_engine(cfg) != "cloud"
+            and privacy.is_loopback_url(privacy.chat_model_url(cfg))):
+        data_dir = _root() / "data"
+        prep = temporal_ledger.read_valid_meeting_prep(
+            data_dir / "meeting_prep_today.md", data_dir=data_dir,
+            expected_graph_id=temporal_ledger.graph_identity_hash(gdir),
+            today=dt.date.today().isoformat(),
+        )
+        if prep:
+            parts.append(prep[:1200])
     return "\n---\n".join(parts)[:limit]
 
 

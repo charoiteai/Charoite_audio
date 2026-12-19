@@ -264,7 +264,7 @@ def find_decision_conflicts(
     review_threshold: float = DEFAULT_REVIEW_THRESHOLD,
     scan_limit: int = 30,
     max_conflicts: int = 6,
-    max_pairs: int = 120,
+    max_pairs: int = 24,
 ) -> list[DecisionConflict]:
     """Scan recent active decisions in `GraphProjection` and return top NLI review candidates."""
     rows = projection.decisions(status="active", include_archive=False, limit=scan_limit)

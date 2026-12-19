@@ -370,8 +370,10 @@ def main() -> None:
         print(f"{g.name}: бриф записан ({out})")
         # Sleep-time предсборка под старт демона (связана с датой и graph_id).
         try:
-            primary = graphs.graph_dir()
-            if primary is not None and g.resolve() == primary.resolve():
+            cfg = graphs.load_config()
+            primary = graphs.graph_dir(cfg)
+            if ((cfg.get("sufler") or {}).get("daily_graph_prep") is True
+                    and primary is not None and g.resolve() == primary.resolve()):
                 proj = graphs.open_projection(g, sync=True, min_sync_interval_s=30.0)
                 prep_path = resolve_root(__file__) / "data" / "meeting_prep_today.md"
                 gid = temporal_ledger.graph_identity_hash(g)

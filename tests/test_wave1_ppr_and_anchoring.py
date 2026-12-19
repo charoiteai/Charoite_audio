@@ -152,3 +152,22 @@ def test_ppr_ignores_targets_outside_live_docs():
     )
     assert "Архив/старое.md" not in adj
     assert all(nbr != "Архив/старое.md" for nbrs in adj.values() for nbr, _ in nbrs)
+
+
+def test_answer_search_uses_configured_ppr(tmp_path, monkeypatch):
+    _write(tmp_path / "Meetings/2026-10-01.md", "# Indexer\nIndexer runs locally.\n")
+    emb = _null_embedder()
+    idx = gs.GraphSearch(tmp_path, embedder=emb, data_dir=None, schema=CHAROITE)
+    idx.refresh(force=True)
+    calls = []
+    original = idx.search
+
+    def search(query, **kw):
+        calls.append(kw.get("ppr", False))
+        return original(query, **kw)
+
+    monkeypatch.setattr(idx, "search", search)
+    monkeypatch.setattr(brain, "shared", lambda *a, **kw: idx)
+    for enabled in (False, True):
+        brain.search(brain.ANSWER, "Indexer", cfg={"sufler": {"graph_ppr": enabled}}, embedder=emb)
+    assert calls == [False, True]

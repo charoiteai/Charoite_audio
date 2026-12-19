@@ -242,6 +242,10 @@ def _detect_stub(body: str) -> str:
 def _is_marked_superseded(text: str) -> bool:
     """True only for full-line strikethrough or an affirmative superseded marker (never «не отменено»)."""
     stripped = text.strip()
+    if stripped.startswith("~~"):
+        # format_entry appends its date metadata and optional source outside the strike.
+        stripped = re.sub(r"\s*\[\[[^\]\r\n]+\]\]$", "", stripped)
+        stripped = re.sub(r"\s*\((?:valid_from|recorded_at):[^()]*\)$", "", stripped)
     if stripped.startswith("~~") and stripped.endswith("~~") and len(stripped) > 4:
         # Ensure the strikethrough covers the whole fact, not a partial `~~old~~ new` edit.
         if "~~" not in stripped[2:-2]:
