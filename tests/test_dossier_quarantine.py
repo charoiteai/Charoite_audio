@@ -1113,6 +1113,22 @@ def test_nightly_large_oversized_topic_rebuilds_once_and_holds_next_night(tmp_pa
     assert dpath.read_bytes() == before_bytes
 
 
+@pytest.mark.parametrize("empty", [False, True])
+def test_new_dossier_waits_for_meeting_coverage(tmp_path, monkeypatch, isolated_env, empty):
+    _, nd, _, _ = isolated_env
+    graph = _make_graph(tmp_path, theme="Контур", with_dossier=False)
+    path = graph / CHAROITE.dossier_dir / "Контур.md"
+    if empty:
+        path.write_bytes(b" ")
+    monkeypatch.setattr(dossier, "MAX_SOURCES", 1)
+    monkeypatch.setattr(nd, "generate", lambda *a, **kw: pytest.fail("unexpected generation"))
+    run = nd.run_all([graph], CFG, full=False, dry=False)
+    assert run.attempts == 0 and run.graphs[0].skipped == 1
+    assert (path.read_bytes() if path.exists() else None) == (b" " if empty else None)
+    monkeypatch.setattr(nd, "generate", lambda *a, **kw: GOOD_BODY)
+    assert nd.run_all([graph], CFG, full=True, dry=False).graphs[0].built == 1
+
+
 def test_record_plan_rebuild_no_coverage_names_gone_meetings(tmp_path, monkeypatch, capsys, isolated_env):
     """№1303: при gone + rebuild_no_coverage отчёт hold обязан называть ушедшие встречи."""
     _data_root, nd, _mb, _now_box = isolated_env

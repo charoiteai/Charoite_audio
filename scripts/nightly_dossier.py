@@ -796,11 +796,13 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT, *,
                 g.late += 1
                 return clock() - g0
             except Exception as e:  # noqa: BLE001
-                g.отказы += 1
+                with _commit_section():
+                    g.отказы += 1
+                    if isinstance(e, dossier_incremental.Refused):
+                        q_detail = _refusal_detail(e)
+                        if q_detail in _QUARANTINABLE_DETAILS and topic_key and input_key:
+                            g.quarantine_failures[topic_key] = (g.graph_key, input_key, q_detail.value)
                 if isinstance(e, dossier_incremental.Refused):
-                    q_detail = _refusal_detail(e)
-                    if q_detail in _QUARANTINABLE_DETAILS and topic_key and input_key:
-                        g.quarantine_failures[topic_key] = (g.graph_key, input_key, q_detail.value)
                     if e.detail is not None:
                         telemetry.detail(e.detail)
                     telemetry.record_refusal_message(str(e))
@@ -875,9 +877,10 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT, *,
         # осталась без разбора. Раньше он не считался, ночь при
         # «Принято, что дальше?» на всех темах выходила с кодом 0 и
         # статусом «ok» (аудит 17.08). Прежнее досье в индексе остаётся.
-        g.отказы += 1
-        if last_rebuild_detail in _QUARANTINABLE_DETAILS and topic_key and input_key:
-            g.quarantine_failures[topic_key] = (g.graph_key, input_key, last_rebuild_detail.value)
+        with _commit_section():
+            g.отказы += 1
+            if last_rebuild_detail in _QUARANTINABLE_DETAILS and topic_key and input_key:
+                g.quarantine_failures[topic_key] = (g.graph_key, input_key, last_rebuild_detail.value)
         return clock() - g0
     gen_s = clock() - g0
 
@@ -946,6 +949,12 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT, *,
                 telemetry.refusal(telemetry.Reason.IO)
             print(f"  ✗ {theme}: копия прежнего досье не сделана ({e}) — не перезаписываю")
             return gen_s
+        stored_fp = dossier.read_fingerprint(loaded) if partial_progress else fp
+        entry = {
+            "тема": theme, "файл": f"{CHAROITE.dossier_dir}/{theme}.md",
+            "источников": len(entry_members), "собрано": g.today, "отпечаток": stored_fp,
+            "ключи": dossier.keywords(theme + " " + " ".join(entry_members) + " " + body),
+        }
         try:
             input_refusal = _input_refusal(g, theme, members, loaded, decision, captured)
         except (OSError, ValueError):
@@ -955,26 +964,24 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT, *,
             g.skipped += 1
             g.changed += 1
             return gen_s
-        # safe_write: во временный и replace, с переносом прав и меток файла (DS M2 по #561)
-        if not safe_write.write_text(path, text, expect=snap, expect_absent=snap is None):
+        with _commit_section():
+            written = safe_write.write_text(path, text, expect=snap, expect_absent=snap is None)
+            if written:
+                g.built += 1
+                if topic_key:
+                    g.quarantine_clears.add(topic_key)
+                    g.quarantine_failures.pop(topic_key, None)
+                g.entries[theme] = entry
+                if partial_progress:
+                    g.late += 1
+        if not written:
             print(f"  ⏸ {theme}: досье изменилось перед записью — тема уйдёт на следующую ночь")
             g.skipped += 1
             g.changed += 1
             g.keep(theme, members, dossier.load_dossier(path), fp)
             return gen_s
-    g.built += 1
-    if topic_key:
-        g.quarantine_clears.add(topic_key)
-        g.quarantine_failures.pop(topic_key, None)
-    stored_fp = dossier.read_fingerprint(loaded) if partial_progress else fp
-    g.entries[theme] = {
-        "тема": theme, "файл": f"{CHAROITE.dossier_dir}/{theme}.md",
-        "источников": len(entry_members), "собрано": g.today, "отпечаток": stored_fp,
-        "ключи": dossier.keywords(theme + " " + " ".join(entry_members) + " " + body),
-    }
     if partial_progress:
         completed, total, stop = partial_progress
-        g.late += 1
         print(f"  ◐ {theme}: частичный прогресс {completed}/{total} источников "
               f"(остановлено по бюджету: {stop}) — без карантина, остаток на следующую ночь")
     if copy is not None:
@@ -1248,9 +1255,28 @@ def resolve_budget(budget_s: float | None, full: bool) -> float | None:
     return budget_s
 
 
+# The CLI handles SIGTERM on the main thread. Only defer it while publishing
+# one result, never during inference, lock acquisition or reporting.
+_deferred_term: list[bool] = []
+
+
+@contextlib.contextmanager
+def _commit_section():
+    _deferred_term.append(False)
+    try:
+        yield
+    finally:
+        requested = _deferred_term.pop()
+    if requested:
+        raise SystemExit(143)
+
+
 def _terminate(signum, frame):  # noqa: ARG001
     """SIGTERM потолка ночи — в SystemExit, чтобы `finally` прогона дописал
     индексы графов (вход in3 №621, Sonnet I2)."""
+    if _deferred_term:
+        _deferred_term[-1] = True
+        return
     raise SystemExit(143)
 
 

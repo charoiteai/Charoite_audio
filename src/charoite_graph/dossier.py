@@ -527,9 +527,8 @@ def _prompt_block(name: str, meta: dict, *, schema: GraphSchema | None = None) -
     return f"### [[{name}]] ({meta['kind']})\n{source_text(meta, full=full)}\n"
 
 
-def prompt_members(members: list[str], files: dict[str, dict], *,
-                   schema: GraphSchema | None = None) -> list[str]:
-    """Exactly the members admitted to the bounded rebuild prompt."""
+def _prompt_blocks(members: list[str], files: dict[str, dict], *,
+                   schema: GraphSchema | None) -> list[tuple[str, dict, str]]:
     selected, total = [], 0
     for name in members[:MAX_SOURCES]:
         meta = files.get(name)
@@ -538,9 +537,15 @@ def prompt_members(members: list[str], files: dict[str, dict], *,
         block = _prompt_block(name, meta, schema=schema)
         if total + len(block) > PROMPT_CHARS:
             continue
-        selected.append(name)
+        selected.append((name, meta, block))
         total += len(block)
     return selected
+
+
+def prompt_members(members: list[str], files: dict[str, dict], *,
+                   schema: GraphSchema | None = None) -> list[str]:
+    """Exactly the members admitted to the bounded rebuild prompt."""
+    return [name for name, _, _ in _prompt_blocks(members, files, schema=schema)]
 
 
 def build_prompt(theme: str, members: list[str], files: dict[str, dict], *,
@@ -552,18 +557,11 @@ def build_prompt(theme: str, members: list[str], files: dict[str, dict], *,
     Блок ядра (участник с именем темы) идёт первым, датированные встречи — по
     дате от старой к новой, встречи без даты и прочие — в порядке отбора.
     """
-    selected: list[tuple[str, dict, str]] = []
-    for m in prompt_members(members, files, schema=schema):
-        meta = files.get(m)
-        if not meta:
-            continue
-        selected.append((m, meta, _prompt_block(m, meta, schema=schema)))
-
     core: list[str] = []
     dated: list[tuple[str, str, str]] = []
     undated: list[str] = []
     others: list[str] = []
-    for m, meta, block in selected:
+    for m, meta, block in _prompt_blocks(members, files, schema=schema):
         if m == theme:
             core.append(block)
         elif schema.is_meeting_folder(meta["kind"]):
@@ -1229,7 +1227,8 @@ def plan(loaded: DossierLoad, members: list[str], snap: GraphSnapshot, *, schema
     ревизию (до него — пять мест по отпечатку с mtime, n843-in2). Первая подходящая
     строка:
 
-    - файла нет или он пуст — rebuild;
+    - файла нет или он пуст — rebuild при наличии места хотя бы для одной
+      встречи, если встречи есть в кластере (кроме ручного --full);
     - не читается, тело без «## Сейчас» или без читаемого состава (досье руками) —
       hold: писать в тело неизвестного устройства нельзя (n843-in3 I3, out1 Sonnet I3);
     - ушла встреча состава — rebuild, с ревизией hold (снимает «забыть» или владелец);
@@ -1246,12 +1245,17 @@ def plan(loaded: DossierLoad, members: list[str], snap: GraphSnapshot, *, schema
       а при `grown` — если пересборка не добавит ни одной новой встречи сверх
       текущего `состав:` (`rebuild_stalled`, №1303).
     """
-    if loaded.state == "missing":
-        return Plan("rebuild", "new")
     if loaded.state == "unreadable":
         return Plan("hold", "unreadable")
+    cluster_meetings = {
+        m for m in members
+        if m in snap.files and schema.is_meeting_folder(snap.files[m].get("kind", ""))
+    }
+
     text = loaded.text or ""
-    if not text.removeprefix("\ufeff").strip():
+    if loaded.state == "missing" or not text.removeprefix("\ufeff").strip():
+        if not force and cluster_meetings and not _rebuild_meetings(members, snap, schema=schema):
+            return Plan("hold", "rebuild_no_coverage")
         return Plan("rebuild", "new")
     held = bool(revision(text))
     composed = composition(text, schema=schema)
@@ -1264,10 +1268,6 @@ def plan(loaded: DossierLoad, members: list[str], snap: GraphSnapshot, *, schema
     # ушедшее идёт в план и при hold: отчёт обязан назвать забытое (out2 Haiku C3)
     if not loaded.parsed.complete or loaded.newline is None:
         return Plan("hold", "unparsed", tuple(new), tuple(gone))
-    cluster_meetings = {
-        m for m in members
-        if m in snap.files and schema.is_meeting_folder(snap.files[m].get("kind", ""))
-    }
 
     def _rebuild_or_hold(reason: Reason, *, require_progress: bool = False) -> Plan:
         if held:

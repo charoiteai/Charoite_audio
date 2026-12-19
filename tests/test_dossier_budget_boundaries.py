@@ -307,9 +307,9 @@ def test_add_budget_exhausted_zero_progress_never_retries_or_quarantines(tmp_pat
     assert not (g / CHAROITE.dossier_dir / ".backup").exists()
 
 
-@pytest.mark.parametrize("interrupt_report", [False, True])
+@pytest.mark.parametrize("interrupt_at", [None, "report", "replace"])
 def test_add_presplit_partial_commit_on_budget_updates_counters_entries_and_completes_next_run(
-    tmp_path, monkeypatch, env, interrupt_report,
+    tmp_path, monkeypatch, env, interrupt_at,
 ):
     data_root, nd, clk, wall = env
     large = "м" * 12_500
@@ -333,7 +333,7 @@ def test_add_presplit_partial_commit_on_budget_updates_counters_entries_and_comp
             nd.dossier_incremental._check_budget()
         return _with_fact(cur, f"Факт {names[0]}.", names[0])
 
-    if interrupt_report:
+    if interrupt_at:
         def refuse(*args, **kwargs):
             raise nd.dossier_incremental.Refused("audit", detail=nd.telemetry.Detail.AUDIT_SUPPORT_REJECTED)
 
@@ -348,11 +348,22 @@ def test_add_presplit_partial_commit_on_budget_updates_counters_entries_and_comp
         assert nd.graphs.read_dossier_quarantine(data_root, now=wall())[key]["count"] == 1
 
     monkeypatch.setattr(nd.dossier_incremental, "append", append_stop_on_second)
-    if interrupt_report:
+    if interrupt_at:
         out1 = nd.RunResult()
         with monkeypatch.context() as patch:
             patch.setattr(nd, "RunResult", lambda: out1)
-            patch.setattr(nd, "print", interrupt, raising=False)
+            if interrupt_at == "report":
+                patch.setattr(nd, "print", interrupt, raising=False)
+            else:
+                write = nd.safe_write.write_text
+
+                def interrupt_write(path, *args, **kwargs):
+                    written = write(path, *args, **kwargs)
+                    if written and path.name == dpath.name:
+                        nd._terminate(15, None)
+                    return written
+
+                patch.setattr(nd.safe_write, "write_text", interrupt_write)
             with pytest.raises(SystemExit) as exc:
                 nd.run_all([g], CFG, full=False, dry=False, budget_s=2400.0)
         assert exc.value.code == 143 and out1.attempts == 1
