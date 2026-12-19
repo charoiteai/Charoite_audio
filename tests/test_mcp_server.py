@@ -829,7 +829,8 @@ def test_without_a_root_every_tool_answers_with_the_recipe(monkeypatch):
     assert имена == {"sufler_status", "sufler_live_transcript", "sufler_notes",
                      "sufler_make_minutes", "sufler_hints", "sufler_update_graph",
                      "sufler_search_memory", "sufler_dossier", "sufler_meetings",
-                     "sufler_tasks"}, имена
+                     "sufler_tasks", "sufler_node", "sufler_open_loops",
+                     "sufler_timeline", "sufler_dossier_sections"}, имена
     for имя in sorted(имена):
         ответ = asyncio.run(_вызвать(имя))
         текст = _текст(ответ)

@@ -37,7 +37,7 @@
 - **Вопросы по архиву и брифы (`src/brain.py`, `src/charoite_graph/graph_search.py`)** — гибридный лексико-семантический поиск (`bge-m3`, `scripts/graph_search_index.py`) с русской морфологией, поддержкой CJK, приоритетом досье и лимитом 40 % контекста на один источник.
 - **Ночной цикл (`scripts/nightly.sh`)** — подключается через `launchd` в один клик из Настроек: обновляет досье по темам (`src/charoite_graph/dossier.py`, `scripts/nightly_dossier.py`, опциональная облачная ревизия `scripts/nightly_dossier_review.py`), проводит ревизию ядер Tier-3 (`src/tier3.py`, `src/nli.py`, `scripts/tier3_cores.py`), чистит дубли (`scripts/dedup_graph.py`, `scripts/dedup_archive.py`), проверяет граф (`scripts/graph_doctor.py`) и собирает утренний бриф (`scripts/morning_brief.py`).
 - **Три движка чата (`src/llm.py`)** — `llm.engine: ollama` (по умолчанию), MLX-сервер или opt-in облачный шлюз (`sufler.cloud_engine: true`).
-- **MCP-сервер для Claude Code (`src/mcp_server.py`)** — отдаёт инструменты живой встречи (статус, стенограмму, заметки, подсказки, минутки, обновление графа) и read-only инструменты памяти (`sufler_search_memory`, `sufler_dossier`, `sufler_meetings`, `sufler_tasks`) строго в пределах `CHAROITE_ROOT`.
+- **MCP-сервер для Claude Code (`src/mcp_server.py`)** — отдаёт инструменты живой встречи (статус, стенограмму, заметки, подсказки, минутки, обновление графа) и read-only инструменты памяти (`sufler_search_memory`, `sufler_dossier`, `sufler_meetings`, `sufler_tasks`, `sufler_node`, `sufler_open_loops`, `sufler_timeline`, `sufler_dossier_sections`) строго в пределах `CHAROITE_ROOT`.
 
 ### Диктовка, заметки и импорт
 

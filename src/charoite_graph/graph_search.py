@@ -58,6 +58,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 
 from charoite_graph import dossier  # noqa: E402
 from charoite_graph import frontmatter  # noqa: E402
+from charoite_graph import ppr as ppr_mod  # noqa: E402
 from charoite_graph import graph_nodes  # noqa: E402
 from charoite_graph.graph_schema import PLAIN, GraphSchema, name_date  # noqa: E402
 from charoite_graph.model_seam import Embedder  # noqa: E402
@@ -1005,6 +1006,7 @@ class GraphSearch:
         self._lock = threading.RLock()       # индекс и векторы
         self._scan_lock = threading.Lock()   # один обход за раз
         self._vecs: dict[str, tuple[float, list[array.array]]] = {}   # путь → (mtime, векторы блоков)
+        self._vecs_ver = 0   # монотонно растёт при любой мутации _vecs (для инвалидации PPR-кэша)
         # Сколько блоков у файла при ТЕКУЩЕЙ схеме: путь → (mtime, потолок, число).
         # Нарезка считается один раз на версию файла, а не на каждую сверку кэша.
         self._block_counts: dict[str, tuple[float, int, int]] = {}
@@ -1013,6 +1015,9 @@ class GraphSearch:
         # ВСЕМУ индексу, а тексты нужны только попавшим в выдачу файлам — их
         # нормализация на холодном старте стоила +42 МБ и +7 с на 4000 узлах (#633).
         self._norm_cache: dict[str, tuple[float, int, tuple[str, ...]]] = {}
+        # Кэш двудольного графа для Personalized PageRank: (gen, vecs_ver, adj).
+        # Держим ссылку на само поколение `gen` (проверка `is`), чтобы GC не переиспользовал id().
+        self._ppr_cache: tuple[Generation, int, dict[str, list[tuple[str, float]]]] | None = None
         # Даты блоков при текущей схеме: путь → (mtime, потолок, даты блоков).
         # Отдельно от `_block_counts`: там только число, здесь — значение на
         # каждый блок. Пересчёт — при смене mtime или потолка, не на каждый поиск.
@@ -1123,7 +1128,8 @@ class GraphSearch:
             if base is not self._gen:
                 raise RuntimeError("публикация поколения от устаревшей основы")
             for p in gone:
-                self._vecs.pop(p, None)
+                if self._vecs.pop(p, None) is not None:
+                    self._vecs_ver += 1
                 self._block_counts.pop(p, None)
                 self._norm_cache.pop(p, None)
                 # даты блоков исчезнувшего файла — рядом с его блоками: обе
@@ -1282,6 +1288,7 @@ class GraphSearch:
                 cur = self._vecs.get(path)
                 if cur is None or cur[0] < entry[0]:
                     self._vecs[path] = entry       # свежее по mtime главнее, откуда бы ни пришло
+                    self._vecs_ver += 1
             self._vecs_loaded = True
             self._vecs_tried_at = None
             self._manifest_seen = seen
@@ -1546,6 +1553,7 @@ class GraphSearch:
                 if len(have) == tot:
                     with self._lock:
                         self._vecs[p] = (mt, [have[j] for j in range(tot)])
+                        self._vecs_ver += 1
                     done += 1
             if done and (i // batch) % 40 == 39:
                 self.save_vectors()      # длинная индексация: обрыв не теряет собранное
@@ -1553,11 +1561,43 @@ class GraphSearch:
             self.save_vectors()
         return done
 
+    def _ppr_graph(self, gen: Generation) -> dict[str, list[tuple[str, float]]]:
+        """Cached bipartite entity/document graph with optional embedding synonym edges."""
+        with self._lock:
+            vecs_ver = self._vecs_ver
+            cached = self._ppr_cache
+            if cached is not None and cached[0] is gen and cached[1] == vecs_ver:
+                return cached[2]
+            vecs_snap = dict(self._vecs)
+        adj = ppr_mod.build_bipartite_graph(
+            gen.primary,
+            gen.catalog.live,
+            wiki_targets,
+            is_node=self.schema.is_node_path,
+            vectors=vecs_snap if vecs_snap else None,
+        )
+        with self._lock:
+            if self._gen is gen and self._vecs_ver == vecs_ver:
+                self._ppr_cache = (gen, vecs_ver, adj)
+        return adj
+
+    def ppr_rank(self, seeds: Mapping[str, float], *, limit: int = 8,
+                 damping: float = ppr_mod.DEFAULT_DAMPING,
+                 iterations: int = ppr_mod.DEFAULT_ITERATIONS) -> list[tuple[str, float]]:
+        """Run Personalized PageRank over the current index generation from weighted seeds."""
+        if not self.ready or not seeds or limit <= 0:
+            return []
+        gen = self._gen
+        adj = self._ppr_graph(gen)
+        ranks = ppr_mod.personalized_pagerank(adj, seeds, damping=damping, iterations=iterations)
+        ordered = sorted(ranks.items(), key=lambda item: (-item[1], item[0]))
+        return ordered[:limit]
+
     # ---------------------------------------------------------------- поиск
     def search(self, query: str, *, limit: int = 4, snippet_chars: int = 500,
                semantic: bool = True, embed_timeout: float = 6.0,
                dossiers: bool = True, dossier_limit: int = 2,
-               dossier_chars: int | None = None) -> Result:
+               dossier_chars: int | None = None, ppr: bool = False) -> Result:
         """Выдача по запросу. Индекс не прогрет — Result(ready=False): у
         вызывающего своя деградация (узлы графа, молчание). Протухший индекс
         обновляется фоном, ответ — по текущему. `dossiers=False` — ось бенча:
@@ -1759,11 +1799,20 @@ class GraphSearch:
             shown.append(rel)
         total = len(fused)
         if not low_conf:
+            hop_limit = max(1, limit // 2)
             hops = self._hops(shown, by_rel, catalog, keys, rx, snippet_chars, rare_first, now,
-                              max(1, limit // 2))
+                              hop_limit)
             blocks += [block for _, block in hops]
             shown += [rel for rel, _ in hops]
             total += len(hops)
+            if ppr and len(hops) < hop_limit:
+                ppr_hops = self._hops_ppr(
+                    gen, fused, shown, by_rel, keys, rx, snippet_chars, rare_first, now,
+                    hop_limit - len(hops),
+                )
+                blocks += [block for _, block in ppr_hops]
+                shown += [rel for rel, _ in ppr_hops]
+                total += len(ppr_hops)
         return Result(blocks, total, status, dossiers=dossier_blocks, sem_used=sem_used, query=query,
                       reason=reason, skipped=gen.skipped, unread=gen.unread, service=gen.service,
                       sources=dossier_rels + tuple(shown))
@@ -1931,6 +1980,39 @@ class GraphSearch:
                     out.append((d.rel, f"• {d.rel}\n  ↳ по ссылке из {node_rel}\n  {frag}"))
                     if len(out) >= limit:
                         return out
+        return out
+
+    def _hops_ppr(self, gen: Generation, fused: Sequence[tuple[str, float]],
+                  shown: list[str], by_rel: dict[str, Doc], keys: list[str],
+                  rx: re.Pattern, snippet_chars: int, rare_first: Sequence[str], now: float,
+                  limit: int) -> list[tuple[str, str]]:
+        """Multi-hop associative neighbors via Personalized PageRank (HippoRAG 2 style)."""
+        if limit <= 0 or not fused:
+            return []
+        seeds = {rel: score for rel, score in fused[:max(6, limit * 3)] if score > 0.0}
+        if not seeds:
+            return []
+        adj = self._ppr_graph(gen)
+        ranks = ppr_mod.personalized_pagerank(adj, seeds)
+        seen = set(shown)
+        cands: list[tuple[float, Doc]] = []
+        for rel, mass in ranks.items():
+            if rel in seen or mass <= 0.0 or self.schema.is_node_path(rel):
+                continue
+            d = by_rel.get(rel)
+            if d is None or d.role != PRIMARY or d.stub_to:
+                continue
+            score = mass * recency_factor(d.date_ts, now) * raw_dampener(d.rel, self.schema) * placeholder_factor(d.base)
+            cands.append((score, d))
+        cands.sort(key=lambda item: _order_key(item[0], item[1].rel), reverse=True)
+        out: list[tuple[str, str]] = []
+        for _score, d in cands[:limit]:
+            main_frag = self._fragment(d, rx, snippet_chars, rare_first)
+            frag = main_frag
+            if BLOCK_DATES:
+                win, _cov = self._lex_winner(d, keys, rx)
+                frag = self._block_fragment(d, win, main_frag, keys, rx, snippet_chars, rare_first)
+            out.append((d.rel, f"• {d.rel}\n  ↳ связано по графу (PPR)\n  {frag}"))
         return out
 
 

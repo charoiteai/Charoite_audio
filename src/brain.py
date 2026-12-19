@@ -15,7 +15,9 @@ Ollama свободна. Сеть и второй сервер не нужны.
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 import pathlib
+import re
 import sys
 import threading
 from typing import NamedTuple
@@ -222,7 +224,8 @@ def warm(cfg: dict, *, graph: pathlib.Path | None = None,
 def _vault_search(cfg: dict, query: str, *, limit: int, snippet_chars: int,
                   timeout: float, dossiers: bool = True, dossier_limit: int = 2,
                   dossier_chars: int | None = None, graph: pathlib.Path | None = None,
-                  embedder: graph_search.Embedder | None = None) -> graph_search.Result:
+                  embedder: graph_search.Embedder | None = None,
+                  ppr: bool = False) -> graph_search.Result:
     """Выдача по ГРАФУ ПРОЕКТА как значение: `status` (Verdict) — уверенно /
     слабо / не проверено семантикой / пусто, `fragments` — досье и фрагменты без
     шапок и маркеров для промпта, `text` — тот же вид, что отдавал сервер памяти,
@@ -239,9 +242,10 @@ def _vault_search(cfg: dict, query: str, *, limit: int, snippet_chars: int,
     mem = shared(cfg, graph, embedder=embedder if embedder is not None else llm.embedder(cfg))
     if mem is None:
         raise MemoryUnavailable("граф не настроен — памяти по нему нет")
+    extra = {"ppr": True} if ppr else {}
     result = mem.search(query, limit=limit, snippet_chars=snippet_chars, dossiers=dossiers,
                         dossier_limit=dossier_limit, dossier_chars=dossier_chars,
-                        embed_timeout=max(0.5, min(6.0, timeout / 2)))
+                        embed_timeout=max(0.5, min(6.0, timeout / 2)), **extra)
     if not result.ready:
         raise MemoryNotReady("память по графу ещё прогревается")
     return result
@@ -287,6 +291,90 @@ class Profile(NamedTuple):
     dossiers: bool = True
     dossier_limit: int = 2
     dossier_chars: int | None = None
+    ppr: bool = False
+
+
+_RU_DEICTIC_RE = re.compile(
+    r"(?<!\w)(?:это|этом|этому|этой|этих|этот|эта|эти|там|тут|здесь|"
+    r"него|неё|нее|них|оно|такой|"
+    r"текущий|текущая|текущее|текущие|текущего|текущей|текущем|текущую|текущих|текущим|текущими|"
+    r"прошлый|прошлая|прошлое|прошлые|прошлого|прошлой|прошлом|прошлую|прошлых|прошлым|прошлыми)(?!\w)",
+    re.IGNORECASE,
+)
+_EN_DEICTIC_RE = re.compile(
+    r"(?<!\w)(?:this|that|it|them|here|there)(?!\w)",
+    re.IGNORECASE,
+)
+_NEUTRAL_SPEAKER_RE = re.compile(
+    r"^(?:собеседник|спикер|участник|speaker|participant|unknown)\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_deictics(text: str) -> tuple[bool, str]:
+    """Return `(found, stripped_text)` while never treating uppercase acronyms like `IT` as deictics."""
+    found = False
+
+    def _ru_sub(_m: re.Match[str]) -> str:
+        nonlocal found
+        found = True
+        return " "
+
+    def _en_sub(m: re.Match[str]) -> str:
+        nonlocal found
+        tok = m.group(0)
+        if tok.isupper():
+            return tok
+        found = True
+        return " "
+
+    out = _RU_DEICTIC_RE.sub(_ru_sub, text)
+    out = _EN_DEICTIC_RE.sub(_en_sub, out)
+    return found, " ".join(out.split()).strip(" ?!.,;:")
+
+
+def anchor_query(query: str, *, topic: str = "",
+                 speakers: Sequence[str] | Callable[[], Sequence[str]] = ()) -> str:
+    """Anchor explicitly anaphoric live questions to the current meeting context.
+
+    Triggers only when a deictic reference (`это`, `там`, `него`, `this`, `that`, ...)
+    is present, so short exact queries like «PostgreSQL», «IT» or a vendor name are never
+    polluted by the current meeting topic.
+    """
+    base = (query or "").strip()
+    if not base:
+        return ""
+    has_deictic, cleaned = _strip_deictics(base)
+    if not has_deictic:
+        return base
+    base_low = graph_search.norm_text(cleaned or base)
+    extras: list[str] = []
+    clean_topic = " ".join((topic or "").split())
+    if clean_topic:
+        topic_words = [w for w in clean_topic.split() if len(w) >= 3][:3]
+        topic_piece = " ".join(topic_words)
+        if topic_piece and graph_search.norm_text(topic_piece) not in base_low:
+            extras.append(topic_piece)
+    if not extras:
+        named_speakers: list[str] = []
+        seen_sp: set[str] = set()
+        for raw_sp in speakers() if callable(speakers) else speakers:
+            sp = " ".join((raw_sp or "").split())
+            if not sp or _NEUTRAL_SPEAKER_RE.match(sp):
+                continue
+            key = graph_search.norm_text(sp)
+            if key in seen_sp or key in base_low:
+                continue
+            seen_sp.add(key)
+            named_speakers.append(sp)
+            if len(named_speakers) >= 2:
+                break
+        if named_speakers:
+            extras.append(" ".join(named_speakers))
+    if not extras:
+        return base
+    head = cleaned or base
+    return f"{head} {' '.join(extras)}".strip()
 
 
 EXPAND_SYSTEM = ("Ты сжимаешь память прошлых встреч в короткие факты. "
@@ -335,7 +423,8 @@ def search(profile: Profile, query: str, *, cfg: dict | None = None,
     return _vault_search(cfg or {}, query, limit=profile.limit,
                          snippet_chars=profile.snippet_chars, timeout=profile.timeout,
                          dossiers=profile.dossiers, dossier_limit=profile.dossier_limit,
-                         dossier_chars=profile.dossier_chars, graph=graph, embedder=embedder)
+                         dossier_chars=profile.dossier_chars, graph=graph, embedder=embedder,
+                         ppr=profile.ppr or ((cfg or {}).get("sufler") or {}).get("graph_ppr") is True)
 
 
 def pack(profile: Profile, result: graph_search.Result | None, *, nodes: str = "") -> Packed:

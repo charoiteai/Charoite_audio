@@ -216,6 +216,8 @@ sufler:
                           # считают одинаково — от папки данных Чароита
   default_project: Работа # в какой граф складывать рабочие встречи
   graph_context_chars: 2500
+  graph_ppr: false         # add multi-hop graph results when direct links leave room
+  daily_graph_prep: false  # append a graph-wide daily brief to local prompts only
   # Эмбеддер bge-m3 на живой встрече (на 8 ГБ ставьте false).
   deja_vu: true
   # модель эмбеддингов Ollama (дверь эмбеддера). Tier3-ревизия ядер прибита к

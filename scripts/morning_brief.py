@@ -27,8 +27,10 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 import graphs  # noqa: E402
 import meeting_archive  # noqa: E402
 import night_cloud  # noqa: E402
+import nli  # noqa: E402
 from charoite_graph import redirects  # noqa: E402
 from charoite_graph import safe_write  # noqa: E402
+from charoite_graph import temporal_ledger  # noqa: E402
 from charoite_paths import harden_umask, log_path, resolve_root  # noqa: E402
 
 
@@ -323,6 +325,24 @@ def build_brief(graph: pathlib.Path) -> str | None:
                 lines += ["## Потерянные хвосты (ночная ревизия)"] + tails + [link, ""]
             break
 
+    # Локальная NLI-сверка противоречий активных решений (только review, без автозамещения).
+    try:
+        if nli.is_available():
+            proj = graphs.open_projection(graph, sync=True, min_sync_interval_s=30.0)
+            conflicts = temporal_ledger.find_decision_conflicts(
+                proj, contradict_scorer=nli.contradict_prob,
+            )
+            if conflicts:
+                lines += ["## Возможные противоречия решений (на проверку)"]
+                for c in conflicts:
+                    lines.append(
+                        f"- ({c.score:.2f}) «{c.old_entry.text[:100]}» ({c.old_entry.source}) "
+                        f"↔ «{c.new_entry.text[:100]}» ({c.new_entry.source})"
+                    )
+                lines.append("")
+    except Exception as exc:  # noqa: BLE001 — optional diagnostic layer never blocks the morning brief
+        print(f"  [nli-conflicts skipped: {type(exc).__name__}]")
+
     return "\n".join(lines)
 
 
@@ -348,6 +368,27 @@ def main() -> None:
         out = g / "_Сегодня.md"
         safe_write.write_text(out, brief + "\n")   # обрыв не оставит обрезанный бриф (аудит 13.09, GLM M3)
         print(f"{g.name}: бриф записан ({out})")
+        # Sleep-time предсборка под старт демона (связана с датой и graph_id).
+        try:
+            cfg = graphs.load_config()
+            primary = graphs.graph_dir(cfg)
+            if ((cfg.get("sufler") or {}).get("daily_graph_prep") is True
+                    and primary is not None and g.resolve() == primary.resolve()):
+                proj = graphs.open_projection(g, sync=True, min_sync_interval_s=30.0)
+                prep_path = resolve_root(__file__) / "data" / "meeting_prep_today.md"
+                gid = temporal_ledger.graph_identity_hash(g)
+                prep_doc = temporal_ledger.compile_meeting_prep_doc(
+                    proj,
+                    graph_id=gid,
+                    today=dt.date.today().isoformat(),
+                )
+                if prep_path.is_symlink() or prep_path.parent.is_symlink():
+                    raise ValueError("unsafe prep path")
+                prep_path.parent.mkdir(parents=True, exist_ok=True)
+                # Invalidate yesterday's or previously generated content atomically.
+                safe_write.write_text(prep_path, prep_doc, mode=0o600)
+        except Exception as exc:  # noqa: BLE001 — optional prep never breaks morning_brief
+            print(f"{g.name}: предсборка дня пропущена ({type(exc).__name__})")
 
 
 if __name__ == "__main__":
