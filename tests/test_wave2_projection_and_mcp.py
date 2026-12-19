@@ -101,6 +101,14 @@ def test_typed_edges_intent_routing_and_archive_decisions(tmp_path: pathlib.Path
     no_arch = proj.decisions(topic="Шлюз", include_archive=False)
     assert all(d["in_archive"] == 0 for d in no_arch)
 
+    assert proj.node_card("Минутки") is None
+    assert proj.node_card("Минутки", include_archive=True) is not None
+    assert proj.dossier_sections("люз")["rel"] == "Досье/Шлюз.md"
+    assert not proj.decisions(since="2099-01-01")
+    for status in ("unknown", "' OR 1=1 --"):
+        assert not proj.decisions(status=status)
+        assert not proj.open_loops(status=status)
+
     # Bi-temporal status parsed cleanly
     sup = [d for d in proj.decisions(include_archive=True) if d["status"] == "superseded"]
     assert len(sup) == 1

@@ -539,7 +539,10 @@ class GraphProjection:
                     conn.execute(stmt)
             conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_sig', ?)",
                          (self._schema_sig,))
-            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            # SQLite PRAGMAs do not support bound parameters.
+            conn.execute("PRAGMA user_version = 1")
+            if not self._schema_matches(conn):
+                raise ValueError("projection schema version mismatch")
 
     def _role_for(self, rel: str, in_archive: bool) -> str:
         if self.schema.is_dossier(rel):
@@ -725,23 +728,22 @@ class GraphProjection:
         q = _norm_key(name_or_rel)
         if not q:
             return None
-        arch_clause = "" if include_archive else "AND in_archive = 0"
         row = conn.execute(
-            f"SELECT * FROM files WHERE key = ? AND stub_to = '' {arch_clause} LIMIT 1", (q,)
+            "SELECT * FROM files WHERE key = ? AND stub_to = '' AND (? OR in_archive = 0) LIMIT 1", (q, include_archive)
         ).fetchone()
         if row is not None:
             return row
         row = conn.execute(
-            f"SELECT * FROM files WHERE stem = ? AND stub_to = '' {arch_clause} "
-            f"ORDER BY role = 'node' DESC, rel LIMIT 1", (q,)
+            "SELECT * FROM files WHERE stem = ? AND stub_to = '' AND (? OR in_archive = 0) "
+            "ORDER BY role = 'node' DESC, rel LIMIT 1", (q, include_archive)
         ).fetchone()
         if row is not None:
             return row
         esc = f"%{_escape_like(q)}%"
         return conn.execute(
-            f"SELECT * FROM files WHERE (key LIKE ? ESCAPE '\\' OR stem LIKE ? ESCAPE '\\') "
-            f"AND stub_to = '' {arch_clause} ORDER BY role = 'node' DESC, rel LIMIT 1",
-            (esc, esc),
+            "SELECT * FROM files WHERE (key LIKE ? ESCAPE '\\' OR stem LIKE ? ESCAPE '\\') "
+            "AND stub_to = '' AND (? OR in_archive = 0) ORDER BY role = 'node' DESC, rel LIMIT 1",
+            (esc, esc, include_archive),
         ).fetchone()
 
     def search_fts(self, query: str, *, limit: int = 10, include_archive: bool = False) -> list[dict]:
@@ -750,14 +752,13 @@ class GraphProjection:
         if not ftsq or limit <= 0:
             return []
         with self._connect() as conn:
-            arch_clause = "" if include_archive else "AND f.in_archive = 0"
             rows = conn.execute(
-                f"SELECT f.rel, f.title, f.role, f.doc_date, f.in_archive, "
-                f"snippet(docs_fts, 2, '[', ']', '...', 24) AS snippet, bm25(docs_fts) AS rank "
-                f"FROM docs_fts JOIN files f ON f.rel = docs_fts.rel "
-                f"WHERE docs_fts MATCH ? AND f.stub_to = '' {arch_clause} "
-                f"ORDER BY rank ASC LIMIT ?",
-                (ftsq, limit),
+                "SELECT f.rel, f.title, f.role, f.doc_date, f.in_archive, "
+                "snippet(docs_fts, 2, '[', ']', '...', 24) AS snippet, bm25(docs_fts) AS rank "
+                "FROM docs_fts JOIN files f ON f.rel = docs_fts.rel "
+                "WHERE docs_fts MATCH ? AND f.stub_to = '' AND (? OR f.in_archive = 0) "
+                "ORDER BY rank ASC LIMIT ?",
+                (ftsq, include_archive, limit),
             ).fetchall()
             return [dict(r) for r in rows]
 
@@ -771,7 +772,6 @@ class GraphProjection:
             rel = row["rel"]
             key = row["key"]
             stem = row["stem"]
-            arch_edge_join = "" if include_archive else "JOIN files sf ON sf.rel = e.src_rel AND sf.in_archive = 0"
             outgoing = [
                 dict(r) for r in conn.execute(
                     "SELECT dst_raw, dst_key, rel_type, context_line, edge_date "
@@ -781,10 +781,11 @@ class GraphProjection:
             ]
             incoming = [
                 dict(r) for r in conn.execute(
-                    f"SELECT e.src_rel, e.rel_type, e.context_line, e.edge_date "
-                    f"FROM edges e {arch_edge_join} WHERE e.dst_key = ? OR e.dst_key = ? "
-                    f"ORDER BY e.edge_date DESC, e.rel_type, e.src_rel LIMIT ?",
-                    (key, stem, edge_limit),
+                    "SELECT e.src_rel, e.rel_type, e.context_line, e.edge_date "
+                    "FROM edges e JOIN files sf ON sf.rel = e.src_rel "
+                    "WHERE (e.dst_key = ? OR e.dst_key = ?) AND (? OR sf.in_archive = 0) "
+                    "ORDER BY e.edge_date DESC, e.rel_type, e.src_rel LIMIT ?",
+                    (key, stem, include_archive, edge_limit),
                 ).fetchall()
             ]
             facts = [
@@ -823,7 +824,6 @@ class GraphProjection:
             start = self._resolve_file(conn, name_or_rel, include_archive=include_archive)
             if start is None:
                 return []
-            arch_clause = "" if include_archive else "AND in_archive = 0"
             visited = {start["rel"]}
             frontier = [(start["rel"], start["key"], start["stem"])]
             results: list[dict] = []
@@ -839,9 +839,9 @@ class GraphProjection:
                         if allowed and e["rel_type"] not in allowed:
                             continue
                         target = conn.execute(
-                            f"SELECT rel, key, stem, title, role, doc_date FROM files "
-                            f"WHERE (key = ? OR stem = ?) AND stub_to = '' {arch_clause} LIMIT 1",
-                            (e["dst_key"], e["dst_key"]),
+                            "SELECT rel, key, stem, title, role, doc_date FROM files "
+                            "WHERE (key = ? OR stem = ?) AND stub_to = '' AND (? OR in_archive = 0) LIMIT 1",
+                            (e["dst_key"], e["dst_key"], include_archive),
                         ).fetchone()
                         if target and target["rel"] not in visited:
                             visited.add(target["rel"])
@@ -869,9 +869,9 @@ class GraphProjection:
                         if e["src_rel"] in visited:
                             continue
                         target = conn.execute(
-                            f"SELECT rel, key, stem, title, role, doc_date FROM files "
-                            f"WHERE rel = ? AND stub_to = '' {arch_clause} LIMIT 1",
-                            (e["src_rel"],),
+                            "SELECT rel, key, stem, title, role, doc_date FROM files "
+                            "WHERE rel = ? AND stub_to = '' AND (? OR in_archive = 0) LIMIT 1",
+                            (e["src_rel"], include_archive),
                         ).fetchone()
                         if target:
                             visited.add(target["rel"])
@@ -899,22 +899,16 @@ class GraphProjection:
         if limit <= 0:
             return []
         with self._connect() as conn:
-            clauses = ["kind IN ('open_loop', 'blocker')"]
-            params: list[object] = []
-            if status and status != "all":
-                clauses.append("status IN ('open', 'active')" if status == "open" else "status = ?")
-                if status != "open":
-                    params.append(status)
-            if not include_archive:
-                clauses.append("in_archive = 0")
+            selected = status if status and status != "all" else None
             p_fold = fold(person.strip())
             t_fold = fold(topic.strip())
             out: list[dict] = []
             cursor = conn.execute(
-                f"SELECT rel, kind, status, text, valid_from, owner, section, in_archive "
-                f"FROM facts WHERE {' AND '.join(clauses)} "
-                f"ORDER BY valid_from DESC, id DESC",
-                tuple(params),
+                "SELECT rel, kind, status, text, valid_from, owner, section, in_archive "
+                "FROM facts WHERE kind IN ('open_loop', 'blocker') AND (:archive OR in_archive = 0) "
+                "AND (:status IS NULL OR status = :status OR (:status = 'open' AND status = 'active')) "
+                "ORDER BY valid_from DESC, id DESC",
+                {"archive": include_archive, "status": selected},
             )
             for r in cursor:
                 d = dict(r)
@@ -933,23 +927,15 @@ class GraphProjection:
         if limit <= 0:
             return []
         with self._connect() as conn:
-            clauses = ["kind = 'decision'"]
-            params: list[object] = []
-            if status and status != "all":
-                clauses.append("status = ?")
-                params.append(status)
-            if since:
-                clauses.append("valid_from >= ?")
-                params.append(since)
-            if not include_archive:
-                clauses.append("in_archive = 0")
+            selected = status if status and status != "all" else None
             t_fold = fold(topic.strip())
             out: list[dict] = []
             cursor = conn.execute(
-                f"SELECT rel, status, text, valid_from, superseded_by, owner, section, in_archive "
-                f"FROM facts WHERE {' AND '.join(clauses)} "
-                f"ORDER BY valid_from DESC, id DESC",
-                tuple(params),
+                "SELECT rel, status, text, valid_from, superseded_by, owner, section, in_archive "
+                "FROM facts WHERE kind = 'decision' AND (:archive OR in_archive = 0) "
+                "AND (:status IS NULL OR status = :status) AND (:since IS NULL OR valid_from >= :since) "
+                "ORDER BY valid_from DESC, id DESC",
+                {"archive": include_archive, "status": selected, "since": since or None},
             )
             for r in cursor:
                 d = dict(r)
@@ -967,16 +953,16 @@ class GraphProjection:
             q = _norm_key(topic_or_rel)
             if not q:
                 return None
-            arch_clause = "" if include_archive else "AND in_archive = 0"
             row = conn.execute(
-                f"SELECT * FROM files WHERE role = 'dossier' AND stub_to = '' {arch_clause} "
-                f"AND (key = ? OR stem = ?) LIMIT 1",
-                (q, q),
+                "SELECT * FROM files WHERE role = 'dossier' AND stub_to = '' AND (? OR in_archive = 0) "
+                "AND (key = ? OR stem = ?) LIMIT 1",
+                (include_archive, q, q),
             ).fetchone()
             if row is None:
                 # Case-insensitive fold match in Python (SQLite LIKE is ASCII-only for case folding)
                 for cand in conn.execute(
-                    f"SELECT * FROM files WHERE role = 'dossier' AND stub_to = '' {arch_clause} ORDER BY stem"
+                    "SELECT * FROM files WHERE role = 'dossier' AND stub_to = '' AND (? OR in_archive = 0) ORDER BY stem",
+                    (include_archive,),
                 ).fetchall():
                     if q in cand["stem"] or q in fold(cand["title"]):
                         row = cand
