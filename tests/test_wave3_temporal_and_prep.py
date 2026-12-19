@@ -183,6 +183,17 @@ def test_sleep_time_meeting_prep_contract_and_daemon_context(tmp_path: pathlib.P
     assert "SLA 200 мс" in ctx_fresh
     assert "Общий MOC" in ctx_fresh
 
+    # A full map and two recent meetings still leave room for an opted-in brief.
+    _write(g / "_MOC.md", "# Общий MOC\n" + "x" * 1500)
+    for day in ("13", "14"):
+        _write(g / f"Встречи/2026-10-{day}.md", f"Meeting {day}\n" + "y" * 1000)
+    full = daemon.load_graph_context(cfg)
+    assert len(full) <= 2500
+    assert full.startswith("# Общий MOC")
+    assert "Meeting 13" in full and "Meeting 14" in full
+    assert "Подготовка к встречам дня" in full
+    assert "SLA 200 мс" in full
+
     # Wrong graph_id is strictly rejected
     assert tl.read_valid_meeting_prep(
         prep_file, data_dir=data_root / "data",

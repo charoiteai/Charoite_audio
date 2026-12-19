@@ -456,6 +456,7 @@ def load_graph_context(cfg: dict) -> str:
     limit = int(cfg["sufler"].get("graph_context_chars", 2500))
     if gdir is None or not gdir.exists():
         return ""
+    separator = "\n---\n"
     parts: list[str] = []
     moc = gdir / "_MOC.md"
     if moc.exists():
@@ -474,8 +475,14 @@ def load_graph_context(cfg: dict) -> str:
             today=dt.date.today().isoformat(),
         )
         if prep:
+            # Reserve at most a quarter for the brief when the existing context is full.
+            reserve = min(len(prep), 1200, limit // 4)
+            available = max(0, limit - reserve - len(separator) * len(parts))
+            total = sum(map(len, parts))
+            if total > available:
+                parts = [part[:len(part) * available // total] for part in parts]
             parts.append(prep[:1200])
-    return "\n---\n".join(parts)[:limit]
+    return separator.join(parts)[:limit]
 
 
 def _prune_graph_logs(cfg: dict) -> None:
