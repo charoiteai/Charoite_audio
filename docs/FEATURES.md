@@ -37,7 +37,7 @@
 - **Archive Q&A and briefs (`src/brain.py`, `src/charoite_graph/graph_search.py`)** — hybrid lexical + semantic search (`bge-m3`, `scripts/graph_search_index.py`) with Russian morphology, CJK support, dossier-first lookup and 40%-per-source context budgeting.
 - **Nightly cycle (`scripts/nightly.sh`)** — installed via `launchd` in one click from Settings: refreshes topic dossiers (`src/charoite_graph/dossier.py`, `scripts/nightly_dossier.py`, optional cloud review via `scripts/nightly_dossier_review.py`), runs Tier-3 semantic core revision (`src/tier3.py`, `src/nli.py`, `scripts/tier3_cores.py`), deduplicates graph/archive (`scripts/dedup_graph.py`, `scripts/dedup_archive.py`), checks graph health (`scripts/graph_doctor.py`), and prepares a morning brief (`scripts/morning_brief.py`).
 - **Multiple chat engines (`src/llm.py`)** — `llm.engine: ollama` (default), MLX server, or opt-in `cloud` gateway (`sufler.cloud_engine: true`).
-- **Claude Code & MCP server (`src/mcp_server.py`)** — exposes live meeting tools (status, transcript, notes, hints, minutes, graph update) plus read-only memory tools (`sufler_search_memory`, `sufler_dossier`, `sufler_meetings`, `sufler_tasks`) strictly within `CHAROITE_ROOT`.
+- **Claude Code & MCP server (`src/mcp_server.py`)** — exposes live meeting tools (status, transcript, notes, hints, minutes, graph update) plus read-only memory tools (`sufler_search_memory`, `sufler_dossier`, `sufler_meetings`, `sufler_tasks`, `sufler_node`, `sufler_open_loops`, `sufler_timeline`, `sufler_dossier_sections`) strictly within `CHAROITE_ROOT`.
 
 ### Dictation, notes and import
 

@@ -68,7 +68,7 @@ import voice_pitch  # noqa: E402
 from audio import AudioHub, keep_days_refusal, resolve_record_keep_days  # noqa: E402
 from llm import LLM  # noqa: E402
 from stt import STT  # noqa: E402
-from transcript import MINUTES_DRAFT_MARK, Transcript, is_noise  # noqa: E402
+from transcript import MINUTES_DRAFT_MARK, Transcript, _speech_speakers, is_noise  # noqa: E402
 
 import brain  # noqa: E402
 import file_locks  # noqa: E402
@@ -449,17 +449,30 @@ def start_brief(cfg: dict) -> str:
 
 
 def load_graph_context(cfg: dict) -> str:
-    """Память прошлых встреч из Obsidian-графа: MOC + две последние встречи."""
+    """Память прошлых встреч из Obsidian-графа: MOC + свежая предсборка дня (по дате и ID графа) + последние встречи."""
+    from charoite_graph import temporal_ledger
+
     gdir = graphs.graph_dir(cfg)
     limit = int(cfg["sufler"].get("graph_context_chars", 2500))
     if gdir is None or not gdir.exists():
         return ""
     parts: list[str] = []
+    data_dir = _root() / "data"
+    prep_text = temporal_ledger.read_valid_meeting_prep(
+        data_dir / "meeting_prep_today.md",
+        data_dir=data_dir,
+        expected_graph_id=temporal_ledger.graph_identity_hash(gdir),
+        today=dt.date.today().isoformat(),
+    )
+    if prep_text:
+        parts.append(prep_text[:min(1200, limit)])
     moc = gdir / "_MOC.md"
     if moc.exists():
-        parts.append(moc.read_text(encoding="utf-8")[:1200])
+        moc_cap = 800 if prep_text else 1200
+        parts.append(moc.read_text(encoding="utf-8")[:moc_cap])
     meetings = sorted((gdir / "Встречи").glob("*.md")) if (gdir / "Встречи").exists() else []
-    for m in meetings[-2:]:
+    tail_count = 1 if prep_text else 2
+    for m in meetings[-tail_count:]:
         parts.append(m.read_text(encoding="utf-8")[:900])
     return "\n---\n".join(parts)[:limit]
 
@@ -3532,8 +3545,14 @@ def main():
         # (⚡ и авто ждут тот же lock), а сам поиск в модели не нуждается
         block = ""
         search_failed = False
+        live_tail = tr.tail(3000)
         try:  # граф и документы — память по графу в процессе демона (№250)
-            mem = brain.search(brain.ANSWER, question, cfg=cfg)
+            search_q = brain.anchor_query(
+                question,
+                topic=getattr(thread, "last_topic_title", ""),
+                speakers=_speech_speakers(live_tail),
+            )
+            mem = brain.search(brain.ANSWER, search_q, cfg=cfg)
             # шапка и оговорка — из таблицы фасада по статусу (круги 3–4 по #577):
             # слабые совпадения — модель обязана честно сказать «почти ничего» по
             # прочитанной части, а не проверенные семантикой — подавать как
@@ -3565,7 +3584,7 @@ def main():
                 # побеждает; выбор демона — умолчание.
                 kw = brain.stream_kwargs(brain.ANSWER, llm)
                 kw.setdefault("system", llm.system if search_failed else system_base)
-                for tok in llm.stream(brain.answer_prompt(question, block, tr.tail(3000)), **kw):
+                for tok in llm.stream(brain.answer_prompt(question, block, live_tail), **kw):
                     emit({"type": "hint", "text": tok, "manual": True})
                     parts.append(tok)
             except Exception as e:  # noqa: BLE001

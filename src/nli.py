@@ -51,11 +51,12 @@ _tokenizer = None
 _failed = False
 _why = ""             # причина, по которой не собралась сессия (_failed)
 _entail_index = None
+_contradict_index = None
 _cfg_cache = None     # ((путь, mtime_ns, размер), причина отказа или "")
 
 
-def _label_index(path: pathlib.Path) -> int:
-    """Не угадывать смысл логита: нужен однозначный контракт трёх классов."""
+def _label_indices(path: pathlib.Path) -> tuple[int, int]:
+    """Индексы классов (entailment, contradiction) из config.json."""
     meta = json.loads(path.read_text(encoding="utf-8"))
     labels = meta.get("id2label") if isinstance(meta, dict) else None
     if not isinstance(labels, dict) or set(labels) != {"0", "1", "2"}:
@@ -67,7 +68,12 @@ def _label_index(path: pathlib.Path) -> int:
     if set(names) != {"entailment", "neutral", "contradiction"}:
         raise ValueError("метки id2label не из entailment/neutral/contradiction: "
                          f"{[labels[str(i)] for i in range(3)]}")
-    return names.index("entailment")
+    return names.index("entailment"), names.index("contradiction")
+
+
+def _label_index(path: pathlib.Path) -> int:
+    """Не угадывать смысл логита: нужен однозначный контракт трёх классов."""
+    return _label_indices(path)[0]
 
 
 def _problem() -> str:
@@ -129,7 +135,7 @@ def is_available() -> bool:
 
 
 def _load():
-    global _session, _tokenizer, _failed, _why, _entail_index
+    global _session, _tokenizer, _failed, _why, _entail_index, _contradict_index
     with _lock:
         if _session is not None or _failed:
             return
@@ -137,7 +143,7 @@ def _load():
             import onnxruntime as ort
             from tokenizers import Tokenizer
 
-            _entail_index = _label_index(_dir() / "config.json")
+            _entail_index, _contradict_index = _label_indices(_dir() / "config.json")
             _tokenizer = Tokenizer.from_file(str(_dir() / "tokenizer.json"))
             # один поток: NLI зовётся из фоновых потоков демона, где рядом
             # живёт STT — не отбирать у него ядра ради миллисекунд
@@ -166,17 +172,12 @@ def ready() -> bool:
     return _session is not None
 
 
-def entail_prob(premise: str, hypothesis: str) -> float:
-    """P(entailment): насколько из premise СЛЕДУЕТ hypothesis.
-
-    0.0 — если нет файлов/пакетов или сессия не собралась. Выход модели не из
-    трёх конечных логитов — SeamTransportError.
-    """
+def _softmax_probs(premise: str, hypothesis: str):
     if not is_available():
-        return 0.0
+        return None
     _load()
     if _session is None:
-        return 0.0
+        return None
     import numpy as np
 
     enc = _tokenizer.encode(premise, hypothesis)
@@ -195,7 +196,26 @@ def entail_prob(premise: str, hypothesis: str) -> float:
         raise SeamTransportError("NLI: выход не соответствует контракту трёх классов")
     # softmax: порядок классов проверен по config.json при загрузке.
     e = np.exp(logits - logits.max())
-    return float((e / e.sum())[_entail_index])
+    return e / e.sum()
+
+
+def entail_prob(premise: str, hypothesis: str) -> float:
+    """P(entailment): насколько из premise СЛЕДУЕТ hypothesis.
+
+    0.0 — если нет файлов/пакетов или сессия не собралась. Выход модели не из
+    трёх конечных логитов — SeamTransportError.
+    """
+    probs = _softmax_probs(premise, hypothesis)
+    return 0.0 if probs is None else float(probs[_entail_index])
+
+
+def contradict_prob(premise: str, hypothesis: str) -> float:
+    """P(contradiction): насколько hypothesis ПРОТИВОРЕЧИТ premise.
+
+    Использует ту же локальную ONNX-модель NLI (порядок классов проверен по config.json).
+    """
+    probs = _softmax_probs(premise, hypothesis)
+    return 0.0 if probs is None else float(probs[_contradict_index])
 
 
 def is_duplicate(a: str, b: str, threshold: float = 0.75) -> bool:

@@ -43,7 +43,10 @@
       "charoite_graph.dossier",
       "charoite_graph.graph_search",
       "charoite_graph.graph_schema",
-      "charoite_graph.text_norm"
+      "charoite_graph.text_norm",
+      "charoite_graph.ppr",
+      "charoite_graph.graph_projection",
+      "charoite_graph.temporal_ledger"
     ],
     "cloud": [
       "cloud",
@@ -164,7 +167,9 @@
   "package_entries": {
     "charoite_graph.cli": "командная строка charoite-graph index|search <папка> — пользователь колеса ищет по своей папке без приложения и без окружения (№323 PR 2)",
     "charoite_graph.embed_door": "векторы по адресу модели — пользователь пакета собирает пару «векторизатор и имя» без приложения (№462, №323 PR 1)",
-    "charoite_graph.graph_search": "поиск по графу ссылок с русской морфологией — поверхность пакета с первого колеса (№424, №427)"
+    "charoite_graph.graph_search": "поиск по графу ссылок с русской морфологией — поверхность пакета с первого колеса (№424, №427)",
+    "charoite_graph.graph_projection": "пересобираемая локальная SQLite-проекция поверх Markdown-графа: FTS5, типизированные рёбра, карточка узла, открытые нити, хронология решений и двуступенчатое чтение разделов",
+    "charoite_graph.temporal_ledger": "би-темпоральный журнал решений (valid_from/superseded_by), сверка противоречий и sleep-time предсборка встреч дня"
   },
   "layer_overrides": {
     "tier3": {
