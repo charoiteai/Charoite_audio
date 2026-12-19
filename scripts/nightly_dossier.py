@@ -732,7 +732,7 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT, *,
     body = ""
     fell_back: list = []
     entry_members = members
-    is_partial = False
+    partial_progress: tuple[int, int, Exception] | None = None
     if decision.action == "add":
         with dossier_incremental.budget_guard(budget_check, remaining_s=remaining_s), \
              dossier_incremental.batch_audit_mode(True):
@@ -771,14 +771,11 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT, *,
                                                   committed=committed_accepted, stop_exc=tail_stop)
                         # Only budget exhaustion can return a prefix. Validation failures propagate.
                         if tail_stop:
-                            is_partial = True
-                            g.late += 1
-                            print(f"  ◐ {theme}: частичный прогресс {len(committed_accepted)}/{len(accepted)} "
-                                  f"источников (остановлено по бюджету: {tail_stop[0]}) — без карантина, остаток на следующую ночь")
+                            partial_progress = (len(committed_accepted), len(accepted), tail_stop[0])
                 with telemetry.stage(telemetry.Stage.APPEND_COMMIT):
                     text = _append_result(loaded, body if committed_accepted else None,
-                                          committed_accepted, rejected, g, fp, partial=is_partial)
-                    if is_partial:
+                                          committed_accepted, rejected, g, fp, partial=bool(partial_progress))
+                    if partial_progress:
                         composed = dossier.composition(text, schema=CHAROITE)
                         if not composed:
                             raise dossier_incremental.Refused("missing partial dossier composition",
@@ -957,13 +954,18 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT, *,
             g.keep(theme, members, dossier.load_dossier(path), fp)
             return gen_s
     g.built += 1
+    if partial_progress:
+        completed, total, stop = partial_progress
+        g.late += 1
+        print(f"  ◐ {theme}: частичный прогресс {completed}/{total} источников "
+              f"(остановлено по бюджету: {stop}) — без карантина, остаток на следующую ночь")
     if topic_key:
         g.quarantine_clears.add(topic_key)
         g.quarantine_failures.pop(topic_key, None)
     if copy is not None:
         print(f"  копия прежнего досье: {CHAROITE.dossier_dir}/.backup/{g.stamp}/")
     print(f"  ✓ {g.graph.name} · {theme}: {len(entry_members)} источников, {len(body)} зн., {gen_s:.0f}с")
-    stored_fp = dossier.read_fingerprint(loaded) if is_partial else fp
+    stored_fp = dossier.read_fingerprint(loaded) if partial_progress else fp
     g.entries[theme] = {
         "тема": theme, "файл": f"{CHAROITE.dossier_dir}/{theme}.md",
         "источников": len(entry_members), "собрано": g.today, "отпечаток": stored_fp,

@@ -11,7 +11,6 @@ import pytest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-import charoite_paths  # noqa: E402
 from charoite_graph import dossier  # noqa: E402
 from charoite_schema import CHAROITE  # noqa: E402
 
@@ -49,8 +48,6 @@ class _Clock:
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
-    prev_root = charoite_paths.resolve_root(charoite_paths.__file__)
-    data_root = tmp_path / "data_root"
     nd = _load_nightly()
     clk = _Clock(1000.0)
     wall = _Clock(1_800_000_000.0)
@@ -69,11 +66,10 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(nd, "wall_clock", wall)
     monkeypatch.setattr(nd, "datetime", _AdvancingDatetime)
     monkeypatch.setattr(nd.live_gate, "night_window_open", lambda *a, **k: True)
-    try:
-        charoite_paths.use_data_root(data_root, replace=True)
-        yield data_root, nd, clk, wall
-    finally:
-        charoite_paths.use_data_root(prev_root, replace=True)
+    # The autouse fixture in conftest owns publication and cleanup.
+    data_root = nd._root()
+    assert data_root.resolve().is_relative_to(tmp_path.resolve())
+    return data_root, nd, clk, wall
 
 
 def _make_graph(
@@ -426,7 +422,7 @@ def test_retry_split_only_commits_verifiable_prefix(tmp_path, monkeypatch, env, 
 
     assert calls == [["этап1кварц", "этап2циркон"], ["этап1кварц"], ["этап2циркон"]]
     if missing_composition:
-        assert g_run.built == 0 and g_run.отказы == 1
+        assert g_run.built == 0 and g_run.отказы == 1 and g_run.late == 0
         assert dpath.read_bytes() == before
         return
     assert g_run.built == 1 and g_run.late == 1 and g_run.skipped == 0 and g_run.отказы == 0
