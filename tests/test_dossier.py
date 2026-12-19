@@ -938,10 +938,10 @@ def test_scan_snapshot_collapses_duplicate_name_warnings_and_respects_flags(tmp_
     (g / "Ядра" / "Шлюз.md").write_text("# Шлюз\nЯдро.\n", encoding="utf-8")
     (g / "Системы" / "Шлюз.md").write_text("# Шлюз\nСистема.\n", encoding="utf-8")
     for idx in range(1, 6):
-        sub = g / "Встречи-архив" / f"2026-07-0{idx} 10-00 — Встреча {idx}"
+        sub = g / "Документация" / f"Проект {idx}"
         sub.mkdir(parents=True)
         body = "подробный текст " * idx if idx == 4 else "короткий"
-        (sub / "Саммари.md").write_text(f"# Саммари\n{body}\n", encoding="utf-8")
+        (sub / "Отчёт.md").write_text(f"# Отчёт\n{body}\n", encoding="utf-8")
     bad = g / "Люди" / "Битый.md"
     bad.parent.mkdir()
     bad.write_bytes(b"# \xff\xfe\n")
@@ -951,12 +951,12 @@ def test_scan_snapshot_collapses_duplicate_name_warnings_and_respects_flags(tmp_
     dup_lines = [line for line in lines if line.startswith("досье: имя «")]
     assert len(dup_lines) == 2
     assert dup_lines[0] == (
-        "досье: имя «Саммари» занято 5× — беру Встречи-архив/2026-07-04 10-00 — Встреча 4/Саммари.md, "
-        "пропущено ещё 4 (напр. Встречи-архив/2026-07-01 10-00 — Встреча 1/Саммари.md)"
+        "досье: имя «Отчёт» занято 5× — беру Документация/Проект 4/Отчёт.md, "
+        "пропущено ещё 4 (напр. Документация/Проект 1/Отчёт.md)"
     )
     assert dup_lines[1] == "досье: имя «Шлюз» занято дважды — беру Ядра/Шлюз.md, пропускаю Системы/Шлюз.md"
     assert snap.files["Шлюз"]["rel"] == "Ядра/Шлюз.md"
-    assert snap.files["Саммари"]["rel"] == "Встречи-архив/2026-07-04 10-00 — Встреча 4/Саммари.md"
+    assert snap.files["Отчёт"]["rel"] == "Документация/Проект 4/Отчёт.md"
     assert any("не в UTF-8" in line for line in lines)
 
     # Повторный скан проверки под замком (warn_damaged=False) молчит про дубли и битый UTF-8.
@@ -981,3 +981,86 @@ def test_scan_snapshot_collapses_duplicate_name_warnings_and_respects_flags(tmp_
     (g / CHAROITE.dossier_dir).mkdir()
     dossier.rebuild_index(g, schema=CHAROITE)
     assert "досье: имя «" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_scan_snapshot_filters_archive_bundle_artifacts_before_dedup(tmp_path, capsys, strict):
+    """№1305: пофайловые бандлы Встречи-архив/<встреча>/*.md отсекаются до дедупликации
+    и не попадают в кластеры, а плоские архивные встречи и подпапки Встречи/ сохраняются."""
+    import dataclasses
+
+    g = tmp_path / "graph"
+    (g / "Ядра").mkdir(parents=True)
+    (g / "Ядра" / "Контур.md").write_text("# Контур\n", encoding="utf-8")
+    # 1. Плоская архивная встреча (глубина 2) — сохраняется
+    (g / "Встречи-архив").mkdir()
+    (g / "Встречи-архив" / "2026-01-01_старое.md").write_text("[[Ядра/Контур]]\n", encoding="utf-8")
+    # 2. Вложенная встреча в активной папке Встречи/ (глубина 3, не excluded) — сохраняется
+    (g / "Встречи" / "2026-05-01").mkdir(parents=True)
+    (g / "Встречи" / "2026-05-01" / "sync.md").write_text("[[Ядра/Контур]]\n", encoding="utf-8")
+    # 3. Не-встречная исключённая папка (excluded, но не meeting_folder) — сохраняется
+    schema = dataclasses.replace(CHAROITE, exclude_dirs=CHAROITE.exclude_dirs + ("Черновики",))
+    (g / "Черновики" / "sub").mkdir(parents=True)
+    (g / "Черновики" / "sub" / "Заметка.md").write_text("[[Ядра/Контур]]\n", encoding="utf-8")
+    # 4. Пофайловые артефакты в Встречи-архив/<встреча>/ (глубина 3 и 4) — отсекаются до дедупликации
+    for idx in range(1, 4):
+        sub = g / "Встречи-архив" / f"2026-07-0{idx} 10-00 — Встреча {idx}"
+        sub.mkdir(parents=True)
+        (sub / "Саммари.md").write_text("# Саммари\n[[Ядра/Контур]]\n" + "д" * (500 * idx), encoding="utf-8")
+        (sub / "Ревизия Claude.md").write_text("# Ревизия\n[[Ядра/Контур]]\n" + "р" * 2000, encoding="utf-8")
+    deep = g / "Встречи-архив" / "2026-07-01 10-00 — Встреча 1" / "extra"
+    deep.mkdir()
+    (deep / "Вложение.md").write_text("[[Ядра/Контур]]\n", encoding="utf-8")
+    # 5. Обычный документ с тем же именем «Саммари» в Документация не вытесняется архивным артефактом
+    (g / "Документация").mkdir()
+    (g / "Документация" / "Саммари.md").write_text("короткий\n", encoding="utf-8")
+
+    snap = dossier.scan_snapshot(g, schema=schema, strict=strict)
+    out = capsys.readouterr().out
+    assert "досье: имя «" not in out
+    assert "Ревизия Claude" not in snap.files
+    assert "Вложение" not in snap.files
+    assert snap.files["Саммари"]["rel"] == "Документация/Саммари.md"
+    assert "2026-01-01_старое" in snap.files
+    assert "sync" in snap.files
+    assert "Заметка" in snap.files
+    cl = dossier.clusters(snap.files, snap.backlinks, schema=schema)
+    assert "Ревизия Claude" not in cl["Контур"]
+    assert "2026-01-01_старое" in cl["Контур"] and "sync" in cl["Контур"] and "Заметка" in cl["Контур"]
+
+
+def test_strict_scan_prunes_archive_subdirectories_without_descending(tmp_path, monkeypatch):
+    """№1305: strict=True не заходит в подпапки Встречи-архив/<встреча>/ (проверка через os.scandir)."""
+    import os as _os
+
+    g = tmp_path / "graph"
+    (g / "Ядра").mkdir(parents=True)
+    (g / "Ядра" / "Контур.md").write_text("# Контур\n", encoding="utf-8")
+    sub = g / "Встречи-архив" / "2026-07-01 10-00 — Встреча"
+    sub.mkdir(parents=True)
+    (sub / "Саммари.md").write_text("[[Ядра/Контур]]\n", encoding="utf-8")
+    (g / "Встречи-архив" / "2026-01-01_плоская.md").write_text("[[Ядра/Контур]]\n", encoding="utf-8")
+    active_sub = g / "Встречи" / "2026-05-01"
+    active_sub.mkdir(parents=True)
+    (active_sub / "sync.md").write_text("[[Ядра/Контур]]\n", encoding="utf-8")
+
+    visited: list[pathlib.Path] = []
+    real_scandir = _os.scandir
+
+    def spy_scandir(path="."):
+        visited.append(pathlib.Path(path).resolve())
+        return real_scandir(path)
+
+    monkeypatch.setattr(_os, "scandir", spy_scandir)
+    yielded = list(dossier._strict_source_paths(g, CHAROITE))
+    assert sub.resolve() not in visited
+    assert active_sub.resolve() in visited
+    assert (g / "Встречи-архив" / "2026-01-01_плоская.md") in yielded
+    assert (sub / "Саммари.md") not in yielded
+
+    visited.clear()
+    snap = dossier.scan_snapshot(g, schema=CHAROITE, strict=True)
+    assert sub.resolve() not in visited
+    assert "2026-01-01_плоская" in snap.files
+    assert "sync" in snap.files
+    assert "Саммари" not in snap.files

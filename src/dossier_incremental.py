@@ -7,6 +7,9 @@ of the source. The caller owns graph locks, snapshots, backup and publication.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
 import hashlib
 import json
 import re
@@ -35,6 +38,65 @@ class Refused(ValueError):
             for claim, note in rejected_claim_notes
             if isinstance(claim, str) and claim
         )
+
+
+class BudgetExhausted(Refused):
+    """Operational stop: step or per-topic time budget ran out; never quarantines."""
+
+
+_BUDGET_GUARD: ContextVar[Callable[[], str | None] | None] = ContextVar(
+    "dossier_budget_guard", default=None,
+)
+_BUDGET_REMAINING: ContextVar[Callable[[], float | None] | None] = ContextVar(
+    "dossier_budget_remaining", default=None,
+)
+_BATCH_AUDIT: ContextVar[bool] = ContextVar("dossier_batch_audit", default=False)
+
+
+@contextmanager
+def batch_audit_mode(enabled: bool = True):
+    """Explicitly enable or disable bounded per-source batch claim auditing."""
+    tok = _BATCH_AUDIT.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _BATCH_AUDIT.reset(tok)
+
+
+@contextmanager
+def budget_guard(check: Callable[[], str | None] | None, *,
+                 remaining_s: Callable[[], float | None] | None = None):
+    """Install a per-call time budget check and optional remaining-seconds transport cap."""
+    tok_check = _BUDGET_GUARD.set(check)
+    tok_rem = _BUDGET_REMAINING.set(remaining_s)
+    try:
+        yield
+    finally:
+        _BUDGET_GUARD.reset(tok_check)
+        _BUDGET_REMAINING.reset(tok_rem)
+
+
+def _check_budget() -> None:
+    guard = _BUDGET_GUARD.get()
+    if guard is not None:
+        stop = guard()
+        if stop:
+            raise BudgetExhausted(stop, reason=telemetry.Reason.INTERRUPTED)
+
+
+def _remaining_budget_s(*, min_s: float = 5.0) -> float | None:
+    fn = _BUDGET_REMAINING.get()
+    if fn is None:
+        return None
+    rem = fn()
+    if rem is not None and rem <= 0:
+        raise BudgetExhausted("бюджет времени досье вышел", reason=telemetry.Reason.INTERRUPTED)
+    if rem is not None and rem < min_s:
+        raise BudgetExhausted(
+            f"остаток бюджета ({rem:.1f} с) меньше минимального окна вызова ({min_s:.0f} с)",
+            reason=telemetry.Reason.INTERRUPTED,
+        )
+    return rem
 
 
 class _MissingClaimQuotes(Refused):
@@ -447,6 +509,8 @@ def local_complete(prompt: str, c: dict, *, system: str, temperature: float = 0,
                    fell_back: list | None = None,
                    output_schema: dict | None = None) -> str:
     """One local transport seam, shared by generation and both judges."""
+    _check_budget()
+    _remaining_budget_s()
     local = local_config(c)
     telemetry.phase(telemetry.Phase.ADMISSION)
     # Refuse the complete input rather than silently letting the backend trim it.
@@ -490,19 +554,33 @@ def local_complete(prompt: str, c: dict, *, system: str, temperature: float = 0,
         raise Refused("adapter did not return a verified local model reference")
     if requested and model_ref != (requested if requested.endswith(":local") else requested + ":local"):
         raise Refused("verified model reference changed the requested model")
+    _check_budget()
+    rem = _remaining_budget_s()
+    timeout_s = DOC_STREAM_TIMEOUT if rem is None else tuple(min(t, rem) for t in DOC_STREAM_TIMEOUT)
     telemetry.phase(telemetry.Phase.STREAM)
     telemetry.stream_entry()
     try:
         stream_kwargs: dict = {
             "model": model_ref, "system": system, "temperature": temperature,
             "num_predict": num_predict, "think": think, "truncate": False,
-            "shift": False, "timeout": DOC_STREAM_TIMEOUT,
+            "shift": False, "timeout": timeout_s,
         }
         if output_schema is not None:
             stream_kwargs["output_schema"] = output_schema
-        out = "".join(llm.stream(prompt, **stream_kwargs)).strip()
+        parts = []
+        for part in llm.stream(prompt, **stream_kwargs):
+            _check_budget()
+            parts.append(part)
+        _check_budget()
+        out = "".join(parts).strip()
+    except BudgetExhausted:
+        raise
     except LLMHTTPError as exc:
+        _check_budget()
         telemetry.refusal(telemetry.Reason.STREAM if exc.status == 200 else telemetry.Reason.HTTP)
+        raise
+    except Exception:
+        _check_budget()
         raise
     if fell_back is not None:
         telemetry.phase(telemetry.Phase.FALLBACK)
@@ -874,14 +952,16 @@ def deterministic_check(loaded: dossier.DossierLoad, body: str, names: list[str]
 
 def validate_candidate(theme: str, loaded: dossier.DossierLoad, names: list[str],
                        files: dict, c: dict, body: str, changes: list,
-                       *, anchors: list[dict] | None = None) -> None:
+                       *, anchors: list[dict] | None = None,
+                       batch_audit: bool | None = None) -> None:
     with telemetry.stage(telemetry.Stage.DETERMINISTIC):
         deterministic_check(loaded, body, names, files, changes)
     with telemetry.stage(telemetry.Stage.SEMANTIC):
+        extra = {"batch_audit": batch_audit} if batch_audit is not None else {}
         if anchors:
-            semantic_check(theme, loaded, names, files, c, body, changes, anchors=anchors)
+            semantic_check(theme, loaded, names, files, c, body, changes, anchors=anchors, **extra)
         else:
-            semantic_check(theme, loaded, names, files, c, body, changes)
+            semantic_check(theme, loaded, names, files, c, body, changes, **extra)
 
 
 def _new_content_positions(loaded: dossier.DossierLoad, body: str, names: list[str],
@@ -1303,6 +1383,8 @@ def incremental_input(model: str, num_ctx: int | list | None = None) -> str:
         MAIN_JUDGE_SYSTEM, SEMANTIC_CHECK_ANCHOR_NOTE,
         SEMANTIC_CHECK_INSTRUCTION_PREFIX, SEMANTIC_CHECK_INSTRUCTION_SUFFIX,
         SUPPORT_AUDIT_SYSTEM, TOPIC_AUDIT_SYSTEM,
+        "per-source-batch-v1", SUPPORT_BATCH_AUDIT_SYSTEM, TOPIC_BATCH_AUDIT_SYSTEM,
+        MAX_AUDIT_BATCH_CLAIMS,
         _JUDGE_JSON_OVERFLOW_HINT, _PATCH_QUOTE_MISSING_HINT,
         sorted((k.value, v) for k, v in _APPEND_FEEDBACK_HINTS.items()),
         ADMISSION_CHARS_PER_TOKEN, MIN_AUTO_CONTEXT, MID_AUTO_CONTEXT,
@@ -1377,6 +1459,144 @@ def _audit_prompt(theme: str, loaded: dossier.DossierLoad, claim: dict,
                        "source_context": quote_context,
                        "source_quotation": claim["quote"],
                        "candidate_text": claim["text"]}, ensure_ascii=False)
+
+
+SUPPORT_BATCH_AUDIT_SYSTEM = (
+    "You verify each claim in claims[] independently against its complete source_context.\n"
+    "Apply the exact same strictness to every claim as if auditing it alone.\n"
+    'Return ONLY JSON {"items":[{"idx":0,"verdict":"accept|reject|uncertain","supported":true|false,"reason":"..."}]}.\n\n'
+    + SUPPORT_AUDIT_INSTRUCTION
+)
+TOPIC_BATCH_AUDIT_SYSTEM = (
+    "You judge each claim in claims[] independently for topic relevance.\n"
+    "Apply the exact same strictness to every claim as if auditing it alone.\n"
+    'Return ONLY JSON {"items":[{"idx":0,"verdict":"accept|reject|uncertain","relevant":true|false,"reason":"..."}]}.\n\n'
+    + TOPIC_AUDIT_INSTRUCTION
+)
+
+
+def _audit_batch_schema(field: str, count: int) -> dict:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["items"],
+        "properties": {
+            "items": {
+                "type": "array",
+                "minItems": count,
+                "maxItems": count,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["idx", "verdict", field, "reason"],
+                    "properties": {
+                        "idx": {"type": "integer", "minimum": 0, "maximum": count - 1},
+                        "verdict": {"type": "string", "enum": ["accept", "reject", "uncertain"]},
+                        field: {"type": "boolean"},
+                        "reason": {"type": "string"},
+                    },
+                },
+            },
+        },
+    }
+
+
+def _audit_batch_prompt(theme: str, loaded: dossier.DossierLoad, claims: list[dict],
+                        quote_context: str) -> str:
+    return json.dumps({
+        "topic": theme,
+        "prior_dossier": loaded.parsed.body,
+        "source_context": quote_context,
+        "claims": [
+            {"idx": idx, "source_quotation": claim["quote"], "candidate_text": claim["text"]}
+            for idx, claim in enumerate(claims)
+        ],
+    }, ensure_ascii=False)
+
+
+# Singletons use audit_claim. All larger batches reserve two claim windows, capped at the large judge limit.
+BATCH_SUPPORT_PREDICT = min(2 * AUDIT_PREDICT, MAIN_JUDGE_LARGE_PREDICT)
+MAX_AUDIT_BATCH_CLAIMS = 8
+
+
+def _audit_batch_config(c: dict, prompt: str) -> dict:
+    longest_system = max(len(SUPPORT_BATCH_AUDIT_SYSTEM), len(TOPIC_BATCH_AUDIT_SYSTEM))
+    return _stage_config(c, longest_system, prompt, BATCH_SUPPORT_PREDICT, strict_cap=True)
+
+
+def _audit_claims_batch_chunk(theme: str, loaded: dossier.DossierLoad, claims: list[dict], c: dict, *,
+                              quote_context: str, prompt: str | None = None) -> None:
+    if not isinstance(quote_context, str) or not quote_context.strip():
+        raise Refused("complete source context is required for claim audits")
+    chunk_prompt = prompt if prompt is not None else _audit_batch_prompt(theme, loaded, claims, quote_context)
+    audit_config = _audit_batch_config(c, chunk_prompt)
+    topic_predict = min(350 * len(claims), AUDIT_PREDICT)
+    for field, system, think, num_predict, st, fail_detail in (
+            ("supported", SUPPORT_BATCH_AUDIT_SYSTEM, True, BATCH_SUPPORT_PREDICT,
+             telemetry.Stage.AUDIT_SUPPORT, telemetry.Detail.AUDIT_SUPPORT_REJECTED),
+            ("relevant", TOPIC_BATCH_AUDIT_SYSTEM, False, topic_predict,
+             telemetry.Stage.AUDIT_TOPIC, telemetry.Detail.AUDIT_TOPIC_REJECTED)):
+        schema = _audit_batch_schema(field, len(claims))
+        with telemetry.stage(st):
+            verdict = _json(
+                local_complete(chunk_prompt, audit_config, system=system, num_predict=num_predict,
+                               think=think, output_schema=schema),
+                {"items"},
+                fenced=True,
+            )
+            items = verdict.get("items")
+            if not isinstance(items, list) or len(items) != len(claims):
+                telemetry.detail(fail_detail)
+                raise Refused(
+                    f"independent batch claim audit returned incomplete verdicts ({field})",
+                    detail=fail_detail,
+                    rejected_claims=tuple(cl["text"] for cl in claims),
+                )
+            seen_idx: set[int] = set()
+            rejected_texts: list[str] = []
+            rejected_notes: list[tuple[str, str]] = []
+            first_note = ""
+            for item in items:
+                if (not isinstance(item, dict)
+                        or set(item) != {"idx", "verdict", field, "reason"}
+                        or type(item["idx"]) is not int
+                        or not (0 <= item["idx"] < len(claims))
+                        or item["idx"] in seen_idx):
+                    telemetry.detail(fail_detail)
+                    raise Refused(
+                        f"independent batch claim audit returned malformed item ({field})",
+                        detail=fail_detail,
+                        rejected_claims=tuple(cl["text"] for cl in claims),
+                    )
+                seen_idx.add(item["idx"])
+                cl_text = claims[item["idx"]]["text"]
+                reason = item["reason"] if isinstance(item["reason"], str) else ""
+                if item["verdict"] != "accept" or item[field] is not True or not reason.strip():
+                    rejected_texts.append(cl_text)
+                    if reason.strip():
+                        rejected_notes.append((cl_text, reason))
+                        if not first_note:
+                            first_note = reason
+            if rejected_texts:
+                telemetry.detail(fail_detail)
+                raise Refused(
+                    f"independent claim audit was not accepted ({field})",
+                    detail=fail_detail,
+                    rejected_claims=tuple(rejected_texts),
+                    validator_note=first_note,
+                    rejected_claim_notes=tuple(rejected_notes),
+                )
+
+
+def audit_claims_batch(theme: str, loaded: dossier.DossierLoad, claims: list[dict], c: dict, *,
+                       quote_context: str) -> None:
+    """Verify all claims from one source in bounded batches (<= MAX_AUDIT_BATCH_CLAIMS) without relaxing strictness."""
+    for start in range(0, len(claims), MAX_AUDIT_BATCH_CLAIMS):
+        chunk = claims[start:start + MAX_AUDIT_BATCH_CLAIMS]
+        if len(chunk) == 1:
+            audit_claim(theme, loaded, chunk[0], c, quote_context=quote_context)
+        else:
+            _audit_claims_batch_chunk(theme, loaded, chunk, c, quote_context=quote_context)
 
 
 def audit_claim(theme: str, loaded: dossier.DossierLoad, claim: dict, c: dict, *,
@@ -1470,7 +1690,8 @@ def _resolve_judge_claims(loaded: dossier.DossierLoad, body: str, names: list[st
 
 def semantic_check(theme: str, loaded: dossier.DossierLoad, names: list[str],
                    files: dict, c: dict, body: str, changes: list,
-                   *, anchors: list[dict] | None = None) -> None:
+                   *, anchors: list[dict] | None = None,
+                   batch_audit: bool | None = None) -> None:
     """Local semantic judgment; the writer also requires deterministic_check.
 
     Exposed separately so fixed-candidate semantic acceptance can be measured
@@ -1565,15 +1786,44 @@ def semantic_check(theme: str, loaded: dossier.DossierLoad, names: list[str],
             raise
     audits = [(claim, source_text(files[claim["source"]]))
               for claim in resolved_claims]
-    # Pin one bounded window across every claim in this candidate. Switching
-    # num_ctx between claims would repeatedly reload the resident Ollama model.
+    # Explicit batching strategy: callers opt into bounded per-source batch audits
+    # without inspecting mock identities; explicit `batch_audit=False` overrides ContextVar.
+    use_batch = _BATCH_AUDIT.get() if batch_audit is None else bool(batch_audit)
+    planned_chunks: list[tuple[list[dict], str, str | None]] = []
+    if use_batch:
+        by_src: dict[str, tuple[list[dict], str]] = {}
+        for claim, source_context in audits:
+            group, _ = by_src.setdefault(claim["source"], ([], source_context))
+            group.append(claim)
+        for grp, src in by_src.values():
+            for start in range(0, len(grp), MAX_AUDIT_BATCH_CLAIMS):
+                chunk = grp[start:start + MAX_AUDIT_BATCH_CLAIMS]
+                prompt = _audit_batch_prompt(theme, loaded, chunk, src) if len(chunk) > 1 else None
+                planned_chunks.append((chunk, src, prompt))
+    # Pin one bounded window across every actual chunk in this candidate (including
+    # later chunks and single-claim tails) so num_ctx never causes model reloads or surprises.
     audit_c = c
     if audits:
-        audit_window = max(_audit_config(c, _audit_prompt(theme, loaded, claim, source))["llm"]["num_ctx"]
-                           for claim, source in audits)
-        audit_c = {**c, "llm": {**(c.get("llm") or {}), "num_ctx": audit_window}}
-    for claim, source_context in audits:
-        audit_claim(theme, loaded, claim, audit_c, quote_context=source_context)
+        if use_batch:
+            windows = [
+                _audit_batch_config(c, prompt)["llm"]["num_ctx"]
+                if prompt is not None
+                else _audit_config(c, _audit_prompt(theme, loaded, chunk[0], src))["llm"]["num_ctx"]
+                for chunk, src, prompt in planned_chunks
+            ]
+        else:
+            windows = [_audit_config(c, _audit_prompt(theme, loaded, claim, source))["llm"]["num_ctx"]
+                       for claim, source in audits]
+        audit_c = {**c, "llm": {**(c.get("llm") or {}), "num_ctx": max(windows)}}
+    if use_batch:
+        for chunk, source_context, prompt in planned_chunks:
+            if prompt is not None:
+                _audit_claims_batch_chunk(theme, loaded, chunk, audit_c, quote_context=source_context, prompt=prompt)
+            else:
+                audit_claim(theme, loaded, chunk[0], audit_c, quote_context=source_context)
+    else:
+        for claim, source_context in audits:
+            audit_claim(theme, loaded, claim, audit_c, quote_context=source_context)
 
 
 def _trim_feedback_response(raw: str) -> str:
@@ -1726,7 +1976,8 @@ def _apply_patch(loaded: dossier.DossierLoad, names: list[str], files: dict,
     return "".join(rendered), changes, anchors
 
 
-def append(theme: str, loaded: dossier.DossierLoad, names: list[str], files: dict, c: dict) -> str:
+def append(theme: str, loaded: dossier.DossierLoad, names: list[str], files: dict, c: dict, *,
+           batch_audit: bool | None = None) -> str:
     if why := loaded.refusal("edit"):
         raise Refused(why)
     if not names:
@@ -1754,11 +2005,14 @@ def append(theme: str, loaded: dossier.DossierLoad, names: list[str], files: dic
             try:
                 patch = _json(raw, {"additions", "corrections"})
                 body, changes, anchors = _apply_patch(loaded, names, files, patch)
+                extra_val = {"batch_audit": batch_audit} if batch_audit is not None else {}
                 if anchors:
-                    validate_candidate(theme, loaded, names, files, c, body, changes, anchors=anchors)
+                    validate_candidate(theme, loaded, names, files, c, body, changes, anchors=anchors, **extra_val)
                 else:
-                    validate_candidate(theme, loaded, names, files, c, body, changes)
+                    validate_candidate(theme, loaded, names, files, c, body, changes, **extra_val)
                 return body.strip()
+            except BudgetExhausted:
+                raise
             except Refused as exc:
                 detail = exc.detail or telemetry.detail_for_message(str(exc))
                 judge_json_failure = (

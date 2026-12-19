@@ -39,6 +39,7 @@ def model(tmp_path, monkeypatch):
     monkeypatch.setattr(nli, "_tokenizer", None)
     monkeypatch.setattr(nli, "_failed", False)
     monkeypatch.setattr(nli, "_entail_index", None, raising=False)
+    monkeypatch.setattr(nli, "_contradict_index", None)
     monkeypatch.setattr(nli, "_why", "", raising=False)
     monkeypatch.setattr(nli, "_cfg_cache", None, raising=False)
     monkeypatch.setattr(_Session, "logits", [8., 0., -8.])
@@ -77,10 +78,20 @@ def test_entailment_index_is_read_from_config(model, names, index):
     (model / "config.json").write_text(json.dumps(_labels(*names)))
     assert nli.ready()
     assert nli._entail_index == index
+    assert nli._label_index(model / "config.json") == index
+    contradiction = names.index("contradiction")
+    _peak_at(model, contradiction)
+    assert nli.contradict_prob("approved", "cancelled") > .99
+    assert nli.entail_prob("approved", "cancelled") < .01
     _peak_at(model, index)
     assert nli.entail_prob("approved", "approved") > .99
     _peak_at(model, (index + 1) % 3)
     assert nli.entail_prob("approved", "approved") < .01
+
+
+def test_unavailable_judge_returns_no_contradiction_or_entailment(model):
+    assert nli.contradict_prob("first", "second") == 0.0
+    assert nli.entail_prob("first", "second") == 0.0
 
 
 @pytest.mark.parametrize("meta, reason", [
@@ -165,3 +176,10 @@ def test_output_must_match_three_finite_label_logits(model, monkeypatch, logits)
     monkeypatch.setattr(nli._session, "run", lambda *a: [np.array([logits])])
     with pytest.raises(SeamTransportError):
         nli.judge().entail("a", "b")
+
+
+def test_equal_logits_assign_one_third_to_each_label(model, monkeypatch):
+    (model / "config.json").write_text(json.dumps(_labels("neutral", "contradiction", "entailment")))
+    monkeypatch.setattr(_Session, "logits", [3., 3., 3.])
+    assert nli.contradict_prob("first", "second") == pytest.approx(1 / 3)
+    assert nli.entail_prob("first", "second") == pytest.approx(1 / 3)

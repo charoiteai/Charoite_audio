@@ -68,7 +68,7 @@ import voice_pitch  # noqa: E402
 from audio import AudioHub, keep_days_refusal, resolve_record_keep_days  # noqa: E402
 from llm import LLM  # noqa: E402
 from stt import STT  # noqa: E402
-from transcript import MINUTES_DRAFT_MARK, Transcript, is_noise  # noqa: E402
+from transcript import MINUTES_DRAFT_MARK, Transcript, _speech_speakers, is_noise  # noqa: E402
 
 import brain  # noqa: E402
 import file_locks  # noqa: E402
@@ -449,11 +449,14 @@ def start_brief(cfg: dict) -> str:
 
 
 def load_graph_context(cfg: dict) -> str:
-    """Память прошлых встреч из Obsidian-графа: MOC + две последние встречи."""
+    """Память прошлых встреч из Obsidian-графа: MOC, последние встречи и по выбору локальная сводка дня."""
+    from charoite_graph import temporal_ledger
+
     gdir = graphs.graph_dir(cfg)
     limit = int(cfg["sufler"].get("graph_context_chars", 2500))
     if gdir is None or not gdir.exists():
         return ""
+    separator = "\n---\n"
     parts: list[str] = []
     moc = gdir / "_MOC.md"
     if moc.exists():
@@ -461,7 +464,25 @@ def load_graph_context(cfg: dict) -> str:
     meetings = sorted((gdir / "Встречи").glob("*.md")) if (gdir / "Встречи").exists() else []
     for m in meetings[-2:]:
         parts.append(m.read_text(encoding="utf-8")[:900])
-    return "\n---\n".join(parts)[:limit]
+    if (cfg["sufler"].get("daily_graph_prep") is True
+            and not privacy.cloud_live_enabled(cfg)
+            and privacy.llm_engine(cfg) != "cloud"
+            and privacy.is_loopback_url(privacy.chat_model_url(cfg))):
+        data_dir = _root() / "data"
+        prep = temporal_ledger.read_valid_meeting_prep(
+            data_dir / "meeting_prep_today.md", data_dir=data_dir,
+            expected_graph_id=temporal_ledger.graph_identity_hash(gdir),
+            today=dt.date.today().isoformat(),
+        )
+        if prep:
+            # Reserve at most a quarter for the brief when the existing context is full.
+            reserve = min(len(prep), 1200, limit // 4)
+            available = max(0, limit - reserve - len(separator) * len(parts))
+            total = sum(map(len, parts))
+            if total > available:
+                parts = [part[:len(part) * available // total] for part in parts]
+            parts.append(prep[:1200])
+    return separator.join(parts)[:limit]
 
 
 def _prune_graph_logs(cfg: dict) -> None:
@@ -3533,7 +3554,12 @@ def main():
         block = ""
         search_failed = False
         try:  # граф и документы — память по графу в процессе демона (№250)
-            mem = brain.search(brain.ANSWER, question, cfg=cfg)
+            search_q = brain.anchor_query(
+                question,
+                topic=getattr(thread, "last_topic_title", ""),
+                speakers=lambda: _speech_speakers(tr.tail(3000)),
+            )
+            mem = brain.search(brain.ANSWER, search_q, cfg=cfg)
             # шапка и оговорка — из таблицы фасада по статусу (круги 3–4 по #577):
             # слабые совпадения — модель обязана честно сказать «почти ничего» по
             # прочитанной части, а не проверенные семантикой — подавать как

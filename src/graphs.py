@@ -70,6 +70,24 @@ def open_search(graph: pathlib.Path, embedder):
                                     schema=CHAROITE)
 
 
+def open_projection(graph: pathlib.Path, *, sync: bool = True,
+                    min_sync_interval_s: float = 0.0):
+    """Rebuildable SQLite projection over the graph folder under `data/` cache.
+
+    Always indexes the full graph (`include_archive=True`) into one shared SQLite
+    cache per graph directory; archive visibility is strictly controlled at query time.
+    """
+    from charoite_graph import graph_projection
+    from charoite_schema import CHAROITE
+    cache_dir = search_cache_dir() / "graph_projection"
+    if cache_dir.is_symlink() or cache_dir.parent.is_symlink():
+        raise ValueError("unsafe projection cache path")
+    return graph_projection.open_projection(
+        graph, cache_dir, schema=CHAROITE, include_archive=True, sync=sync,
+        min_sync_interval_s=min_sync_interval_s,
+    )
+
+
 def revise_cores(graph: pathlib.Path, **kw) -> dict:
     """Ревизия ядер с ночным окном приложения — одна дверь для дневного и ночного пути.
 

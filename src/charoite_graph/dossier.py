@@ -176,6 +176,19 @@ def scan(graph: pathlib.Path, *, schema: GraphSchema,
     return snap.files, snap.backlinks
 
 
+def _is_archive_meeting_dir(parts: tuple[str, ...], schema: GraphSchema) -> bool:
+    """Корневая папка архива встреч схемы (входит и в `meeting_folders`, и в `exclude_dirs`)."""
+    return bool(parts) and schema.is_meeting_folder(parts[0]) and schema.excluded(parts[0])
+
+
+def _is_archive_bundle_file(rel: pathlib.Path, schema: GraphSchema) -> bool:
+    """Артефакты внутри подпапки архива встреч (`Встречи-архив/<встреча>/Саммари.md`,
+    `Ревизия Claude.md` и т.п.): пофайловый набор одной встречи, а не канонический
+    узел графа. Плоские архивные встречи (`Встречи-архив/2026-01-01_старое.md`) и
+    подпапки активной папки встреч (`Встречи/2026-05-01/a01.md`) сохраняются (№1305)."""
+    return len(rel.parts) >= 3 and _is_archive_meeting_dir(rel.parts, schema)
+
+
 def _strict_source_paths(graph: pathlib.Path, schema: GraphSchema) -> Iterable[pathlib.Path]:
     """Обход для публикации: ошибка перечисления не превращается в пустую папку."""
     def failed(error: OSError) -> None:
@@ -183,8 +196,12 @@ def _strict_source_paths(graph: pathlib.Path, schema: GraphSchema) -> Iterable[p
 
     for top, directories, names in os.walk(graph, onerror=failed):
         folder = pathlib.Path(top)
-        directories[:] = [name for name in directories if not name.startswith(".")
-                          and not schema.is_dossier((folder / name / "_").relative_to(graph).as_posix())]
+        rel_dir = folder.relative_to(graph)
+        if len(rel_dir.parts) == 1 and _is_archive_meeting_dir(rel_dir.parts, schema):
+            directories[:] = []
+        else:
+            directories[:] = [name for name in directories if not name.startswith(".")
+                              and not schema.is_dossier((folder / name / "_").relative_to(graph).as_posix())]
         for name in names:
             if name.endswith(".md"):
                 yield folder / name
@@ -197,7 +214,8 @@ def scan_snapshot(graph: pathlib.Path, *, schema: GraphSchema, strict: bool = Fa
     Возвращает (files, backlinks): files[title] = {path, text, mtime, kind},
     backlinks[title] = множество тех, кто на него ссылается. Роли папок — из
     схемы хранилища: какие файлы служебные, где сами досье, какая папка — ядра.
-    Архив встреч читается: исключения схемы — правило обхода поиска, не досье.
+    Плоские файлы архива встреч читаются, а вложенные подпапки-бандлы архива
+    (`Встречи-архив/<встреча>/*.md`) отсекаются до дедупликации имён.
     `strict` передаёт ошибки чтения вызывающему вместо неполного снимка.
     `warn_damaged=False` подавляет предупреждения повторного проверочного скана;
     `warn_duplicates` отдельно управляет выводом коллизий имён (по умолчанию как
@@ -214,10 +232,12 @@ def scan_snapshot(graph: pathlib.Path, *, schema: GraphSchema, strict: bool = Fa
     paths = _strict_source_paths(graph, schema) if strict else graph.rglob("*.md")
     for p in paths:
         rel = p.relative_to(graph)
-        # служебное, бэкапы и сами досье в кластеры не берём
+        # служебное, бэкапы, сами досье и пофайловые бандлы архива в кластеры не берём
         if any(part.startswith(".") for part in rel.parts):
             continue
         if schema.is_dossier(rel.as_posix()) or schema.is_service_name(p.name):
+            continue
+        if _is_archive_bundle_file(rel, schema):
             continue
         try:
             before = p.stat()

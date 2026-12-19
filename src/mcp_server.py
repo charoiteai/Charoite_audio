@@ -1007,6 +1007,106 @@ def sufler_tasks(assignee: str = "", status: str = "open", limit: int = 30) -> s
                  slice(None, 8000))
 
 
+@_tool
+def sufler_node(name: str = "", limit: int = 25, include_archive: bool = False) -> str:
+    """Карточка узла графа с типизированными входящими/исходящими связями и активными фактами (read-only)."""
+    wanted = str(name or "").strip()
+    if not wanted:
+        raise ToolError("Укажите имя или путь узла (name).")
+    lim = _clamp_int(limit, default=25, lo=1, hi=100, name="limit")
+    gdir = graphs.graph_dir(_cfg())
+    if gdir is None:
+        return "Граф не настроен — карточка узла недоступна."
+    proj = graphs.open_projection(gdir, sync=True, min_sync_interval_s=5.0)
+    card = proj.node_card(wanted, edge_limit=lim, include_archive=bool(include_archive))
+    if card is None:
+        return f"Узел «{wanted}» в графе не найден."
+    out: list[str] = [f"# {card['title']} ({card['rel']}, роль: {card['role']})"]
+    if card["doc_date"]:
+        out.append(f"Дата: {card['doc_date']}")
+    if card["sections"]:
+        sec_str = ", ".join(f"{s['heading']} ({s['chars']} зн.)" for s in card["sections"][:12])
+        out.append(f"Разделы: {sec_str}")
+    if card["outgoing"]:
+        out.append("\nИсходящие связи:")
+        for e in card["outgoing"][:lim]:
+            out.append(f"- [{e['rel_type']}] -> {e['dst_raw']}" + (f" ({e['edge_date']})" if e["edge_date"] else ""))
+    if card["incoming"]:
+        out.append("\nВходящие связи:")
+        for e in card["incoming"][:lim]:
+            out.append(f"- [{e['rel_type']}] <- {e['src_rel']}" + (f" ({e['edge_date']})" if e["edge_date"] else ""))
+    if card["facts"]:
+        out.append("\nФакты и решения:")
+        for f in card["facts"][:lim]:
+            st = f"{f['kind']}/{f['status']}"
+            dt = f"{f['valid_from']} · " if f["valid_from"] else ""
+            out.append(f"- [{st}] {dt}{f['text']}")
+    return _срез("\n".join(out), slice(None, 8000))
+
+
+@_tool
+def sufler_open_loops(person: str = "", topic: str = "", limit: int = 25) -> str:
+    """Открытые вопросы, блокеры и висящие поручения графа по человеку или теме (read-only)."""
+    lim = _clamp_int(limit, default=25, lo=1, hi=100, name="limit")
+    gdir = graphs.graph_dir(_cfg())
+    if gdir is None:
+        return "Граф не настроен — открытые нити недоступны."
+    proj = graphs.open_projection(gdir, sync=True, min_sync_interval_s=5.0)
+    items = proj.open_loops(person=str(person or ""), topic=str(topic or ""), status="open", limit=lim)
+    if not items:
+        return "Открытых вопросов, блокеров или поручений по заданному фильтру не найдено."
+    lines = []
+    for it in items:
+        dt = f"{it['valid_from']} · " if it["valid_from"] else ""
+        own = f" (@{it['owner']})" if it["owner"] else ""
+        lines.append(f"- [{it['kind']}] {dt}{it['text']}{own} ({it['rel']})")
+    return _срез(f"Открытые нити ({len(lines)}):\n" + "\n".join(lines), slice(None, 8000))
+
+
+@_tool
+def sufler_timeline(topic: str = "", since: str = "", include_archive: bool = True, limit: int = 25) -> str:
+    """Хронология решений графа (активных и замещённых, включая архивные встречи) (read-only)."""
+    lim = _clamp_int(limit, default=25, lo=1, hi=100, name="limit")
+    gdir = graphs.graph_dir(_cfg())
+    if gdir is None:
+        return "Граф не настроен — хронология решений недоступна."
+    proj = graphs.open_projection(gdir, sync=True, min_sync_interval_s=5.0)
+    items = proj.decisions(topic=str(topic or ""), since=str(since or ""),
+                           include_archive=bool(include_archive), limit=lim)
+    if not items:
+        return "Решений по заданному фильтру не найдено."
+    lines = []
+    for it in items:
+        dt = it["valid_from"] or "без даты"
+        arch = " [архив]" if it["in_archive"] else ""
+        sup = f" -> {it['superseded_by']}" if it["superseded_by"] else ""
+        lines.append(f"- {dt} [{it['status']}{arch}] {it['text']}{sup} ({it['rel']})")
+    return _срез(f"Хронология решений ({len(lines)}):\n" + "\n".join(lines), slice(None, 8000))
+
+
+@_tool
+def sufler_dossier_sections(topic: str = "", section: str = "") -> str:
+    """Двуступенчатое чтение досье: без section — карта разделов, с section — полный текст раздела (read-only)."""
+    wanted = str(topic or "").strip()
+    if not wanted:
+        raise ToolError("Укажите тему досье (topic).")
+    gdir = graphs.graph_dir(_cfg())
+    if gdir is None:
+        return "Граф не настроен — досье недоступны."
+    proj = graphs.open_projection(gdir, sync=True, min_sync_interval_s=5.0)
+    info = proj.dossier_sections(wanted, section=str(section or ""), include_archive=False)
+    if info is None:
+        return f"Досье по теме «{wanted}» не найдено."
+    if section and info["section"] is not None:
+        sec = info["section"]
+        return _срез(f"[{info['title']} · ## {sec['heading']}]\n\n{sec['body']}", slice(None, 12000))
+    if section and info["section"] is None:
+        avail = ", ".join(s["heading"] for s in info["outline"])
+        return f"Раздел «{section}» в досье «{info['title']}» не найден. Доступны: {avail}"
+    lines = [f"- {s['heading']} ({s['chars']} зн.)" for s in info["outline"]]
+    return f"Разделы досье «{info['title']}» ({info['rel']}):\n" + "\n".join(lines)
+
+
 if __name__ == "__main__":
     # 0600 на всём, что пишет сервер: минутки несут содержимое встречи, а без
     # umask tmp+replace оставлял их 0644 — единственный писатель данных встреч
