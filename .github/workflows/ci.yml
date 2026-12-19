@@ -137,11 +137,9 @@ jobs:
           sudo systemctl stop apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service unattended-upgrades.service 2>/dev/null || true
           APT_DIR="$(mktemp -d)"
           chmod 755 "$APT_DIR"
-          trap 'rm -rf "$APT_DIR"' EXIT
           APT_LIST="$APT_DIR/sources.list"
           APT_PARTS="$APT_DIR/sources.list.d"
-          APT_LISTS="$APT_DIR/lists"
-          mkdir -p "$APT_PARTS" "$APT_LISTS/partial"
+          mkdir -p "$APT_PARTS"
           APT_OPTS=(
             -o Acquire::Retries=1
             -o Acquire::http::Timeout=10
@@ -152,18 +150,18 @@ jobs:
             -o DPkg::Lock::Timeout=25
             -o "Dir::Etc::sourcelist=$APT_LIST"
             -o "Dir::Etc::sourceparts=$APT_PARTS"
-            -o "Dir::State::Lists=$APT_LISTS"
           )
           for try in 1 2 3; do
-            rm -rf "$APT_LISTS"/* "$APT_PARTS"/*
+            APT_LISTS="$APT_DIR/lists-$try"
             mkdir -p "$APT_LISTS/partial"
+            TRY_OPTS=("${APT_OPTS[@]}" -o "Dir::State::Lists=$APT_LISTS")
             case "$try" in
               1) MIRROR="https://mirrors.edge.kernel.org/ubuntu" ;;
               2) MIRROR="http://azure.archive.ubuntu.com/ubuntu" ;;
               3) MIRROR="http://archive.ubuntu.com/ubuntu" ;;
             esac
             printf 'deb [arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] %s noble main universe\ndeb [arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] %s noble-updates main universe\n' "$MIRROR" "$MIRROR" > "$APT_LIST"
-            if sudo timeout 90 apt-get "${APT_OPTS[@]}" update -q && sudo timeout 120 apt-get "${APT_OPTS[@]}" install -y -q --no-install-recommends libportaudio2; then exit 0; fi
+            if sudo timeout 90 apt-get "${TRY_OPTS[@]}" update -q && sudo timeout 120 apt-get "${TRY_OPTS[@]}" install -y -q --no-install-recommends libportaudio2; then exit 0; fi
             echo "libportaudio2: попытка $try ($MIRROR) не прошла, ждём 15 с"
             sleep 15
           done
@@ -310,11 +308,9 @@ jobs:
           sudo systemctl stop apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service unattended-upgrades.service 2>/dev/null || true
           APT_DIR="$(mktemp -d)"
           chmod 755 "$APT_DIR"
-          trap 'rm -rf "$APT_DIR"' EXIT
           APT_LIST="$APT_DIR/sources.list"
           APT_PARTS="$APT_DIR/sources.list.d"
-          APT_LISTS="$APT_DIR/lists"
-          mkdir -p "$APT_PARTS" "$APT_LISTS/partial"
+          mkdir -p "$APT_PARTS"
           APT_OPTS=(
             -o Acquire::Retries=1
             -o Acquire::http::Timeout=10
@@ -325,18 +321,18 @@ jobs:
             -o DPkg::Lock::Timeout=25
             -o "Dir::Etc::sourcelist=$APT_LIST"
             -o "Dir::Etc::sourceparts=$APT_PARTS"
-            -o "Dir::State::Lists=$APT_LISTS"
           )
           for try in 1 2 3; do
-            rm -rf "$APT_LISTS"/* "$APT_PARTS"/*
+            APT_LISTS="$APT_DIR/lists-$try"
             mkdir -p "$APT_LISTS/partial"
+            TRY_OPTS=("${APT_OPTS[@]}" -o "Dir::State::Lists=$APT_LISTS")
             case "$try" in
               1) MIRROR="https://mirrors.edge.kernel.org/ubuntu" ;;
               2) MIRROR="http://azure.archive.ubuntu.com/ubuntu" ;;
               3) MIRROR="http://archive.ubuntu.com/ubuntu" ;;
             esac
             printf 'deb [arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] %s noble main universe\ndeb [arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] %s noble-updates main universe\n' "$MIRROR" "$MIRROR" > "$APT_LIST"
-            if sudo timeout 90 apt-get "${APT_OPTS[@]}" update -q && sudo timeout 120 apt-get "${APT_OPTS[@]}" install -y -q --no-install-recommends libportaudio2; then exit 0; fi
+            if sudo timeout 90 apt-get "${TRY_OPTS[@]}" update -q && sudo timeout 120 apt-get "${TRY_OPTS[@]}" install -y -q --no-install-recommends libportaudio2; then exit 0; fi
             echo "libportaudio2: попытка $try ($MIRROR) не прошла, ждём 15 с"
             sleep 15
           done
