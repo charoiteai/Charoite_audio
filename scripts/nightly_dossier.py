@@ -424,8 +424,17 @@ def _record_plan(g: _GraphRun, theme: str, loaded: dossier.DossierLoad,
     elif decision.action == "hold":
         g.отказы += int(decision.reason == "unreadable")
         g.broken_manual += int(decision.reason in ("unparsed", "no_composition"))
-        reason = "прежнее досье не прочитано" if decision.reason == "unreadable" else decision.reason
-        print(f"  ⏸ {g.graph.name} · {theme}: {reason}; ушли {list(decision.gone)} — не трогаю")
+        if decision.reason == "rebuild_no_coverage":
+            print(f"  ⏸ {g.graph.name} · {theme}: пересборка не вместит ни одной встречи в бюджет; "
+                  f"ушли {list(decision.gone)} — не трогаю")
+        elif decision.reason == "rebuild_loss":
+            print(f"  {g.graph.name} · {theme} — в промпт не помещаются ранее учтённые встречи. "
+                  f"Сохраняю досье. Ушли {list(decision.gone)}")
+        elif decision.reason == "rebuild_stalled":
+            print(f"  ⏸ {g.graph.name} · {theme}: пересборка не добавит новых встреч сверх состава (отложено {len(decision.new)}) — не трогаю")
+        else:
+            reason = "прежнее досье не прочитано" if decision.reason == "unreadable" else decision.reason
+            print(f"  ⏸ {g.graph.name} · {theme}: {reason}; ушли {list(decision.gone)} — не трогаю")
 
 
 def _count_input(g: _GraphRun, loaded: dossier.DossierLoad) -> None:
@@ -787,20 +796,22 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT, *,
                 g.late += 1
                 return clock() - g0
             except Exception as e:  # noqa: BLE001
+                with _commit_section():
+                    g.отказы += 1
+                    if isinstance(e, dossier_incremental.Refused):
+                        q_detail = _refusal_detail(e)
+                        if q_detail in _QUARANTINABLE_DETAILS and topic_key and input_key:
+                            g.quarantine_failures[topic_key] = (g.graph_key, input_key, q_detail.value)
                 if isinstance(e, dossier_incremental.Refused):
                     if e.detail is not None:
                         telemetry.detail(e.detail)
                     telemetry.record_refusal_message(str(e))
-                    q_detail = _refusal_detail(e)
-                    if q_detail in _QUARANTINABLE_DETAILS and topic_key and input_key:
-                        g.quarantine_failures[topic_key] = (g.graph_key, input_key, q_detail.value)
                 telemetry.request_refusal(telemetry.Reason.VALIDATION if isinstance(e, dossier_incremental.Refused)
                                           else telemetry.exception_reason(e))
                 print(f"  ✗ {theme}: добавка не принята ({type(e).__name__}: {e}) — источники остаются для повтора")
-                g.отказы += 1
                 return clock() - g0
     else:
-        supplied = dossier.prompt_members(members, g.files)
+        supplied = dossier.prompt_members(members, g.files, schema=CHAROITE)
         last_rebuild_detail: telemetry.Detail | None = None
         budget_stopped = False
         called_model = False
@@ -866,9 +877,10 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT, *,
         # осталась без разбора. Раньше он не считался, ночь при
         # «Принято, что дальше?» на всех темах выходила с кодом 0 и
         # статусом «ok» (аудит 17.08). Прежнее досье в индексе остаётся.
-        if last_rebuild_detail in _QUARANTINABLE_DETAILS and topic_key and input_key:
-            g.quarantine_failures[topic_key] = (g.graph_key, input_key, last_rebuild_detail.value)
-        g.отказы += 1
+        with _commit_section():
+            g.отказы += 1
+            if last_rebuild_detail in _QUARANTINABLE_DETAILS and topic_key and input_key:
+                g.quarantine_failures[topic_key] = (g.graph_key, input_key, last_rebuild_detail.value)
         return clock() - g0
     gen_s = clock() - g0
 
@@ -932,11 +944,17 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT, *,
         try:
             copy = dossier.backup(folder, g.stamp, path)
         except OSError as e:
+            g.отказы += 1
             with telemetry.stage(telemetry.Stage.APPEND_COMMIT if decision.action == "add" else telemetry.Stage.REBUILD):
                 telemetry.refusal(telemetry.Reason.IO)
             print(f"  ✗ {theme}: копия прежнего досье не сделана ({e}) — не перезаписываю")
-            g.отказы += 1
             return gen_s
+        stored_fp = dossier.read_fingerprint(loaded) if partial_progress else fp
+        entry = {
+            "тема": theme, "файл": f"{CHAROITE.dossier_dir}/{theme}.md",
+            "источников": len(entry_members), "собрано": g.today, "отпечаток": stored_fp,
+            "ключи": dossier.keywords(theme + " " + " ".join(entry_members) + " " + body),
+        }
         try:
             input_refusal = _input_refusal(g, theme, members, loaded, decision, captured)
         except (OSError, ValueError):
@@ -946,31 +964,29 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT, *,
             g.skipped += 1
             g.changed += 1
             return gen_s
-        # safe_write: во временный и replace, с переносом прав и меток файла (DS M2 по #561)
-        if not safe_write.write_text(path, text, expect=snap, expect_absent=snap is None):
+        with _commit_section():
+            written = safe_write.write_text(path, text, expect=snap, expect_absent=snap is None)
+            if written:
+                g.built += 1
+                if topic_key:
+                    g.quarantine_clears.add(topic_key)
+                    g.quarantine_failures.pop(topic_key, None)
+                g.entries[theme] = entry
+                if partial_progress:
+                    g.late += 1
+        if not written:
             print(f"  ⏸ {theme}: досье изменилось перед записью — тема уйдёт на следующую ночь")
             g.skipped += 1
             g.changed += 1
             g.keep(theme, members, dossier.load_dossier(path), fp)
             return gen_s
-    g.built += 1
     if partial_progress:
         completed, total, stop = partial_progress
-        g.late += 1
         print(f"  ◐ {theme}: частичный прогресс {completed}/{total} источников "
               f"(остановлено по бюджету: {stop}) — без карантина, остаток на следующую ночь")
-    if topic_key:
-        g.quarantine_clears.add(topic_key)
-        g.quarantine_failures.pop(topic_key, None)
     if copy is not None:
         print(f"  копия прежнего досье: {CHAROITE.dossier_dir}/.backup/{g.stamp}/")
     print(f"  ✓ {g.graph.name} · {theme}: {len(entry_members)} источников, {len(body)} зн., {gen_s:.0f}с")
-    stored_fp = dossier.read_fingerprint(loaded) if partial_progress else fp
-    g.entries[theme] = {
-        "тема": theme, "файл": f"{CHAROITE.dossier_dir}/{theme}.md",
-        "источников": len(entry_members), "собрано": g.today, "отпечаток": stored_fp,
-        "ключи": dossier.keywords(theme + " " + " ".join(entry_members) + " " + body),
-    }
     return gen_s
 
 
@@ -1008,7 +1024,8 @@ def _why_short(budget: float | None, started: float) -> str:
 
 
 def _drive(queue: list[Candidate], c: dict, *, full: bool, dry: bool,
-           limit: int | None, budget_s: float | None, started: float) -> int:
+           limit: int | None, budget_s: float | None, started: float,
+           on_attempt=None) -> int:
     """Пройти очередь; вернуть число попыток с моделью — знаменатель порога
     «модель молчала» (выход out1 №621: «занят» и «изменилось» тоже попытки)."""
     c_telemetry = telemetry.current() or telemetry.Collector()
@@ -1075,14 +1092,20 @@ def _drive(queue: list[Candidate], c: dict, *, full: bool, dry: bool,
             return None
 
         refused, before = g.отказы, g.built
-        with c_telemetry.topic():
-            gen_s = _build(cand, c, lock_wait, budget_check=topic_budget_check, remaining_s=topic_remaining_s)
-            c_telemetry.complete_topic(attempted=gen_s is not None or g.отказы > refused,
-                                       committed=g.built - before, refused=g.отказы - refused)
-        called = gen_s is not None   # флаг «звали модель» дублировал это (мутанты #819)
-        if called:                 # цена темы — генерация, без ожидания замка (Haiku I1)
+        gen_s: float | None = None
+        try:
+            with c_telemetry.topic():
+                gen_s = _build(cand, c, lock_wait, budget_check=topic_budget_check, remaining_s=topic_remaining_s)
+                c_telemetry.complete_topic(attempted=gen_s is not None or g.отказы > refused,
+                                           committed=g.built - before, refused=g.отказы - refused)
+        finally:
+            # A signal can interrupt reporting after the dossier has already been written.
+            if gen_s is not None or g.отказы > refused or g.built > before:
+                attempts += 1
+                if on_attempt is not None:
+                    on_attempt()
+        if gen_s is not None:      # цена темы — генерация, без ожидания замка (Haiku I1)
             spent.append(gen_s)
-        attempts += called or g.отказы > refused   # нечитаемое досье — отказ без модели
         built += g.built - before
         g.done(dry)
     return attempts
@@ -1130,6 +1153,11 @@ def run_all(paths: list[pathlib.Path], c: dict, *, full: bool, dry: bool,
         quarantine_entries = {} if full else graphs.read_dossier_quarantine(_root(), now=run_now)
         candidates: list[Candidate] = []
         original_error = False
+        interrupted = False
+
+        def _count_attempt() -> None:
+            out.attempts += 1
+
         try:
             for path in paths:
                 # Граф — единица отказа: прежний цикл по графам успевал собрать
@@ -1148,7 +1176,11 @@ def run_all(paths: list[pathlib.Path], c: dict, *, full: bool, dry: bool,
                 candidates += found
                 print(f"скан {path.name}: тем {len(g.cl)}, к сборке {len(found)}")
             out.attempts = _drive(queue_order(candidates), c, full=full, dry=dry, limit=limit,
-                                  budget_s=budget_s, started=started)
+                                  budget_s=budget_s, started=started, on_attempt=_count_attempt)
+        except SystemExit as exc:
+            original_error = True
+            interrupted = exc.code == 143
+            raise
         except BaseException:
             original_error = True
             raise
@@ -1173,7 +1205,7 @@ def run_all(paths: list[pathlib.Path], c: dict, *, full: bool, dry: bool,
                         quarantinable_refusals = sum(len(g.quarantine_failures) for g in out.graphs)
                         non_quarantinable_refusals = max(0, total_refusals - quarantinable_refusals)
                         failures: dict[str, tuple[str, str, str]] = {}
-                        if (not full and not original_error
+                        if (not full and (not original_error or interrupted)
                                 and not any(g.index_failed for g in out.graphs)
                                 and not is_mass_refusal(out.attempts, non_quarantinable_refusals)):
                             for g in out.graphs:
@@ -1223,9 +1255,28 @@ def resolve_budget(budget_s: float | None, full: bool) -> float | None:
     return budget_s
 
 
+# The CLI handles SIGTERM on the main thread. Only defer it while publishing
+# one result, never during inference, lock acquisition or reporting.
+_deferred_term: list[bool] = []
+
+
+@contextlib.contextmanager
+def _commit_section():
+    _deferred_term.append(False)
+    try:
+        yield
+    finally:
+        requested = _deferred_term.pop()
+    if requested:
+        raise SystemExit(143)
+
+
 def _terminate(signum, frame):  # noqa: ARG001
     """SIGTERM потолка ночи — в SystemExit, чтобы `finally` прогона дописал
     индексы графов (вход in3 №621, Sonnet I2)."""
+    if _deferred_term:
+        _deferred_term[-1] = True
+        return
     raise SystemExit(143)
 
 
