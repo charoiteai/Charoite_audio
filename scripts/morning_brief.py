@@ -28,10 +28,29 @@ import graphs  # noqa: E402
 import meeting_archive  # noqa: E402
 import night_cloud  # noqa: E402
 import nli  # noqa: E402
+from charoite_graph import owner_profile  # noqa: E402
+from charoite_graph import proactive  # noqa: E402
+from charoite_graph import proactive_ops  # noqa: E402
 from charoite_graph import redirects  # noqa: E402
 from charoite_graph import safe_write  # noqa: E402
 from charoite_graph import temporal_ledger  # noqa: E402
 from charoite_paths import harden_umask, log_path, resolve_root  # noqa: E402
+
+
+def proactive_shadow_enabled(cfg: dict | None) -> bool:
+    """Strict opt-in gate for Wave 5 shadow proactive triggers (no implicit truthy coercion)."""
+    sufler = cfg.get("sufler") if isinstance(cfg, dict) else None
+    return isinstance(sufler, dict) and sufler.get("proactive_shadow") is True
+
+
+def curiosity_in_brief_enabled(cfg: dict | None) -> bool:
+    """Strict opt-in gate for rendering 0-3 Curiosity Loop questions inside `_Сегодня.md`."""
+    sufler = cfg.get("sufler") if isinstance(cfg, dict) else None
+    return (
+        isinstance(sufler, dict)
+        and sufler.get("proactive_shadow") is True
+        and sufler.get("curiosity_in_brief") is True
+    )
 
 
 def sect(text: str, title: str) -> list[str]:
@@ -266,9 +285,10 @@ def build_brief(graph: pathlib.Path) -> str | None:
             lines += [f"## {title}"] + items + [""]
 
     # живые ядра: статус обновлялся в последние 2 суток от дня встреч
+    to_merge: list[str] = []
     if cores_dir.is_dir():
         cutoff = (dt.date.fromisoformat(last_day) - dt.timedelta(days=1)).isoformat()
-        alive, to_merge = [], []
+        alive = []
         for p in sorted(cores_dir.glob("*.md")):
             if p.name.startswith("_"):
                 continue
@@ -326,6 +346,7 @@ def build_brief(graph: pathlib.Path) -> str | None:
             break
 
     # Локальная NLI-сверка противоречий активных решений (только review, без автозамещения).
+    conflicts = []
     try:
         if nli.is_available():
             proj = graphs.open_projection(graph, sync=True, min_sync_interval_s=30.0)
@@ -342,6 +363,32 @@ def build_brief(graph: pathlib.Path) -> str | None:
                 lines.append("")
     except Exception as exc:  # noqa: BLE001 — optional diagnostic layer never blocks the morning brief
         print(f"  [nli-conflicts skipped: {type(exc).__name__}]")
+
+    # Wave 5 opt-in shadow proactive engine + Curiosity Loop (никогда не ломает утренний бриф).
+    try:
+        cfg = graphs.load_config()
+        if proactive_shadow_enabled(cfg):
+            proj = graphs.open_projection(graph, sync=True, min_sync_interval_s=30.0)
+            ops = proactive_ops.open_ops_store(resolve_root(__file__) / "data")
+            profile = owner_profile.read_owner_profile(graph)
+            gid = temporal_ledger.graph_identity_hash(graph)
+            proactive.run_morning_console(
+                proj, graph_id=gid, ops=ops, profile=profile, shadow_only=True,
+            )
+            deliver_curiosity = curiosity_in_brief_enabled(cfg)
+            q_run = proactive.curiosity_questions(
+                proj,
+                graph_id=gid,
+                ops=ops,
+                profile=profile,
+                conflicts=conflicts,
+                merge_candidates=sorted(set(to_merge)),
+                shadow_only=not deliver_curiosity,
+            )
+            if deliver_curiosity and q_run.admitted:
+                lines += proactive.render_curiosity_markdown(q_run.admitted)
+    except Exception as exc:  # noqa: BLE001 — optional shadow layer never blocks the morning brief
+        print(f"  [proactive-shadow skipped: {type(exc).__name__}]")
 
     return "\n".join(lines)
 

@@ -46,7 +46,10 @@
       "charoite_graph.text_norm",
       "charoite_graph.ppr",
       "charoite_graph.graph_projection",
-      "charoite_graph.temporal_ledger"
+      "charoite_graph.temporal_ledger",
+      "charoite_graph.owner_profile",
+      "charoite_graph.proactive_ops",
+      "charoite_graph.proactive"
     ],
     "cloud": [
       "cloud",
@@ -169,7 +172,10 @@
     "charoite_graph.embed_door": "векторы по адресу модели — пользователь пакета собирает пару «векторизатор и имя» без приложения (№462, №323 PR 1)",
     "charoite_graph.graph_search": "поиск по графу ссылок с русской морфологией — поверхность пакета с первого колеса (№424, №427)",
     "charoite_graph.graph_projection": "пересобираемая локальная SQLite-проекция поверх Markdown-графа: FTS5, типизированные рёбра, карточка узла, открытые нити, хронология решений и двуступенчатое чтение разделов",
-    "charoite_graph.temporal_ledger": "би-темпоральный журнал решений (valid_from/superseded_by), сверка противоречий и sleep-time предсборка встреч дня"
+    "charoite_graph.temporal_ledger": "би-темпоральный журнал решений (valid_from/superseded_by), сверка противоречий и sleep-time предсборка встреч дня",
+    "charoite_graph.owner_profile": "локальный для конкретного графа профиль владельца (Markdown SoT) с изоляцией мульти-графов",
+    "charoite_graph.proactive_ops": "локальная операционная SQLite вне vault для shadow-триггеров, гейта внимания, cooldown, snooze и метрик feedback",
+    "charoite_graph.proactive": "расчёт salience/decay, Curiosity Loop (0-3 вопроса без автоподтверждения) и три shadow-триггера Wave 5"
   },
   "layer_overrides": {
     "tier3": {
@@ -304,6 +310,7 @@
     "scripts/nemotron_shadow_check.py": "сверка журнала тени Nemotron с финальной разметкой, ручной прогон (№478 B)",
     "scripts/nemotron_shadow_replay.py": "прогон записи через тень Nemotron без звонка, ручной прогон (№478 B)",
     "scripts/preflight.sh": "приёмка перед кругом голов и чужой работы — ручной запуск (№339)",
+    "scripts/proactive_shadow.py": "ручной прогон shadow-триггеров Wave 5, Curiosity Loop, feedback и метрик полезности/шума",
     "scripts/stt_bench.py": "бенчмарк STT, ручной прогон",
     "src/diarize.py": "диаризация одной записи из терминала ради замеров; конвейер зовёт модуль импортом, не процессом",
     "src/mcp_server.py": "запускает конфиг настольного MCP-клиента вне репозитория",
@@ -508,6 +515,10 @@
       "why": "shell-скрипт: пробника нет",
       "ticket": "№364 (проба вместо none)"
     },
+    "scripts/proactive_shadow.py": {
+      "mode": "help+refuse",
+      "why": "по коду: argparse + дверь корня name_data_root_or_exit — без CHAROITE_ROOT код 5 и рецепт"
+    },
     "scripts/protocol.py": {
       "mode": "help",
       "why": "по коду: argparse"
@@ -624,6 +635,14 @@
     "audio": "захват звука и запись каналов на диск: ошибка здесь теряет звук встречи безвозвратно",
     "charoite_graph.address_policy": "политика адреса пакета: своя сеть или нет — выпуск данных за машину",
     "charoite_graph.dossier::backup": "копия и удаление бэкапов досье: ошибка теряет прежнюю версию безвозвратно",
+    "charoite_graph.owner_profile::read_owner_profile": "безопасное чтение профиля владельца конкретного графа без симлинков, выхода за корень и утечек содержимого",
+    "charoite_graph.owner_profile::profile_boost": "подавление игнорируемых тем и буст фокуса владельца без изменения истинности фактов",
+    "charoite_graph.proactive_ops::validate_ops_path": "запрет симлинков пути и sidecar-файлов операционной SQLite вне vault",
+    "charoite_graph.proactive_ops::ProactiveOpsStore.evaluate_and_record": "атомарный гейт внимания (изоляция graph_id, snooze, noise, cooldown, дневной бюджет, разделение shadow и delivered)",
+    "charoite_graph.proactive_ops::ProactiveOpsStore.record_feedback": "запись сигналов полезности/шума/откладывания строго по graph_id и item_key",
+    "charoite_graph.proactive::compute_salience": "ранжирование salience/decay с полом для открытых обязательств и защитой от самозаражения и неактивных статусов",
+    "scripts/morning_brief.py::proactive_shadow_enabled": "строгий opt-in гейт (is True) теневого проактивного контура в утреннем брифе",
+    "scripts/morning_brief.py::curiosity_in_brief_enabled": "строгий opt-in гейт (is True) вывода вопросов Curiosity Loop в _Сегодня.md",
     "charoite_graph.embed_door": "дверь векторов: текст графа уходит по адресу модели",
     "charoite_graph.net": "транспорт к модели по адресу, выданному политикой: данные за машину",
     "charoite_graph.own_network": "что считается своей сетью: ошибка выпускает данные за машину",
