@@ -112,3 +112,56 @@ jobs:
             -destination "platform=iOS Simulator,name=$DEVICE" \
             -skipPackagePluginValidation \
             CODE_SIGNING_ALLOWED=NO test
+  mutation:
+    name: mutation (main, 48h)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 117
+    env:
+      REPORT: mutation-nightly.txt
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        timeout-minutes: 3
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: PortAudio
+        # три попытки по 90 + 120 + 15 с — до 11¼ мин: потолок не меньше своего
+        # цикла повторов (облако, I3 круга 5 по №395)
+        timeout-minutes: 12
+        run: bash .github/scripts/install-portaudio.sh
+      - name: Deps
+        timeout-minutes: 6
+        run: pip -q install . "pytest==${PYTEST_VERSION}" "pytest-timeout==${PYTEST_TIMEOUT_VERSION}" "setuptools==${SETUPTOOLS_VERSION}"
+      - name: Mutate recent changes
+        timeout-minutes: 90
+        env:
+          CHAROITE_ROOT: ${{ github.workspace }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          # Overlap consecutive nights. Follow the target branch through merges.
+          base=$(git rev-list --first-parent -1 --before="48 hours ago" HEAD)
+          if [ -z "$base" ]; then
+            base=$(git rev-list --first-parent --max-parents=0 HEAD)
+          fi
+          test -n "$base"
+          # --jobs uses the same verdict as PRs, including empty plans and failures.
+          python scripts/mutate_check.py --range "$base..HEAD" --jobs 4 --max 60 --timeout 120 --budget-s 4800 --report "$REPORT"
+      - name: Mutation verdict
+        if: always()
+        timeout-minutes: 1
+        run: cat "$REPORT" >> "$GITHUB_STEP_SUMMARY"
+      - name: Mutation artifact
+        if: always()
+        timeout-minutes: 2
+        uses: actions/upload-artifact@v7
+        with:
+          name: mutation-nightly
+          path: ${{ env.REPORT }}
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true

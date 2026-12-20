@@ -132,40 +132,7 @@ jobs:
       - name: PortAudio
         # три попытки по 90 + 120 + 15 с — до 11¼ мин, как у job mutation
         timeout-minutes: 12
-        run: |
-          dpkg -s libportaudio2 >/dev/null 2>&1 && exit 0
-          sudo systemctl stop apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service unattended-upgrades.service 2>/dev/null || true
-          APT_DIR="$(mktemp -d)"
-          chmod 755 "$APT_DIR"
-          APT_LIST="$APT_DIR/sources.list"
-          APT_PARTS="$APT_DIR/sources.list.d"
-          mkdir -p "$APT_PARTS"
-          APT_OPTS=(
-            -o Acquire::Retries=1
-            -o Acquire::http::Timeout=10
-            -o Acquire::https::Timeout=10
-            -o Acquire::ForceIPv4=true
-            -o Acquire::Languages=none
-            -o APT::Get::List-Cleanup=0
-            -o DPkg::Lock::Timeout=25
-            -o "Dir::Etc::sourcelist=$APT_LIST"
-            -o "Dir::Etc::sourceparts=$APT_PARTS"
-          )
-          for try in 1 2 3; do
-            APT_LISTS="$APT_DIR/lists-$try"
-            mkdir -p "$APT_LISTS/partial"
-            TRY_OPTS=("${APT_OPTS[@]}" -o "Dir::State::Lists=$APT_LISTS")
-            case "$try" in
-              1) MIRROR="https://mirrors.edge.kernel.org/ubuntu" ;;
-              2) MIRROR="http://azure.archive.ubuntu.com/ubuntu" ;;
-              3) MIRROR="http://archive.ubuntu.com/ubuntu" ;;
-            esac
-            printf 'deb [arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] %s noble main universe\ndeb [arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] %s noble-updates main universe\n' "$MIRROR" "$MIRROR" > "$APT_LIST"
-            if sudo timeout 90 apt-get "${TRY_OPTS[@]}" update -q && sudo timeout 120 apt-get "${TRY_OPTS[@]}" install -y -q --no-install-recommends libportaudio2; then exit 0; fi
-            echo "libportaudio2: попытка $try ($MIRROR) не прошла, ждём 15 с"
-            sleep 15
-          done
-          exit 1
+        run: bash .github/scripts/install-portaudio.sh
       - name: Deps
         timeout-minutes: 6
         run: pip -q install . "pytest==${PYTEST_VERSION}" "pytest-timeout==${PYTEST_TIMEOUT_VERSION}" "pytest-xdist==${PYTEST_XDIST_VERSION}" "setuptools==${SETUPTOOLS_VERSION}"
@@ -271,12 +238,9 @@ jobs:
     # (артефакт шарда) = 86, плюс минута запаса (CEILING_MARGIN).
     timeout-minutes: 87
     if: github.event_name == 'pull_request'
-    # Выборка до 60 мутантов на задачу — четырьмя шардами (№441, №469): критичные зоны
-    # первыми, поровну по файлам, по хешу личности мутанта — тот же набор, что у
-    # локального прогона. Выборка — это план: не взятое ею — политика, а не «проверено
-    # не всё». Шард — `i % N` по выборке, каждый со своим бюджетом; судит не шаг
-    # шарда, а job `mutation verdict` по фактам всех четырёх: мерж держат только
-    # выжившие в критичных зонах (`layout.json`, `mutation_critical`).
+    # Keep every critical mutant, even when there are more than --max.
+    # Filtering precedes sharding. Nightly runs the ordinary mixed sample.
+    # The verdict checks all shard reports, including incomplete and empty plans.
     # Число шардов — здесь и в `--shard …/4`; сторож держит их равными.
     strategy:
       fail-fast: false
@@ -303,40 +267,7 @@ jobs:
         # три попытки по 90 + 120 + 15 с — до 11¼ мин: потолок не меньше своего
         # цикла повторов (облако, I3 круга 5 по №395)
         timeout-minutes: 12
-        run: |
-          dpkg -s libportaudio2 >/dev/null 2>&1 && exit 0
-          sudo systemctl stop apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service unattended-upgrades.service 2>/dev/null || true
-          APT_DIR="$(mktemp -d)"
-          chmod 755 "$APT_DIR"
-          APT_LIST="$APT_DIR/sources.list"
-          APT_PARTS="$APT_DIR/sources.list.d"
-          mkdir -p "$APT_PARTS"
-          APT_OPTS=(
-            -o Acquire::Retries=1
-            -o Acquire::http::Timeout=10
-            -o Acquire::https::Timeout=10
-            -o Acquire::ForceIPv4=true
-            -o Acquire::Languages=none
-            -o APT::Get::List-Cleanup=0
-            -o DPkg::Lock::Timeout=25
-            -o "Dir::Etc::sourcelist=$APT_LIST"
-            -o "Dir::Etc::sourceparts=$APT_PARTS"
-          )
-          for try in 1 2 3; do
-            APT_LISTS="$APT_DIR/lists-$try"
-            mkdir -p "$APT_LISTS/partial"
-            TRY_OPTS=("${APT_OPTS[@]}" -o "Dir::State::Lists=$APT_LISTS")
-            case "$try" in
-              1) MIRROR="https://mirrors.edge.kernel.org/ubuntu" ;;
-              2) MIRROR="http://azure.archive.ubuntu.com/ubuntu" ;;
-              3) MIRROR="http://archive.ubuntu.com/ubuntu" ;;
-            esac
-            printf 'deb [arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] %s noble main universe\ndeb [arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] %s noble-updates main universe\n' "$MIRROR" "$MIRROR" > "$APT_LIST"
-            if sudo timeout 90 apt-get "${TRY_OPTS[@]}" update -q && sudo timeout 120 apt-get "${TRY_OPTS[@]}" install -y -q --no-install-recommends libportaudio2; then exit 0; fi
-            echo "libportaudio2: попытка $try ($MIRROR) не прошла, ждём 15 с"
-            sleep 15
-          done
-          exit 1
+        run: bash .github/scripts/install-portaudio.sh
       - name: Deps
         timeout-minutes: 6
         run: pip -q install . "pytest==${PYTEST_VERSION}" "pytest-timeout==${PYTEST_TIMEOUT_VERSION}" "setuptools==${SETUPTOOLS_VERSION}"
@@ -371,7 +302,7 @@ jobs:
           # вывод доли, снятой вместе с раннером (PR #667, доля 1: код 143 и пустой лог).
           PYTHONUNBUFFERED: "1"
         run: |
-          rc=0; python scripts/mutate_check.py --range "origin/$BASE_REF...HEAD" --shard "$SHARD/4" --max 60 --timeout 120 --budget-s 3000 --report "$REPORT" || rc=$?
+          rc=0; python scripts/mutate_check.py --range "origin/$BASE_REF...HEAD" --shard "$SHARD/4" --max 60 --only-critical --timeout 120 --budget-s 3000 --report "$REPORT" || rc=$?
           echo "шард $SHARD: код мутатора $rc — судит job mutation verdict"
       # Отчёт пишется после каждого мутанта, поэтому доезжает и тогда, когда шаг
       # оборвал свой потолок: итог — в сводку прогона, а не только в лог.
