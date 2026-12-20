@@ -118,7 +118,7 @@
 - `scripts/merge_graphs.py` ← ручной запуск: слияние графов руками; проба help
 - `scripts/migrate_placeholders.py` ← ручной запуск: разовая миграция заглушек руками; проба help
 - `scripts/morning_brief.py` ← scripts/nightly.sh; проба help
-- `scripts/mutate_check.py` ← .github/workflows/ci.yml, scripts/preflight.sh; проба help+refuse
+- `scripts/mutate_check.py` ← .github/workflows/ci.yml, .github/workflows/nightly.yml, scripts/preflight.sh; проба help+refuse
 - `scripts/nemotron_shadow_check.py` ← ручной запуск: сверка журнала тени Nemotron с финальной разметкой, ручной прогон (№478 B); проба help
 - `scripts/nemotron_shadow_replay.py` ← ручной запуск: прогон записи через тень Nemotron без звонка, ручной прогон (№478 B); проба help+refuse
 - `scripts/night_gate.py` ← scripts/nightly.sh; проба help
