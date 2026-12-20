@@ -2559,13 +2559,14 @@ def test_jobs_sigterm_родителя_останавливает_доли_их_
     данные, врем = tmp_path / "данные", tmp_path / "tmp"
     данные.mkdir()
     врем.mkdir()
+    report = tmp_path / "out" / "partial.txt"
     вывод = tmp_path / "родитель.log"
     env = {**os.environ, "CHAROITE_ROOT": str(данные), "TMPDIR": str(врем),
            "PYTHONUNBUFFERED": "1"}
     with вывод.open("w") as out:
         родитель = subprocess.Popen(
             [sys.executable, str(REPO / "scripts" / "mutate_check.py"), "--range", _ДИАПАЗОН,
-             "--jobs", "2", "--max", "all", "--timeout", "120"],
+             "--jobs", "2", "--max", "all", "--timeout", "120", "--report", str(report)],
             cwd=repo, env=env, stdout=out, stderr=subprocess.STDOUT)
     try:
         копии = []
@@ -2597,6 +2598,8 @@ def test_jobs_sigterm_родителя_останавливает_доли_их_
     # журнал рассуждённых каждой доли — в корне данных, а не во временном каталоге
     строка = re.search(r"прервано сигналом 15: (\d+) из 6 — продолжить: --resume (\w+)", текст)
     assert строка, текст[-1500:]
+    assert строка.group(1) == "0"
+    assert report.read_text(encoding="utf-8") == строка.group() + "\nНе проверено по доступным данным: 6\n"
     for k in (1, 2):
         журнал = данные / "logs" / f"mutation_run-{строка.group(2)}-{k}.jsonl"
         assert json.loads(журнал.read_text(encoding="utf-8").splitlines()[0])["manifest"] == \
@@ -3026,14 +3029,61 @@ def test_stop_children_называет_недобитую_долю(monkeypatch)
     assert mc.signal_group(Доля(), signal.SIGKILL) is False
 
 
-def test_строка_остановки_называет_ключ_и_недобитых(tmp_path):
-    d = tmp_path / "журналы"
-    d.mkdir()
+def test_interrupted_report_preserves_progress_and_resume_key(tmp_path, capsys):
+    report = tmp_path / "partial.txt"
+    report.write_text("stale verdict", encoding="utf-8")
     for k in (1, 2):
-        (d / f"{k}.txt{mc.SHARD_LINE_SUFFIX}").write_text(
-            json.dumps(_факт(k, 2, 3, 6, "partial", run="beefbeefbeefbeef")), encoding="utf-8")
-    assert mc.stopped_line(d, 15, [2]) == \
-        "прервано сигналом 15: 4 из 6 — продолжить: --resume beefbeefbeefbeef; не добиты доли: 2"
+        row = _факт(k, 2, 3, 6, "partial", run="beefbeefbeefbeef")
+        (tmp_path / f"{k}.json").write_text(json.dumps(row), encoding="utf-8")
+    mc.report_stopped(tmp_path, 2, [2], report)
+    line = "прервано сигналом 2: 4 из 6 — продолжить: --resume beefbeefbeefbeef; не добиты доли: 2"
+    assert capsys.readouterr().out == line + "\n"
+    assert report.read_text(encoding="utf-8") == line + "\nНе проверено по доступным данным: 2\n"
+
+
+def test_interrupted_before_any_shard_reports(tmp_path):
+    report = tmp_path / "partial.txt"
+    mc.report_stopped(tmp_path, 15, [], report)
+    assert "полнота неизвестна" in report.read_text(encoding="utf-8")
+
+
+def test_interrupted_report_distinguishes_missing_and_inconsistent_shards(tmp_path):
+    report = tmp_path / "partial.txt"
+    _шард(tmp_path, "1.json", 1, 2, 3, 6, "partial")
+    mc.report_stopped(tmp_path, 2, [], report)
+    assert "Получены данные долей: 1 из 2" in report.read_text(encoding="utf-8")
+    _шард(tmp_path, "2.json", 2, 2, 4, 8, "partial")
+    mc.report_stopped(tmp_path, 2, [], report)
+    assert "разные планы долей" in report.read_text(encoding="utf-8")
+
+
+def test_interrupted_report_keeps_known_failures_and_rejects_duplicate_shards(tmp_path):
+    report = tmp_path / "partial.txt"
+    _шард(tmp_path, "1.json", 1, 2, 3, 6, "fail")
+    row = _факт(2, 2, 3, 6, "partial", broken="baseline failed", skipped=1)
+    (tmp_path / "2.json").write_text(json.dumps(row), encoding="utf-8")
+    mc.report_stopped(tmp_path, 15, [], report)
+    text = report.read_text(encoding="utf-8")
+    assert "5 из 6" in text and "ВЫЖИЛ src/m.py:1: Eq → NotEq" in text
+    assert "критичная зона" in text and "baseline failed" in text
+    assert "НЕ ПРИМЕНИЛОСЬ: 1" in text
+    _шард(tmp_path, "2.json", 1, 2, 3, 6, "fail")
+    mc.report_stopped(tmp_path, 15, [], report)
+    assert "некорректные данные долей" in report.read_text(encoding="utf-8")
+
+
+def test_interrupted_report_write_error_keeps_signal_exit(tmp_path, monkeypatch, capsys):
+    import signal
+
+    def interrupt(*args, **kwargs):
+        raise mc._Stopped(signal.SIGINT)
+
+    monkeypatch.setattr(mc.subprocess, "Popen", interrupt)
+    blocked = tmp_path / "file"
+    blocked.touch()
+    args = mc.build_parser().parse_args(["--jobs", "2", "--report", str(blocked / "report")])
+    assert mc.run_jobs(args, "a...b", tmp_path) == 130
+    assert "не удалось записать отчёт" in capsys.readouterr().err
 
 
 def test_слияние_не_читает_старый_формат(tmp_path, capsys):

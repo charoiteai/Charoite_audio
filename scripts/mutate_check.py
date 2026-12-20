@@ -1638,19 +1638,46 @@ def stop_children(procs: list[subprocess.Popen], grace: float = CHILD_STOP_GRACE
     return sorted(failed)
 
 
-def stopped_line(logs: pathlib.Path, signum: int, failed: list[int]) -> str:
-    """Строка вердикта остановленного родителя: «прервано: N из M» по фактам долей
-    (они пишутся после каждого мутанта) и как продолжить."""
-    rows, _ = _shard_rows(logs)
-    tested = sum(r.tested for r in rows)
-    total = rows[0].P if rows else 0
-    run = rows[0].run if rows else ""
-    line = f"прервано сигналом {signum}: {tested} из {total}"
-    if run:
-        line += f" — продолжить: --resume {run}"
+def report_stopped(logs: pathlib.Path, signum: int, failed: list[int],
+                   report: pathlib.Path | None) -> None:
+    """Report confirmed progress without turning an interrupted run into a verdict."""
+    rows, why = _shard_rows(logs)
+    line = f"прервано сигналом {signum}: "
+    details = []
+    # A signal can arrive before any shard has published its plan.
+    if not rows:
+        line += "полнота неизвестна — нет фактов долей"
+    elif len({(r.P, r.N, r.full, r.zones, r.base, r.head, r.run) for r in rows}) != 1:
+        line += "полнота неизвестна — разные планы долей"
+    elif (len({r.K for r in rows}) != len(rows)
+          or any(not 1 <= r.K <= r.N or not 0 <= r.tested <= r.M for r in rows)
+          or sum(r.M for r in rows) > rows[0].P):
+        line += "полнота неизвестна — некорректные данные долей"
+    else:
+        plan = rows[0]
+        progress = fold(rows)
+        line += f"{progress.tested} из {plan.P}"
+        if plan.run:
+            line += f" — продолжить: --resume {plan.run}"
+        details.append(f"Не проверено по доступным данным: {plan.P - progress.tested}")
+        if len(rows) != plan.N:
+            details.append(f"Получены данные долей: {len(rows)} из {plan.N}")
+        if progress.broken:
+            details.append(progress.broken)
+        if report and (progress.survivors or progress.skipped or progress.unread):
+            details.append(render_report(progress))
     if failed:
         line += "; не добиты доли: " + ", ".join(map(str, failed))
-    return line
+    print(line)
+    if not report:
+        return
+    if why:
+        details.append(why)
+    try:
+        report.parent.mkdir(parents=True, exist_ok=True)
+        _replace_text(report, "\n".join([line, *details]) + "\n")
+    except (OSError, ValueError) as exc:
+        print(f"не удалось записать отчёт: {exc}", file=sys.stderr)
 
 
 def run_jobs(args: argparse.Namespace, rng: str, data_root: pathlib.Path) -> int:
@@ -1707,7 +1734,7 @@ def run_jobs(args: argparse.Namespace, rng: str, data_root: pathlib.Path) -> int
             # Итог не теряется: доли пишут факты после каждого мутанта, журнал
             # рассуждённых — в корне данных. Код — сигнальный (128+signum): его
             # читают фоновые обёртки; «сколько успели» — строкой (№469)
-            print(stopped_line(logs, stop.signum, failed))
+            report_stopped(logs, stop.signum, failed, args.report)
             return 128 + stop.signum
         except BaseException:
             stop_children(procs)
