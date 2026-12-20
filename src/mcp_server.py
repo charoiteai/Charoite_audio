@@ -1038,9 +1038,11 @@ def sufler_node(name: str = "", limit: int = 25, include_archive: bool = False) 
     if card["facts"]:
         out.append("\nФакты и решения:")
         for f in card["facts"][:lim]:
-            st = f"{f['kind']}/{f['status']}"
+            mark = " ✓" if f.get("origin") == "owner_confirmed" else ""
+            st = f"{f['kind']}/{f['status']}{mark}"
+            fid = f"[{f['fact_id']}] " if f.get("fact_id") else ""
             dt = f"{f['valid_from']} · " if f["valid_from"] else ""
-            out.append(f"- [{st}] {dt}{f['text']}")
+            out.append(f"- [{st}] {fid}{dt}{f['text']}")
     return _срез("\n".join(out), slice(None, 8000))
 
 
@@ -1057,9 +1059,11 @@ def sufler_open_loops(person: str = "", topic: str = "", limit: int = 25) -> str
         return "Открытых вопросов, блокеров или поручений по заданному фильтру не найдено."
     lines = []
     for it in items:
+        fid = f"[{it['fact_id']}] " if it.get("fact_id") else ""
+        mark = " ✓" if it.get("origin") == "owner_confirmed" else ""
         dt = f"{it['valid_from']} · " if it["valid_from"] else ""
         own = f" (@{it['owner']})" if it["owner"] else ""
-        lines.append(f"- [{it['kind']}] {dt}{it['text']}{own} ({it['rel']})")
+        lines.append(f"- [{it['kind']}{mark}] {fid}{dt}{it['text']}{own} ({it['rel']})")
     return _срез(f"Открытые нити ({len(lines)}):\n" + "\n".join(lines), slice(None, 8000))
 
 
@@ -1078,9 +1082,11 @@ def sufler_timeline(topic: str = "", since: str = "", include_archive: bool = Tr
     lines = []
     for it in items:
         dt = it["valid_from"] or "без даты"
+        fid = f"[{it['fact_id']}] " if it.get("fact_id") else ""
+        mark = " ✓" if it.get("origin") == "owner_confirmed" else ""
         arch = " [архив]" if it["in_archive"] else ""
         sup = f" -> {it['superseded_by']}" if it["superseded_by"] else ""
-        lines.append(f"- {dt} [{it['status']}{arch}] {it['text']}{sup} ({it['rel']})")
+        lines.append(f"- {dt} [{it['status']}{mark}{arch}] {fid}{it['text']}{sup} ({it['rel']})")
     return _срез(f"Хронология решений ({len(lines)}):\n" + "\n".join(lines), slice(None, 8000))
 
 

@@ -29,6 +29,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import functools
 import json
 import os
@@ -36,7 +37,7 @@ import pathlib
 import sys
 import threading
 
-from charoite_graph import address_policy, embed_door
+from charoite_graph import address_policy, embed_door, graph_projection, owner_ledger
 from charoite_graph.graph_search import GraphSearch
 
 EXIT_OK = 0
@@ -77,6 +78,45 @@ def _parser() -> argparse.ArgumentParser:
     search.add_argument("query", help="запрос")
     search.add_argument("--limit", type=int, default=4, help="сколько фрагментов показать (4)")
     search.add_argument("--json", action="store_true", help="ответ словарём JSON")
+
+    facts = sub.add_parser(
+        "facts",
+        formatter_class=fmt,
+        help="показать решения и открытые нити с их fact_id",
+        **extra,
+    )
+    facts.add_argument("folder", help="папка заметок (markdown)")
+    facts.add_argument("--data-dir", required=True, help="каталог кэша SQLite-проекции")
+    facts.add_argument("--kind", choices=("all", "decision", "open_loop"), default="all",
+                       help="какие факты показать (all)")
+    facts.add_argument("--topic", default="", help="фильтр по теме или пути")
+    facts.add_argument("--status", default="all", help="фильтр по статусу (all)")
+    facts.add_argument("--include-archive", action="store_true", help="включать архивные заметки")
+    facts.add_argument("--include-rejected", action="store_true", help="включать отклонённые факты")
+    facts.add_argument("--limit", type=int, default=30, help="сколько фактов показать (30)")
+    facts.add_argument("--ledger-rel", default=owner_ledger.DEFAULT_LEDGER_REL,
+                       help="относительный путь журнала решений владельца")
+    facts.add_argument("--json", action="store_true", help="ответ словарём JSON")
+
+    decide = sub.add_parser(
+        "decide",
+        formatter_class=fmt,
+        help="записать или отозвать семантическое решение владельца по fact_id",
+        **extra,
+    )
+    decide.add_argument("folder", help="папка заметок (markdown)")
+    decide.add_argument("action", choices=sorted(owner_ledger.VALID_ACTIONS),
+                        help="действие владельца")
+    decide.add_argument("fact_id", help="стабильный идентификатор факта (f_...)")
+    decide.add_argument("--by-source", default="", help="ссылка на источник-основание")
+    decide.add_argument("--by-fact", default="", help="fact_id заменяющего или уточняющего факта")
+    decide.add_argument("--reason", default="", help="причина решения")
+    decide.add_argument("--quote", default="", help="цитата факта")
+    decide.add_argument("--acted-at", default="", help="метка времени ISO-8601 (по умолчанию текущее UTC)")
+    decide.add_argument("--ledger-rel", default=owner_ledger.DEFAULT_LEDGER_REL,
+                        help="относительный путь журнала решений владельца")
+    decide.add_argument("--data-dir", help="каталог кэша SQLite-проекции для немедленной пересинхронизации")
+    decide.add_argument("--json", action="store_true", help="ответ словарём JSON")
     return ap
 
 
@@ -97,12 +137,13 @@ def _parse(argv: list[str] | None) -> tuple[argparse.Namespace | None, int]:
     except SystemExit as e:
         return None, e.code if isinstance(e.code, int) else EXIT_USAGE
     problem = None
-    if args.model_url and not (args.model and args.data_dir):
-        problem = "--model-url требует --model и --data-dir"
-    elif (args.model or args.data_dir or args.allow_remote) and not args.model_url:
-        problem = "--model, --data-dir и --allow-remote имеют смысл только вместе с --model-url"
-    elif args.command == "index" and not args.model_url:
-        problem = "index собирает векторы — нужен --model-url"
+    if args.command in ("index", "search"):
+        if args.model_url and not (args.model and args.data_dir):
+            problem = "--model-url требует --model и --data-dir"
+        elif (args.model or args.data_dir or args.allow_remote) and not args.model_url:
+            problem = "--model, --data-dir и --allow-remote имеют смысл только вместе с --model-url"
+        elif args.command == "index" and not args.model_url:
+            problem = "index собирает векторы — нужен --model-url"
     if problem:
         print(f"charoite-graph: {problem}", file=sys.stderr)
         return None, EXIT_USAGE
@@ -150,6 +191,143 @@ def _search(gs: GraphSearch, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _facts(args: argparse.Namespace) -> int:
+    raw_folder = pathlib.Path(args.folder)
+    raw_data = pathlib.Path(args.data_dir)
+    if raw_folder.is_symlink():
+        print(f"charoite-graph: символическая ссылка не допускается: {args.folder}", file=sys.stderr)
+        return EXIT_USAGE
+    if raw_data.is_symlink():
+        print(f"charoite-graph: символическая ссылка не допускается: {args.data_dir}", file=sys.stderr)
+        return EXIT_USAGE
+    folder = raw_folder.resolve()
+    data_dir = raw_data.resolve()
+    try:
+        canon_ledger = owner_ledger.canonical_ledger_rel(args.ledger_rel)
+        owner_ledger.ledger_path(folder, rel_path=canon_ledger)
+        proj = graph_projection.open_projection(
+            folder,
+            data_dir,
+            include_archive=True,
+            ledger_rel=canon_ledger,
+            sync=False,
+        )
+        sync_stats = proj.sync(min_interval_s=0.0)
+    except (ValueError, OSError) as exc:
+        print(f"charoite-graph: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    if sync_stats.walk_errors:
+        print(
+            f"charoite-graph: обход графа неполон (ошибок чтения: {sync_stats.walk_errors})",
+            file=sys.stderr,
+        )
+        return EXIT_LEFT
+    items: list[dict] = []
+    if args.kind in ("all", "decision"):
+        for d in proj.decisions(
+            topic=args.topic,
+            status=args.status,
+            include_archive=bool(args.include_archive),
+            include_rejected=bool(args.include_rejected),
+            limit=args.limit,
+        ):
+            items.append({"kind": "decision", **d})
+    if args.kind in ("all", "open_loop"):
+        items.extend(proj.open_loops(
+            topic=args.topic,
+            status=args.status,
+            include_archive=bool(args.include_archive),
+            include_rejected=bool(args.include_rejected),
+            limit=args.limit,
+        ))
+    if args.kind == "all":
+        items.sort(key=lambda it: (it.get("valid_from", ""), it.get("rel", ""), it.get("fact_id", "")), reverse=True)
+    items = items[:max(0, args.limit)]
+    if args.json:
+        print(json.dumps({
+            "facts": items,
+            "stats": proj.stats(),
+            "ledger_errors": sync_stats.ledger_errors,
+        }, ensure_ascii=False))
+        return EXIT_OK
+    if sync_stats.ledger_errors:
+        print(
+            f"charoite-graph: предупреждение: ошибок в журнале решений владельца: {sync_stats.ledger_errors}",
+            file=sys.stderr,
+        )
+    if not items:
+        print("Фактов по заданному фильтру не найдено.")
+        return EXIT_OK
+    for it in items:
+        mark = " ✓" if it.get("origin") == "owner_confirmed" else ""
+        date_part = f"{it['valid_from']} · " if it.get("valid_from") else ""
+        sup = f" -> {it['superseded_by']}" if it.get("superseded_by") else ""
+        print(f"- [{it['fact_id']}] [{it['kind']}/{it['status']}{mark}] {date_part}{it['text']}{sup} ({it['rel']})")
+    return EXIT_OK
+
+
+def _decide(args: argparse.Namespace) -> int:
+    raw_folder = pathlib.Path(args.folder)
+    if raw_folder.is_symlink():
+        print(f"charoite-graph: символическая ссылка не допускается: {args.folder}", file=sys.stderr)
+        return EXIT_USAGE
+    if args.data_dir and pathlib.Path(args.data_dir).is_symlink():
+        print(f"charoite-graph: символическая ссылка не допускается: {args.data_dir}", file=sys.stderr)
+        return EXIT_USAGE
+    folder = raw_folder.resolve()
+    acted_at = args.acted_at.strip() or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    act = owner_ledger.OwnerAct(
+        acted_at=acted_at,
+        action=args.action,
+        target_fact_id=args.fact_id,
+        by_fact_id=args.by_fact,
+        by_source=args.by_source,
+        reason=args.reason,
+        quote=args.quote,
+    )
+    try:
+        validated = owner_ledger.validate_owner_act(act)
+        canon_ledger = owner_ledger.canonical_ledger_rel(args.ledger_rel)
+        owner_ledger.ledger_path(folder, rel_path=canon_ledger)
+        if args.data_dir:
+            proj = graph_projection.open_projection(
+                folder,
+                pathlib.Path(args.data_dir).resolve(),
+                include_archive=True,
+                ledger_rel=canon_ledger,
+                sync=True,
+            )
+            ledger_file = proj.apply_owner_act(validated)
+            projected = proj.fact_by_id(validated.target_fact_id)
+        else:
+            ledger_file = owner_ledger.append_owner_act(folder, validated, rel_path=canon_ledger)
+            projected = None
+    except ValueError as exc:
+        print(f"charoite-graph: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    except (RuntimeError, OSError) as exc:
+        print(f"charoite-graph: {exc}", file=sys.stderr)
+        return EXIT_LEFT
+    if args.json:
+        print(json.dumps({
+            "ledger": str(ledger_file),
+            "act": {
+                "acted_at": validated.acted_at,
+                "action": validated.action,
+                "target_fact_id": validated.target_fact_id,
+                "by_fact_id": validated.by_fact_id,
+                "by_source": validated.by_source,
+                "reason": validated.reason,
+                "quote": validated.quote,
+            },
+            "fact": projected,
+        }, ensure_ascii=False))
+        return EXIT_OK
+    status_note = f" -> статус: {projected['status']} ({projected['origin']})" if projected else ""
+    print(f"Записано: {validated.action} {validated.target_fact_id}{status_note} ({ledger_file})")
+    return EXIT_OK
+
+
 def main(argv: list[str] | None = None) -> int:
     args, code = _parse(argv)
     if args is None:
@@ -157,6 +335,13 @@ def main(argv: list[str] | None = None) -> int:
     if not pathlib.Path(args.folder).resolve().is_dir():
         print(f"charoite-graph: не каталог: {args.folder}", file=sys.stderr)
         return EXIT_USAGE
+    if args.command in ("facts", "decide"):
+        with _UMASK_LOCK:
+            previous = os.umask(PRIVATE_UMASK)
+            try:
+                return _facts(args) if args.command == "facts" else _decide(args)
+            finally:
+                os.umask(previous)
     try:
         # адрес и имя модели проверяет дверь при сборке: кривой адрес — ошибка аргументов,
         # код 2, а не трассировка с кодом 1, который у index значит «собрано не всё» (I1 выхода 1)
