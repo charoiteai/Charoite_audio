@@ -371,6 +371,11 @@ def build_brief(graph: pathlib.Path) -> str | None:
             proj = graphs.open_projection(graph, sync=True, min_sync_interval_s=30.0)
             ops = proactive_ops.open_ops_store(resolve_root(__file__) / "data")
             profile = owner_profile.read_owner_profile(graph)
+            if profile.errors:
+                print(
+                    f"morning_brief: owner profile ignored ({'; '.join(profile.errors)})",
+                    file=sys.stderr,
+                )
             gid = temporal_ledger.graph_identity_hash(graph)
             proactive.run_morning_console(
                 proj, graph_id=gid, ops=ops, profile=profile, shadow_only=True,

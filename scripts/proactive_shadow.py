@@ -7,6 +7,7 @@ graph directory so multi-graph contexts remain isolated.
 
     CHAROITE_ROOT=/path/to/root .venv/bin/python scripts/proactive_shadow.py run --trigger morning --json
     CHAROITE_ROOT=/path/to/root .venv/bin/python scripts/proactive_shadow.py curiosity --json
+    CHAROITE_ROOT=/path/to/root .venv/bin/python scripts/proactive_shadow.py patterns --json
     CHAROITE_ROOT=/path/to/root .venv/bin/python scripts/proactive_shadow.py feedback p_... useful --json
     CHAROITE_ROOT=/path/to/root .venv/bin/python scripts/proactive_shadow.py metrics --days 14 --json
 """
@@ -21,6 +22,7 @@ import sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 import graphs  # noqa: E402
 from charoite_graph import owner_profile  # noqa: E402
+from charoite_graph import patterns  # noqa: E402
 from charoite_graph import proactive  # noqa: E402
 from charoite_graph import proactive_ops  # noqa: E402
 from charoite_graph import temporal_ledger  # noqa: E402
@@ -61,6 +63,30 @@ def _build_parser() -> argparse.ArgumentParser:
     met_p.add_argument("--days", type=int, default=14, help="окно наблюдения в днях")
     met_p.add_argument("--graph", type=pathlib.Path, default=None, help="каталог графа")
     met_p.add_argument("--json", action="store_true", help="вывод в JSON")
+
+    pat_p = sub.add_parser(
+        "patterns",
+        help="показать кросс-встречные паттерны и уроки (только чтение, >= 3 независимых источника)",
+    )
+    pat_p.add_argument("--graph", type=pathlib.Path, default=None, help="каталог графа")
+    pat_p.add_argument(
+        "--min-sources",
+        type=int,
+        default=patterns.MIN_INDEPENDENT_SOURCES,
+        help="минимум независимых первичных источников (>= 3)",
+    )
+    pat_p.add_argument(
+        "--min-span-days",
+        type=int,
+        default=patterns.DEFAULT_MIN_SPAN_DAYS,
+        help="минимальный разброс дат источников в днях",
+    )
+    pat_p.add_argument(
+        "--include-dismissed",
+        action="store_true",
+        help="включить отклонённые владельцем паттерны (dismissed)",
+    )
+    pat_p.add_argument("--json", action="store_true", help="вывод в JSON")
     return ap
 
 
@@ -104,6 +130,44 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         gdir, gid = resolve_graph_context(args.graph)
+    except (ValueError, OSError) as exc:
+        print(f"proactive_shadow: {exc}", file=sys.stderr)
+        return 2
+
+    if args.command == "patterns":
+        try:
+            existing = patterns.read_patterns_file(gdir)
+            proj = graphs.open_projection(gdir, sync=True, min_sync_interval_s=5.0)
+            detected = patterns.detect_patterns(
+                proj,
+                min_sources=args.min_sources,
+                min_span_days=args.min_span_days,
+                existing=existing,
+                include_dismissed=bool(args.include_dismissed),
+            )
+        except (ValueError, OSError) as exc:
+            print(f"proactive_shadow: {exc}", file=sys.stderr)
+            return 2
+        payload = {
+            "graph_id": gid,
+            "min_sources": args.min_sources,
+            "min_span_days": args.min_span_days,
+            "include_dismissed": bool(args.include_dismissed),
+            "read_only": True,
+            "patterns": [dataclasses.asdict(p) for p in detected],
+        }
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False))
+        else:
+            print(f"[patterns · read-only] найдено: {len(detected)} (граф {gid[:8]})")
+            for p in detected:
+                print(
+                    f"- [{p.pattern_id}] ({p.kind}, {p.review_status}, sources={len(p.sources)}) "
+                    f"{p.label}"
+                )
+        return 0
+
+    try:
         ops = proactive_ops.open_ops_store(root / "data")
     except (ValueError, OSError) as exc:
         print(f"proactive_shadow: {exc}", file=sys.stderr)
@@ -127,7 +191,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "metrics":
-        rep = ops.metrics(gid, days=args.days)
+        try:
+            rep = ops.metrics(gid, days=args.days)
+        except (ValueError, OSError) as exc:
+            print(f"proactive_shadow: {exc}", file=sys.stderr)
+            return 2
         if args.json:
             print(json.dumps(rep, ensure_ascii=False))
         else:
@@ -141,6 +209,11 @@ def main(argv: list[str] | None = None) -> int:
 
     proj = graphs.open_projection(gdir, sync=True, min_sync_interval_s=5.0)
     profile = owner_profile.read_owner_profile(gdir)
+    if profile.errors:
+        print(
+            f"proactive_shadow: owner profile ignored ({'; '.join(profile.errors)})",
+            file=sys.stderr,
+        )
     shadow_only = not bool(args.deliver)
 
     if args.command == "curiosity":
