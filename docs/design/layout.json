@@ -46,7 +46,9 @@
       "charoite_graph.text_norm",
       "charoite_graph.ppr",
       "charoite_graph.graph_projection",
-      "charoite_graph.temporal_ledger"
+      "charoite_graph.temporal_ledger",
+      "charoite_graph.owner_ledger",
+      "charoite_graph.dossier_compaction"
     ],
     "cloud": [
       "cloud",
@@ -169,7 +171,9 @@
     "charoite_graph.embed_door": "векторы по адресу модели — пользователь пакета собирает пару «векторизатор и имя» без приложения (№462, №323 PR 1)",
     "charoite_graph.graph_search": "поиск по графу ссылок с русской морфологией — поверхность пакета с первого колеса (№424, №427)",
     "charoite_graph.graph_projection": "пересобираемая локальная SQLite-проекция поверх Markdown-графа: FTS5, типизированные рёбра, карточка узла, открытые нити, хронология решений и двуступенчатое чтение разделов",
-    "charoite_graph.temporal_ledger": "би-темпоральный журнал решений (valid_from/superseded_by), сверка противоречий и sleep-time предсборка встреч дня"
+    "charoite_graph.temporal_ledger": "би-темпоральный журнал решений (valid_from/superseded_by), сверка противоречий и sleep-time предсборка встреч дня",
+    "charoite_graph.owner_ledger": "append-only журнал семантических решений владельца и детерминированные fact_id для воспроизводимой развивающейся памяти",
+    "charoite_graph.dossier_compaction": "пороговое сворачивание старых хвостов досье с механическими инвариантами сохранности активных решений, открытых петель, ссылок и правок автора"
   },
   "layer_overrides": {
     "tier3": {
@@ -624,6 +628,10 @@
     "audio": "захват звука и запись каналов на диск: ошибка здесь теряет звук встречи безвозвратно",
     "charoite_graph.address_policy": "политика адреса пакета: своя сеть или нет — выпуск данных за машину",
     "charoite_graph.dossier::backup": "копия и удаление бэкапов досье: ошибка теряет прежнюю версию безвозвратно",
+    "charoite_graph.dossier_compaction::apply_compaction": "проверка инвариантов сохранности активных решений, открытых петель, ссылок и защищённых разделов при сворачивании досье: ошибка теряет данные владельца",
+    "charoite_graph.dossier_compaction::verify_compaction_invariants": "механическая проверка сохранности структуры досье, правок автора, источников, активных решений, открытых петель и ссылок при сворачивании",
+    "charoite_graph.dossier_compaction::compact_dossier_file": "атомарная CAS-запись свёрнутого досье с бэкапом и защитой от symlink: ошибка перетирает правку владельца или пишет по симлинку",
+    "charoite_graph.owner_ledger::append_owner_act": "атомарная CAS-дозапись журнала семантических решений владельца: ошибка теряет подтверждения/отмены владельца или выходит за пределы графа",
     "charoite_graph.embed_door": "дверь векторов: текст графа уходит по адресу модели",
     "charoite_graph.net": "транспорт к модели по адресу, выданному политикой: данные за машину",
     "charoite_graph.own_network": "что считается своей сетью: ошибка выпускает данные за машину",
