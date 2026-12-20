@@ -22,12 +22,12 @@ Charoite 倾听您的会议（麦克风 + 系统声音，无需机器人入会�
 
 - **默认 100% 本地。** 音频、语音识别（俄语支持流式 Silero VAD + GigaAM v4 int8）、说话人分离、LLM 摘要——全部在您的机器上（Ollama + ONNX）。无云端、无遥测、无账号。可选的云端层默认关闭。
 - **真正可用的说话人分离。** 会议中实时显示「说话人 1/2/…」标签，会后对完整录音离线重建——每位说话人的段落干净利落。有人自我介绍时姓名自动关联——绝不靠猜，并可在会议卡片中直接重命名或合并说话人。
-- **知识图谱，而不是笔记堆。** 会议成为episode；人物、系统、决定成为节点；反复出现的主题成为带状态和历史的「核心」。会议中 Charoite 会低声提示：「⏮ 7月15日讨论过，当时的状态是……」。
-- **主题档案。** 夜间由本地模型为每个贯穿性主题生成综述：当前状态、时间线、已定事项、未决问题、相关人员——每一条都链接到来源节点。检索**优先**查询档案索引，因此「这个主题现在怎么样」由一份写好的综述回答，而不是十几个零散片段。重建是增量的：档案带有其来源的指纹，未变动的主题不会惊动模型。手工补充写在「作者修改」小节，重建时保留。
+- **知识图谱，而不是笔记堆。** 会议成为记录；人物、系统、决定成为 Markdown 节点；反复出现的主题成为带状态和历史的「核心」。Markdown 文件夹之上还有可随时重建的本地 SQLite 图谱索引，记录决策时间线、未决事项，并支持可选的多跳图谱检索（`sufler.graph_ppr`，默认关闭）。会议中 Charoite 会低声提示：「⏮ 7月15日讨论过，当时的状态是……」。
+- **主题档案。** 夜间由本地模型为每个贯穿性主题生成综述：当前状态、时间线、已定事项、未决问题、相关人员——每一条都链接到来源节点。检索**优先**查询档案索引，因此「这个主题现在怎么样」由一份写好的综述回答，而不是十几个零散片段。重建按时间预算增量推进：未变动的主题不惊动模型，夜间时间预算耗尽或收到 `SIGTERM` 时保留已完成工作，重建时保留「作者修改」小节。
 - **云端模型——可选，每一步都可选。** 五个开关默认全部关闭，逐项启用：会后复盘（`cloud_enrich`）、对话节奏中的第二意见（`cloud_live`，另有 `cloud_hints` 细化每条提示）、带修改权限的档案复核（`cloud_edit_graph`）——这些通过 Claude CLI 按订阅运行，环境中不放 API 密钥。第五个 `cloud_engine` 把整个对话交给你指定的 OpenAI 兼容网关（密钥放在单独文件里），笔记本从此不必常驻大模型。哪些内容会上云、哪些永不上云——见 [PRIVACY.md](PRIVACY.md)。
 - **每场会议的分层文档**：一分钟摘要（含与过往会议的关联）→ 会议纪要 → 复盘（基于实时脉络精修）→ 带按句时间轴音频回放的完整逐字稿。想读多深读多深。
 - **实时辅助**：屏幕上的会议脉络与实验性[时间线动态](../live-feed.md)（示例配置已启用；未设置该开关时保留经典模式）、对方向您提问时的即时本地回答（⚡）、会中一键手动书签（`🔖`、`⌘⇧M`，自动带入纪要与复盘）、按需生成的最近几分钟摘要、实时纪要草稿、语音笔记和听写。
-- **Claude Code 与 MCP 工具。** MCP 服务器（`src/mcp_server.py`）提供进行中的会议工具（状态、逐字稿、笔记、提示、纪要、图谱更新）以及只读记忆检索工具（`sufler_search_memory`、`sufler_dossier`、`sufler_meetings`、`sufler_tasks`）。只有在注册时指定了数据文件夹（`CHAROITE_ROOT`）才会工作——见[安装](SETUP.md)。
+- **Claude Code 与 MCP 工具。** MCP 服务器（`src/mcp_server.py`）提供进行中的会议工具（状态、逐字稿、笔记、提示、纪要、图谱更新）以及只读记忆与图谱工具（`sufler_search_memory`、`sufler_dossier`、`sufler_meetings`、`sufler_tasks`、`sufler_node`、`sufler_open_loops`、`sufler_timeline`、`sufler_dossier_sections`）。只有在注册时指定了数据文件夹（`CHAROITE_ROOT`）才会工作——见[安装](SETUP.md)。
 - **中文原生的 LLM。** 默认主模型是 Qwen（阿里巴巴出品）——中文就是它的母语；语音识别用 Whisper（`stt.backend: whisper`，`language: zh`），或专为中文的 SenseVoice（`stt.backend: sensevoice`，模型用 `get_models.py --stt sensevoice` 安装）。
 
 ## 与其他方案的对比
@@ -210,7 +210,7 @@ Siri、快捷指令或操作按钮做同样的事。录音途中来电是暂停�
 
 ## 状态
 
-公开测试版——当前版本见[发布页](https://github.com/charoiteai/Charoite_audio/releases/latest)。欢迎 Issues 和反馈；提问请到 [Discussions](https://github.com/charoiteai/Charoite_audio/discussions)。原生 macOS 应用在 [app/](app/README.md)，构建命令 `app/make_app.sh`；Windows 试点客户端在 [app-windows/](app-windows/README.md)；iPhone 伴侣应用在 [app-ios/](app-ios/README.md)，安卓伴侣应用在 [app-android/](app-android/README.md)。macOS 界面、手机应用、会议文档、图谱内容和提示已支持中文。路线图见 [ROADMAP.md](ROADMAP.md)：Windows 试点稳定化、手机经 Wi-Fi 直接投递录音、结合图谱链接的档案回答、iPhone 伴侣应用上架 App Store，以及在应用内查看图谱节点。
+公开测试版——当前版本见[发布页](https://github.com/charoiteai/Charoite_audio/releases/latest)。欢迎 Issues 和反馈；提问请到 [Discussions](https://github.com/charoiteai/Charoite_audio/discussions)。原生 macOS 应用在 [app/](app/README.md)，构建命令 `app/make_app.sh`；Windows 试点客户端在 [app-windows/](app-windows/README.md)；iPhone 伴侣应用在 [app-ios/](app-ios/README.md)，安卓伴侣应用在 [app-android/](app-android/README.md)。macOS 界面、手机应用、会议文档、图谱内容和提示已支持中文。路线图见 [ROADMAP.md](ROADMAP.md)：Windows 试点稳定化、手机经 Wi-Fi 直接投递录音、把多跳图谱检索接入应用内「记忆」页面、iPhone 伴侣应用上架 App Store，以及在应用内查看图谱节点。
 
 如果 Charoite 对您有用，一颗 ⭐ 能帮助更多人找到它。
 

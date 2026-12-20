@@ -7,7 +7,7 @@
 ```
 麦克风 ───────┐                         ┌─ 实时逐字稿（按说话人分段）
               ├─ AudioHub ─ STT ─ 守护进程 ┼─ 循环：⚡ 即时回答 · 要点 · 纪要
-系统音频 ─────┘  （3 秒分块）            │   · 姓名 · 对话标注 · 实时上下文
+系统音频 ─────┘  （auto：VAD 或固定分块）│   · 姓名 · 对话标注 · 实时上下文
 （ScreenCaptureKit；BlackHole 后备）     └─ NDJSON stdout ←→ stdin 命令（UI）
 
 停止 → 录音重跑 → 图谱更新 → 归档与摘要 → [可选云端复核]
@@ -65,18 +65,20 @@ macOS 应用通过 ScreenCaptureKit 捕获系统音频（macOS 15+ 同时捕获�
 
 ## 知识图谱与主题档案（`src/charoite_graph/`）
 
-知识图谱是普通 Obsidian Markdown 文件夹，磁盘文件即唯一真相源：
+知识图谱是普通 Obsidian Markdown 文件夹，磁盘文件始终是唯一真相源：
 - 目录结构（`src/charoite_schema.py`、`src/graph_links.py`）：会议、人物、系统、核心、阻碍与档案，支持多领域分目录。
+- **可重建的本地 SQLite 投影（`src/charoite_graph/graph_projection.py`）**：按 `(mtime_ns, size)` 增量索引 Markdown，提供 FTS5 全文检索、带类型边、章节大纲、决策与未决事项；随时删除缓存后可完整重建。
+- **双时态决策账本（`src/charoite_graph/temporal_ledger.py`）**：记录 `valid_from` / `superseded_by`，通过本地 ONNX NLI 标记潜在冲突供晨间简报查看，并可选编译每日图谱会前简报（`sufler.daily_graph_prep`，默认关闭）。
 - `src/charoite_graph/frontmatter.py` 管理 YAML 头，`src/charoite_graph/redirects.py` 处理合并节点重定向，`src/charoite_graph/safe_write.py` 在共享锁下原子写入。
 - 图谱巡检与去重由 `scripts/graph_doctor.py`、`scripts/dedup_graph.py`、`scripts/migrate_placeholders.py` 完成。
-- **夜间主题档案（`scripts/nightly.sh`、`scripts/night_gate.py`）**：按 1-hop 邻域增量构建主题摘要，通过源指纹跳过未变化主题，保留「作者编辑」区，并写入词法索引供搜索优先查询。
+- **夜间主题档案（`scripts/nightly.sh`、`scripts/night_gate.py`、`src/dossier_incremental.py`、`scripts/nightly_dossier.py`）**：按 1-hop 邻域与夜间时间预算增量构建主题摘要，通过源指纹跳过未变化主题，在 `SIGTERM` 中断时保留已完成写入与会议覆盖记账，去重前过滤嵌套归档产物，保留「作者编辑」区，并写入词法索引供搜索优先查询。
 
 ## 记忆模型与检索（`src/brain.py`、`src/charoite_graph/graph_search.py`）
 
 - 统一 LLM 网关（`src/llm.py`），生成温度固定为 `0` 保证可复现。
 - 统一向量模型 `bge-m3`（Ollama）与本地 ONNX NLI 裁判（`src/nli.py`，详见 [MODELS.md](MODELS.md)）。
-- `brain.search(profile, query)` 按标题分块、按相对路径建立邻接关系、显式处理 iCloud `UF_HIDDEN` 文件，并将单个来源占比限制在 40% 以内；支持会议实时上下文（`src/threads.py`）。
-- MCP 服务器（`src/mcp_server.py`）仅在指定的 `CHAROITE_ROOT` 范围内向客户端暴露实时会议能力。
+- `brain.search(profile, query)` 按标题分块、按相对路径建立邻接关系、显式处理 iCloud `UF_HIDDEN` 文件，并将单个来源占比限制在 40% 以内；支持会议实时上下文（`src/threads.py`），启用 `sufler.graph_ppr: true`（默认关闭）时由 `src/charoite_graph/ppr.py`（纯 stdlib Personalized PageRank）补充多跳图谱结果。
+- MCP 服务器（`src/mcp_server.py`）仅在指定的 `CHAROITE_ROOT` 范围内向客户端暴露实时会议工具及 8 个只读记忆与图谱工具（`sufler_search_memory`、`sufler_dossier`、`sufler_meetings`、`sufler_tasks`、`sufler_node`、`sufler_open_loops`、`sufler_timeline`、`sufler_dossier_sections`）。
 - 质量评估：`scripts/memory_bench.py` 与 `scripts/retrieval_compare.py`。
 
 ## 崩溃恢复、分层边界与更新

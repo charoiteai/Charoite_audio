@@ -27,13 +27,7 @@ merging happens in memory during a single recording and is discarded.
   becomes the optional fallback. Measurement first: how long a recording
   actually takes through iCloud across ten meetings. Minutes — we build
   it; seconds — a second transport is not worth its attack surface.
-- **Graph-aware archive answers in the app** — the daemon's own memory
-  (live hints, instant answers) already takes one hop over explicit
-  `[[links]]` from matched nodes (person → their meetings → decisions),
-  deduplicated (September 2026). The app's archive answers on the Memory
-  screen do not: their search returns the best block of each file and never
-  follows a link. The same hop goes there; sources and the honesty gate stay
-  as they are.
+- **Graph-aware archive answers in the app UI** — `brain.search` now supports optional multi-hop Personalized PageRank (`sufler.graph_ppr`, off by default), and MCP exposes read-only tools directly over the rebuildable SQLite graph projection (`sufler_node`, `sufler_open_loops`, `sufler_timeline`, `sufler_dossier_sections`; `sufler_search_memory` still runs hybrid lexical + semantic search without PPR, December 2026). What remains is wiring multi-hop graph traversal into the macOS app's Memory screen while keeping source chips and the honesty gate intact.
 - **A local reranker over the top candidates** — separately, and only
   after numbers: `AnswerQualityProbe` is an observation on three questions,
   not a measurement, and nobody has measured how often the RRF top-5
@@ -86,6 +80,16 @@ Better to say it than to keep it in "Mid" for years:
 
 ## Done (recent)
 
+- Local graph memory and budgeted dossier updates: rebuildable SQLite graph
+  projection (`src/charoite_graph/graph_projection.py`), bi-temporal decision
+  ledger with local NLI conflict checks (`src/charoite_graph/temporal_ledger.py`),
+  optional multi-hop Personalized PageRank search (`sufler.graph_ppr`,
+  `src/charoite_graph/ppr.py`), optional daily graph prep
+  (`sufler.daily_graph_prep`), four read-only MCP graph tools (`sufler_node`,
+  `sufler_open_loops`, `sufler_timeline`, `sufler_dossier_sections`), and
+  budgeted incremental dossiers that preserve partial progress and keep
+  meeting coverage on `SIGTERM`, plus filtering nested archive bundle
+  artifacts before deduplication (December 2026)
 - Streaming Silero VAD phrase chunking (`audio.chunk_mode: auto`) and
   `gigaam-v4-e2e-rnnt` (`int8`) by default for both live recognition and
   post-meeting rebuild (~2.5–3.5× faster STT, halved live WER, automatic
