@@ -49,7 +49,7 @@ _COMPACTION_START_RE = re.compile(
 )
 _COMPACTION_END_RE = re.compile(r"^\s*<!--\s*compaction:end\s*-->\s*$")
 _ANY_COMPACTION_MARKER_RE = re.compile(r"<!--\s*compaction\b", re.IGNORECASE)
-_ARCHIVE_HEADING_RE = re.compile(r"(?m)^[ \t]*#{1,6}[ \t]*Архивная сводка\b")
+_ARCHIVE_HEADING_RE = re.compile(r"(?m)^[ \t]*#{1,6}[ \t]*Архивная сводка\b", re.IGNORECASE)
 _FORBIDDEN_SUMMARY_HEADING_RE = re.compile(
     r"(?m)^[ \t]*#{1,6}[ \t]*(Сейчас|Как пришли|Решено|Открыто|Кто в теме|Источники|Правки автора)[ \t]*$"
 )
@@ -154,11 +154,12 @@ def _extract_links(text: str) -> tuple[str, ...]:
 
 
 def _extract_link_keys(text: str) -> set[str]:
-    return {
-        graph_names.link_target_stem(m.group(1))
-        for m in dossier.LINK_RE.finditer(text or "")
-        if m.group(1).strip()
-    }
+    keys: set[str] = set()
+    for m in dossier.LINK_RE.finditer(text or ""):
+        stem = graph_names.link_target_stem(m.group(1))
+        if stem:
+            keys.add(stem)
+    return keys
 
 
 def _extract_active_bullets(section_text: str) -> tuple[str, ...]:

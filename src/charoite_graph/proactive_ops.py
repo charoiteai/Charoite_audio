@@ -253,7 +253,13 @@ class ProactiveOpsStore:
             raise ValueError("salience must be finite")
         is_shadow = bool(shadow_only)
         target_outcome = "would_deliver" if is_shadow else "delivered"
-        cutoff_iso = _fmt_utc(now - dt.timedelta(hours=max(0.0, float(cooldown_hours))))
+        cooldown_h = float(cooldown_hours)
+        if not math.isfinite(cooldown_h) or cooldown_h < 0.0:
+            raise ValueError("cooldown_hours must be finite and non-negative")
+        try:
+            cutoff_iso = _fmt_utc(now - dt.timedelta(hours=cooldown_h))
+        except OverflowError as exc:
+            raise ValueError("cooldown_hours out of range") from exc
 
         with self._connect(write=True) as conn:
             outcome = target_outcome
@@ -379,7 +385,11 @@ class ProactiveOpsStore:
         """Compute shadow/delivery and feedback quality metrics strictly for `graph_id`."""
         gid = _require_graph_id(graph_id)
         now = _utc_now(now_utc)
-        since_iso = _fmt_utc(now - dt.timedelta(days=max(1, int(days))))
+        window_days = max(1, int(days))
+        try:
+            since_iso = _fmt_utc(now - dt.timedelta(days=window_days))
+        except OverflowError as exc:
+            raise ValueError("days out of range") from exc
         with self._connect() as conn:
             shadow_events = conn.execute(
                 "SELECT COUNT(*) FROM shadow_events "
@@ -424,7 +434,7 @@ class ProactiveOpsStore:
         noise_rate = round(noise / rated, 4) if rated > 0 else None
         return {
             "graph_id": gid,
-            "days": max(1, int(days)),
+            "days": window_days,
             "shadow_events": int(shadow_events),
             "would_deliver": int(would_deliver),
             "delivered": int(delivered),

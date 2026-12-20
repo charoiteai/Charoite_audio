@@ -51,7 +51,8 @@
       "charoite_graph.dossier_compaction",
       "charoite_graph.owner_profile",
       "charoite_graph.proactive_ops",
-      "charoite_graph.proactive"
+      "charoite_graph.proactive",
+      "charoite_graph.patterns"
     ],
     "cloud": [
       "cloud",
@@ -180,7 +181,8 @@
     "charoite_graph.dossier_compaction": "пороговая compaction старых хвостов хроники досье с механическими инвариантами сохранности и атомарной CAS-записью",
     "charoite_graph.owner_profile": "локальный для конкретного графа профиль владельца (Markdown SoT) с изоляцией мульти-графов",
     "charoite_graph.proactive_ops": "локальная операционная SQLite вне vault для shadow-триггеров, гейта внимания, cooldown, snooze и метрик feedback",
-    "charoite_graph.proactive": "расчёт salience/decay, Curiosity Loop (0-3 вопроса без автоподтверждения) и три shadow-триггера Wave 5"
+    "charoite_graph.proactive": "расчёт salience/decay, Curiosity Loop (0-3 вопроса без автоподтверждения) и три shadow-триггера Wave 5",
+    "charoite_graph.patterns": "детерминированный слой Patterns & Lessons (>= 3 независимых первичных источника, origin=model_inferred, merge-safe Markdown SoT)"
   },
   "layer_overrides": {
     "tier3": {
@@ -651,6 +653,8 @@
     "charoite_graph.proactive_ops::ProactiveOpsStore.evaluate_and_record": "атомарный гейт внимания (изоляция graph_id, snooze, noise, cooldown, дневной бюджет, разделение shadow и delivered)",
     "charoite_graph.proactive_ops::ProactiveOpsStore.record_feedback": "запись сигналов полезности/шума/откладывания строго по graph_id и item_key",
     "charoite_graph.proactive::compute_salience": "ранжирование salience/decay с полом для открытых обязательств и защитой от самозаражения и неактивных статусов",
+    "charoite_graph.patterns::detect_patterns": "детерминированное выявление кросс-встречных паттернов строго по >= 3 независимым первичным источникам без самозаражения и с origin=model_inferred",
+    "charoite_graph.patterns::write_patterns_file": "merge-safe атомарная CAS-запись _memory/_patterns_lessons.md с сохранением решений владельца и ручного раздела",
     "scripts/morning_brief.py::proactive_shadow_enabled": "строгий opt-in гейт (is True) теневого проактивного контура в утреннем брифе",
     "scripts/morning_brief.py::curiosity_in_brief_enabled": "строгий opt-in гейт (is True) вывода вопросов Curiosity Loop в _Сегодня.md",
     "charoite_graph.embed_door": "дверь векторов: текст графа уходит по адресу модели",
