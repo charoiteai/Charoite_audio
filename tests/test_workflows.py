@@ -429,7 +429,8 @@ def test_ceiled_jobs_fit_their_step_ceilings():
     списку, а не по именам: два `uses: actions/checkout` схлопнулись бы в один
     ключ (Minor DeepSeek по PR #637)."""
     jobs = _load("ci.yml")["jobs"]
-    for name in CEILED_JOBS:
+    jobs["nightly-mutation"] = _load("nightly.yml")["jobs"]["mutation"]
+    for name in (*CEILED_JOBS, "nightly-mutation"):
         job = jobs[name]
         ceilings = [step.get("timeout-minutes") for step in job["steps"]]
         without = [str(step.get("name") or step.get("uses")) for step, minutes
@@ -440,6 +441,9 @@ def test_ceiled_jobs_fit_their_step_ceilings():
             f"больше потолка job {job['timeout-minutes']}")
         for step in job["steps"]:
             run = str(step.get("run", ""))
+            if step.get("name") == "PortAudio" and job["runs-on"] == "ubuntu-24.04":
+                assert run == "bash .github/scripts/install-portaudio.sh"
+                run = (REPO / ".github/scripts/install-portaudio.sh").read_text(encoding="utf-8")
             if re.search(r"for \w+ in ", run):
                 assert step["timeout-minutes"] * 60 >= _retry_worst_s(run), (
                     f"{name}/{step.get('name')}: потолок {step['timeout-minutes']} мин меньше "
@@ -477,9 +481,9 @@ def test_mutation_step_budget_fits_its_ceiling_and_the_report_reaches_the_summar
 
 
 
-def test_mutation_runs_the_whole_plan_in_shards_and_one_job_judges_them():
+def test_mutation_runs_the_critical_plan_in_shards_and_one_job_judges_them():
     """Выборка шардами (№441, №469): число шардов матрицы равно N в `--shard …/N`,
-    `--max` — выборка мутатора, одна на CI и локальный прогон, артефакт шарда уезжает и при оборванном шаге (`if:
+    `--max` — выборка мутатора, до отбора критичных, артефакт шарда уезжает и при оборванном шаге (`if:
     always()`), а вердикт — один job после всех шардов, тоже при их провале, и
     судит его `mutate_check --merge-shards`, а не разбор текста в yaml. Разошедшееся
     N дало бы «все отчёты зелёные» при непокрытой части плана."""
@@ -489,6 +493,8 @@ def test_mutation_runs_the_whole_plan_in_shards_and_one_job_judges_them():
     assert job["strategy"].get("fail-fast") is False, "упавший шард не должен отменять соседей"
     step = next(s for s in job["steps"] if "mutate_check.py" in str(s.get("run", "")))
     run = str(step["run"])
+    command, = (line for line in run.splitlines() if "python scripts/mutate_check.py" in line)
+    assert "--only-critical" in command.split()
     n = re.search(r'--shard\s+"?\$SHARD/(\d+)"?', run)
     assert n, "шаг мутатора обязан называть --shard $SHARD/N"
     assert int(n.group(1)) == len(shards) and sorted(shards) == list(range(1, len(shards) + 1)), (
@@ -521,6 +527,54 @@ def test_mutation_runs_the_whole_plan_in_shards_and_one_job_judges_them():
     summary = [s for s in verdict["steps"] if "GITHUB_STEP_SUMMARY" in str(s.get("run", ""))]
     assert len(summary) == 1 and str(summary[0]["run"]).count('"$VERDICT"') >= 2, (
         "сводка вердикта читает env.VERDICT")
+
+
+@pytest.mark.parametrize("ages,base_index", [
+    ([72, 50, 20, 2], 1),  # overlap two nights
+    ([72, 50], 1),         # no recent changes
+    ([10, 2], 0),          # branch younger than the window
+    ([2], 0),              # initial commit
+])
+def test_nightly_mutation_range_and_verdict(tmp_path, ages, base_index, monkeypatch):
+    """Run the actual shell on dated commits. Preserve a failed mutation verdict."""
+    monkeypatch.syspath_prepend(str(REPO / "scripts"))
+    import mutate_check as mc
+
+    def git(*args, env=None):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", *args],
+            cwd=tmp_path, text=True, env=env).strip()
+
+    git("init", "-q")
+    commits = []
+    for age in ages:
+        stamp = f"@{int(time.time()) - age * 3600} +0000"
+        git("commit", "--allow-empty", "-qm", str(age), env={**os.environ, "GIT_COMMITTER_DATE": stamp})
+        commits.append(git("rev-parse", "HEAD"))
+
+    job = _load("nightly.yml")["jobs"]["mutation"]
+    checkout = next(s for s in job["steps"] if s.get("uses", "").startswith("actions/checkout@"))
+    assert checkout["with"]["fetch-depth"] == 0
+    assert checkout["with"]["persist-credentials"] is False
+    step = next(s for s in job["steps"] if "mutate_check.py" in s.get("run", ""))
+    assert step["env"]["CHAROITE_ROOT"] == "${{ github.workspace }}"
+    probe = 'python() { printf "%s\\n" "$@"; return 13; }\n'
+    result = subprocess.run(["bash", "-e", "-c", probe + step["run"]], cwd=tmp_path,
+                            env={**os.environ, "REPORT": job["env"]["REPORT"]},
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 13, result.stderr
+    script, *args = result.stdout.splitlines()
+    assert script == "scripts/mutate_check.py"
+    parser = mc.build_parser()
+    parsed = parser.parse_args(args)
+    mc.check_pair(parser, parsed)
+    assert parsed.range == f"{commits[base_index]}..HEAD"
+    assert not parsed.only_critical and parsed.max == mc.SAMPLE_MAX
+    assert parsed.jobs == 4 and parsed.shard is None and not parsed.force
+    assert parsed.budget_s + mc.overrun_s(parsed.timeout) <= 60 * step["timeout-minutes"]
+    assert parsed.report == pathlib.Path(job["env"]["REPORT"])
+    artifact = next(s for s in job["steps"] if s.get("uses", "").startswith("actions/upload-artifact@"))
+    assert artifact["if"] == "always()" and artifact["with"]["path"] == "${{ env.REPORT }}"
 
 
 def test_every_artifact_upload_overwrites():
