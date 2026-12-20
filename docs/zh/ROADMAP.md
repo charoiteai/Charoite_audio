@@ -13,7 +13,7 @@
 - **Windows 客户端：从试点 MVP 到签名发布** — 基于 Tauri v2 + WASAPI loopback 的桌面客户端（`app-windows/`）及其便携 CI 包已合入 `main`（2026 年 12 月）。下一步：在真实 Windows 机器上实测、代码签名与安装器打磨，并向 macOS 会议卡片补齐功能。
 - **完整的英文与中文面孔** — 引擎、macOS 界面和手机都已支持全部三种语言；归档摘要按 `sufler.language` 生成，且读与写已分开，因此切换语言不再追溯性地弄坏归档。剩下的是：图谱自身的文件夹与分区名称在任何模式下都是俄语（无论 `sufler.language` 设为什么，写入方都会建 `Люди/`、`Встречи/`、`Ядра/`——配置模板指向这里）。
 - **直连 Wi-Fi 传输到 Mac** — 手机通过局域网把录音交给 Mac 守护进程（Bonjour、配对码）；iCloud 变成可选的回退方案。先测量：在十场会议上，一条录音经 iCloud 到达实际要多久。若是几分钟——就做；若只是几秒——第二条传输通道不值得它带来的攻击面。
-- **应用内的图谱感知档案问答** — 守护进程自己的记忆（实时提示、即时回答）已经会从命中节点沿显式 `[[链接]]` 走一跳（人 → 其会议 → 决策），并去重（2026 年 9 月）。应用「记忆」界面上的档案问答还没有：它的搜索只返回每个文件的最佳片段，从不沿链接走。把同样的一跳搬过去；来源与诚实门禁保持不变。
+- **应用「记忆」页面的多跳图谱检索** — `brain.search` 已支持可选的 Personalized PageRank 多跳检索（`sufler.graph_ppr`，默认关闭），MCP 也基于可重建的 SQLite 图谱投影提供了只读图谱工具（`sufler_node`、`sufler_open_loops`、`sufler_timeline`、`sufler_dossier_sections`；`sufler_search_memory` 仍使用不带 PPR 的词法+语义混合检索，2026 年 12 月）。剩下的是把多跳遍历接入 macOS 应用的「记忆」界面，同时保留来源标签与诚实门禁。
 - **头部候选的本地重排序器** — 单独做，且只在有数字之后：`AnswerQualityProbe` 目前只是三个问题上的观察，不是测量，也没人量过 RRF 前五名漏掉多少。SenseVoice 的教训：先基准测试，再把模型放进包里。
 - **即时回答的决策门：从影子到裁决** — 影子模式已发布（`sufler.decision_gate_shadow`，默认关闭）：编码器在每个 ⚡ 回答旁记录一条判定，但什么也不决定。只有在测量之后它才能替模型省掉一次调用——来自真实逐字稿的标注集、在真实会议上跑一到两周影子、蒸馏出我们自己的判定头——并且要满足[研究笔记](../research/decision-gate.md)里的标准：真正的问题最多丢 1%，「请说明」式拒答至少去掉一半，ECE 不高于 0.05。否则门禁留在影子里。
 - **说话人分离：按证据而不是按一场会议调阈值** — 0.60 这个阈值只在一场线下会议（65 分钟、三位说话人）上校准过，而且已是第三个值；只在标注过的真实录音（不同麦克风、不同人数）上移动，离线与实时分开测。这是观察状态，不是带日期的条目。
@@ -32,6 +32,7 @@
 
 ## 已完成（近期）
 
+- 本地知识图谱记忆与按预算增量更新档案：可随时重建的 SQLite 图谱投影（`src/charoite_graph/graph_projection.py`）、带本地 NLI 冲突检测的双时态决策账本（`src/charoite_graph/temporal_ledger.py`）、可选多跳 Personalized PageRank 检索（`sufler.graph_ppr`、`src/charoite_graph/ppr.py`）、可选每日图谱会前简报（`sufler.daily_graph_prep`）、4 个只读图谱 MCP 工具（`sufler_node`、`sufler_open_loops`、`sufler_timeline`、`sufler_dossier_sections`），以及在夜间时间预算和 `SIGTERM` 中断下保留已完成进度与会议覆盖范围的主题档案更新、去重前过滤嵌套归档产物（2026 年 12 月）
 - 流式 Silero VAD 短语切分（`audio.chunk_mode: auto`）与默认启用 `gigaam-v4-e2e-rnnt`（`int8`）进行实时转写和会后重建（STT 提速 2.5–3.5×、实时 WER 减半，离线自动回退 v3）（2026 年 12 月）
 - 会中手动书签（`🔖`，按钮 + `⌘⇧M` / 守护进程命令 `mark [note]`），无需额外调用 LLM 即可带入纪要与复盘（2026 年 12 月）
 - `src/mcp_server.py` 新增只读记忆工具（`sufler_search_memory`、`sufler_dossier`、`sufler_meetings`、`sufler_tasks`）（2026 年 12 月）

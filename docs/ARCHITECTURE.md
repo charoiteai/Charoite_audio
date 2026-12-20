@@ -7,7 +7,7 @@
 ```
 mic ──────────┐                        ┌─ live transcript (per-voice paragraphs)
               ├─ AudioHub ─ STT ─ daemon ┼─ loops: ⚡ answers · theses · minutes
-system audio ─┘  (3s chunks)           │   · names · dialogue markup · live context
+system audio ─┘  (auto: VAD or fixed)  │   · names · dialogue markup · live context
 (ScreenCaptureKit; BlackHole fallback) └─ NDJSON stdout ←→ stdin commands (UI)
 
 Stop → recording rebuild → graph update → archive + Summary → [optional cloud review]
@@ -74,18 +74,20 @@ After Stop, the pipeline runs: recording rebuild → minutes/debrief/theses gene
 
 ## The knowledge graph (`src/charoite_graph/`)
 
-The knowledge graph is a plain Obsidian markdown folder — files on disk are the single source of truth (no external graph or vector database).
+The knowledge graph is a plain Obsidian markdown folder — files on disk remain the single source of truth (no external graph or vector database).
 
 - **Structure (`src/charoite_schema.py`, `src/graph_links.py`):** Meetings (`Встречи/` / `Meetings/`), People (`Люди/` / `People/`), Systems (`Системы/` / `Systems/`), Cores (`Ядра/` / `Cores/`), Blockers (`Блокеры/` / `Blockers/`) and Dossiers (`Досье/` / `Dossiers/`). Multiple spheres/projects can live side by side as separate graph folders.
+- **Rebuildable local SQLite projection (`src/charoite_graph/graph_projection.py`):** Incrementally indexes the Markdown folder by `(mtime_ns, size)` for fast FTS5 lookup, typed edges, section outlines, atomic facts, decisions and open loops. Deleting the SQLite cache is always safe — `sync()` rebuilds it from Markdown.
+- **Temporal ledger and daily prep (`src/charoite_graph/temporal_ledger.py`):** Tracks bi-temporal decision history (`valid_from`, `superseded_by`), flags candidate contradictions via local ONNX NLI for the morning brief, and optionally compiles a compact daily graph brief (`sufler.daily_graph_prep`, off by default).
 - **Frontmatter and redirects:** `src/charoite_graph/frontmatter.py` manages YAML frontmatter; `src/charoite_graph/redirects.py` resolves merged nodes to their canonical target so links never point at stale duplicates.
 - **Atomic writes (`src/charoite_graph/safe_write.py`):** Every node update writes to a temp file and swaps atomically under the shared lock (`src/file_locks.py`) so no node is ever truncated mid-write.
 - **Graph hygiene:** Neutral diarization labels (`Speaker 3`) and one-off background mentions never become person nodes; `scripts/graph_doctor.py`, `scripts/dedup_graph.py` and `scripts/migrate_placeholders.py` audit and clean the graph.
 
 ### Dossiers: a summary layer between search and the graph
 
-At night (`scripts/nightly.sh`, gated by `scripts/night_gate.py`), a local model builds and incrementally refreshes a dossier per cross-cutting Core (1-hop neighbourhood): current status, chronology, decisions, open questions and participants with source links.
+At night (`scripts/nightly.sh`, gated by `scripts/night_gate.py`), a local model builds and incrementally refreshes a dossier per cross-cutting Core (1-hop neighbourhood) via `src/dossier_incremental.py` and `scripts/nightly_dossier.py`: current status, chronology, decisions, open questions and participants with source links.
 
-- **Incremental fingerprints:** Each dossier records a hash of its source inputs; unchanged topics skip model calls.
+- **Incremental fingerprints and time budgets:** Each dossier records a hash of its source inputs so unchanged topics skip model calls. Within the nightly time budget, partial progress is preserved; on `SIGTERM`, completed writes and meeting coverage bookkeeping finish before exit. Nested archive bundle artifacts are filtered out before scan deduplication.
 - **Author edits preserved:** A dedicated `Author edits` section survives automated rebuilds.
 - **Search priority:** Search consults the lexical dossier index (`Досье/_index.json`) first while keeping primary meeting notes distinct from derived summaries.
 
@@ -94,9 +96,9 @@ At night (`scripts/nightly.sh`, gated by `scripts/night_gate.py`), a local model
 - **One LLM gateway (`src/llm.py`):** All chat completions use pinned `temperature: 0` for reproducible answers and extraction.
 - **One embedder (`bge-m3` via Ollama):** Powers semantic search and Tier-3 core revision.
 - **Local NLI judge (`src/nli.py`, ONNX):** Handles semantic thesis deduplication, core-revision equivalence checks and decision-gate zero-shot fallback. See [MODELS.md](MODELS.md).
-- **Search profiles (`src/brain.py`):** `brain.search(profile, query)` tailors retrieval for archive Q&A, live meeting context (`src/threads.py`) and pre-meeting briefs. Documents are split by markdown headings into chunks; adjacency is keyed by relative path (not bare filename); hidden iCloud files (`UF_HIDDEN`) are handled explicitly; context budgets cap any single source at 40% to prevent one long meeting from crowding out the rest.
+- **Search profiles (`src/brain.py`):** `brain.search(profile, query)` tailors retrieval for archive Q&A, live meeting context (`src/threads.py`) and pre-meeting briefs. Documents are split by markdown headings into chunks; adjacency is keyed by relative path (not bare filename); hidden iCloud files (`UF_HIDDEN`) are handled explicitly; context budgets cap any single source at 40% to prevent one long meeting from crowding out the rest. With `sufler.graph_ppr: true` (off by default), `src/charoite_graph/ppr.py` adds pure-stdlib Personalized PageRank multi-hop graph results when direct links leave budget.
 - **Honest scope:** Answers never claim unread/unindexed files were checked; folder MOC indexes serve navigation without overriding primary sources.
-- **MCP server (`src/mcp_server.py`):** Exposes live status, transcript, hints, minutes and graph updates to MCP clients strictly scoped to `CHAROITE_ROOT`.
+- **MCP server (`src/mcp_server.py`):** Exposes live meeting tools (status, transcript, notes, hints, minutes, graph update) plus eight read-only memory and graph tools (`sufler_search_memory`, `sufler_dossier`, `sufler_meetings`, `sufler_tasks`, `sufler_node`, `sufler_open_loops`, `sufler_timeline`, `sufler_dossier_sections`) strictly scoped to `CHAROITE_ROOT`.
 - **Quality measurement:** `scripts/memory_bench.py` validates retrieval and answer survival against demo or custom question sets; `scripts/retrieval_compare.py` compares ranking runs offline on frozen judgments.
 
 ## Surviving a crash and data integrity
