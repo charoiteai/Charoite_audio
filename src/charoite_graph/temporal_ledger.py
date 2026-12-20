@@ -57,7 +57,10 @@ class FactEntry:
     recorded_at: str = ""      # ISO YYYY-MM-DD when recorded by the system
     invalid_at: str = ""       # ISO YYYY-MM-DD when superseded/closed
     superseded_by: str = ""    # wikilink stem/target that replaced this fact
-    status: str = "active"     # active | superseded | closed
+    status: str = "active"     # active | disputed | superseded | closed
+    fact_id: str = ""
+    origin: str = "primary_quote"
+    evidence: tuple[str, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -257,6 +260,15 @@ def reconcile_decision(
     return updated, conflicts
 
 
+def _independent_evidence(a: FactEntry, b: FactEntry) -> bool:
+    """True only when two entries rest on disjoint primary evidence sources."""
+    ev_a = {fold(x) for x in (a.evidence or (a.source,)) if x}
+    ev_b = {fold(x) for x in (b.evidence or (b.source,)) if x}
+    if not ev_a or not ev_b:
+        return False
+    return not (ev_a & ev_b)
+
+
 def find_decision_conflicts(
     projection: GraphProjection,
     *,
@@ -265,25 +277,52 @@ def find_decision_conflicts(
     scan_limit: int = 30,
     max_conflicts: int = 6,
     max_pairs: int = 24,
+    record_candidates: bool = False,
+    mark_disputed: bool = False,
+    decided_at: str = "",
 ) -> list[DecisionConflict]:
-    """Scan recent active decisions in `GraphProjection` and return top NLI review candidates."""
-    rows = projection.decisions(status="active", include_archive=False, limit=scan_limit)
+    """Scan recent active primary decisions in `GraphProjection` and return top NLI review candidates.
+
+    Prevents self-contamination by excluding dossier-derived summaries (`exclude_derived=True`)
+    and skipping pairs that share the same primary evidence or already have an owner verdict.
+    Never auto-supersedes a decision from an NLI score alone.
+    """
+    rows = projection.decisions(
+        status="active",
+        include_archive=False,
+        exclude_derived=True,
+        limit=scan_limit,
+    )
     entries = [
         FactEntry(
             kind="decision",
             text=r["text"],
             valid_from=r["valid_from"],
             source=r["rel"],
-            status="active",
+            status=r["status"],
+            fact_id=r.get("fact_id", ""),
+            origin=r.get("origin", "primary_quote"),
+            evidence=tuple(r.get("evidence") or (r["rel"],)),
         )
         for r in rows
     ]
+    effective_acts = projection.effective_owner_actions()
+    resolved_by_owner: set[str] = {
+        fid
+        for fid, act in effective_acts.items()
+        if act["action"] in ("confirm", "supersede", "reject")
+    }
     stems_list = [_stems(e.text) for e in entries]
     conflicts: list[DecisionConflict] = []
     scored_pairs = 0
     for i in range(len(entries)):
         for j in range(i + 1, len(entries)):
             if entries[i].source == entries[j].source:
+                continue
+            if not _independent_evidence(entries[i], entries[j]):
+                continue
+            if ((entries[j].fact_id and entries[j].fact_id in resolved_by_owner)
+                    or (entries[i].fact_id and entries[i].fact_id in resolved_by_owner)):
                 continue
             if not (stems_list[i] & stems_list[j]):
                 continue
@@ -301,7 +340,19 @@ def find_decision_conflicts(
         if scored_pairs >= max_pairs:
             break
     conflicts.sort(key=lambda item: (-item.score, item.new_entry.valid_from, item.new_entry.source))
-    return conflicts[:max_conflicts]
+    top = conflicts[:max_conflicts]
+    if record_candidates:
+        for item in top:
+            if item.old_entry.fact_id and item.new_entry.fact_id:
+                projection.record_nli_conflict(
+                    item.old_entry.fact_id,
+                    item.new_entry.fact_id,
+                    item.score,
+                    decided_at=decided_at,
+                    reason="nli_review_candidate",
+                    mark_disputed=mark_disputed,
+                )
+    return top
 
 
 def graph_identity_hash(graph_dir: pathlib.Path) -> str:

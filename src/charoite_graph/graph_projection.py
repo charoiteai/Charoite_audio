@@ -27,11 +27,11 @@ import sqlite3
 import stat
 import time
 
-from charoite_graph import frontmatter
+from charoite_graph import frontmatter, owner_ledger
 from charoite_graph.graph_schema import GraphSchema, PLAIN, name_date
 from charoite_graph.text_norm import fold
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _WIKILINK_RE = re.compile(r"(?<!\!)\[\[([^\]|#\r\n]+)(?:#[^\]|\r\n]*)?(?:\|[^\]\r\n]*)?\]\]")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
@@ -151,19 +151,58 @@ CREATE INDEX IF NOT EXISTS idx_edges_type ON edges(rel_type);
 
 CREATE TABLE IF NOT EXISTS facts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    fact_id TEXT NOT NULL,
     rel TEXT NOT NULL,
     kind TEXT NOT NULL,
     status TEXT NOT NULL,
+    effective_status TEXT NOT NULL,
+    origin TEXT NOT NULL,
     text TEXT NOT NULL,
     valid_from TEXT NOT NULL,
     superseded_by TEXT NOT NULL,
+    effective_superseded_by TEXT NOT NULL,
     owner TEXT NOT NULL,
     section TEXT NOT NULL,
-    in_archive INTEGER NOT NULL
+    in_archive INTEGER NOT NULL,
+    evidence_json TEXT NOT NULL,
+    method_version TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_facts_fact_id ON facts(fact_id);
 CREATE INDEX IF NOT EXISTS idx_facts_rel ON facts(rel);
-CREATE INDEX IF NOT EXISTS idx_facts_kind_status ON facts(kind, status);
+CREATE INDEX IF NOT EXISTS idx_facts_kind_status ON facts(kind, effective_status);
+CREATE INDEX IF NOT EXISTS idx_facts_origin ON facts(origin);
 CREATE INDEX IF NOT EXISTS idx_facts_date ON facts(valid_from);
+
+CREATE TABLE IF NOT EXISTS owner_actions (
+    seq INTEGER PRIMARY KEY,
+    acted_at TEXT NOT NULL,
+    acted_at_utc TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target_fact_id TEXT NOT NULL,
+    by_fact_id TEXT NOT NULL,
+    by_source TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    quote TEXT NOT NULL,
+    raw_line_no INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_owner_actions_target ON owner_actions(target_fact_id);
+CREATE INDEX IF NOT EXISTS idx_owner_actions_utc ON owner_actions(target_fact_id, acted_at_utc, raw_line_no);
+
+CREATE TABLE IF NOT EXISTS belief_revisions (
+    id INTEGER PRIMARY KEY,
+    old_fact_id TEXT NOT NULL,
+    new_fact_id TEXT NOT NULL,
+    relation TEXT NOT NULL,
+    status TEXT NOT NULL,
+    score REAL NOT NULL,
+    decided_by TEXT NOT NULL,
+    decided_at TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    mark_disputed INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(old_fact_id, new_fact_id, relation, decided_by)
+);
+CREATE INDEX IF NOT EXISTS idx_belief_rev_old ON belief_revisions(old_fact_id);
+CREATE INDEX IF NOT EXISTS idx_belief_rev_status ON belief_revisions(status);
 
 CREATE TABLE IF NOT EXISTS sections (
     rel TEXT NOT NULL,
@@ -191,6 +230,7 @@ class SyncStats:
     elapsed_ms: float
     walk_errors: int = 0
     skipped_ttl: bool = False
+    ledger_errors: int = 0
 
 
 def route_intent(query: str) -> tuple[str, ...]:
@@ -446,13 +486,19 @@ def _escape_like(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-def _schema_signature(graph: pathlib.Path, schema: GraphSchema, include_archive: bool) -> str:
+def _schema_signature(
+    graph: pathlib.Path,
+    schema: GraphSchema,
+    include_archive: bool,
+    ledger_rel: str = owner_ledger.DEFAULT_LEDGER_REL,
+) -> str:
     payload = json.dumps({
         "v": SCHEMA_VERSION,
         "root": str(graph.resolve()),
         "raw_markers": schema.raw_markers,
         "raw_suffixes": schema.raw_suffixes,
         "include_archive": bool(include_archive),
+        "ledger_rel": ledger_rel.strip().replace("\\", "/"),
         "exclude_dirs": sorted(fold(d) for d in schema.exclude_dirs),
         "dossier_dir": fold(schema.dossier_dir) if schema.dossier_dir else None,
         "node_folders": sorted(fold(d) for d in schema.node_folders),
@@ -464,16 +510,33 @@ def _schema_signature(graph: pathlib.Path, schema: GraphSchema, include_archive:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
+def _extract_evidence_for_fact(rel: str, role: str, fact_text: str) -> tuple[str, list[str]]:
+    """Return `(origin, independent_primary_evidence)` to prevent dossier self-contamination."""
+    if role == "dossier":
+        cited: list[str] = []
+        seen: set[str] = set()
+        for lk in _WIKILINK_RE.findall(fact_text or ""):
+            key = _norm_key(lk)
+            if key and key not in seen:
+                seen.add(key)
+                cited.append(lk.strip())
+        return "dossier_derived", cited
+    return "primary_quote", [rel]
+
+
 class GraphProjection:
     """Rebuildable local SQLite projection over a Markdown knowledge graph."""
 
     def __init__(self, graph_dir: pathlib.Path, db_path: pathlib.Path, *,
-                 schema: GraphSchema = PLAIN, include_archive: bool = True) -> None:
+                 schema: GraphSchema = PLAIN, include_archive: bool = True,
+                 ledger_rel: str = owner_ledger.DEFAULT_LEDGER_REL) -> None:
         self.graph = pathlib.Path(graph_dir).resolve()
         self.db_path = pathlib.Path(db_path)
         self.schema = schema
         self.include_archive = include_archive
-        self._schema_sig = _schema_signature(self.graph, schema, include_archive)
+        self.ledger_rel = ledger_rel.strip().replace("\\", "/")
+        self._ledger_rel_folded = fold(self.ledger_rel)
+        self._schema_sig = _schema_signature(self.graph, schema, include_archive, self.ledger_rel)
         self.db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
             fd = os.open(self.db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -540,7 +603,7 @@ class GraphProjection:
             conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_sig', ?)",
                          (self._schema_sig,))
             # SQLite PRAGMAs do not support bound parameters.
-            conn.execute("PRAGMA user_version = 1")
+            conn.execute("PRAGMA user_version = 2")
             if not self._schema_matches(conn):
                 raise ValueError("projection schema version mismatch")
 
@@ -599,6 +662,8 @@ class GraphProjection:
                 if self.schema.is_service_name(fname):
                     continue
                 rel = f"{rel_dir}/{fname}" if rel_dir else fname
+                if fold(rel) == self._ledger_rel_folded:
+                    continue
                 full = pathlib.Path(dirpath) / fname
                 # Never follow file symlinks outside graph_dir
                 if full.is_symlink() or self.schema.is_raw(rel):
@@ -702,11 +767,26 @@ class GraphProjection:
                         [(rel, raw, dkey, rtype, ctx, edate) for raw, dkey, rtype, ctx, edate in edges],
                     )
                 if facts:
+                    occ_counts: dict[str, int] = {}
+                    fact_rows: list[tuple[object, ...]] = []
+                    for fk, fst, ft, vf, sb, own, sec in facts:
+                        base_id = owner_ledger.make_fact_id(rel, fk, ft, vf, occurrence=1)
+                        occ = occ_counts.get(base_id, 0) + 1
+                        occ_counts[base_id] = occ
+                        fid = base_id if occ == 1 else f"{base_id}#{occ}"
+                        origin, ev_list = _extract_evidence_for_fact(rel, role, ft)
+                        fact_rows.append((
+                            fid, rel, fk, fst, fst, origin, ft, vf, sb, sb, own, sec,
+                            int(in_archive), json.dumps(ev_list, ensure_ascii=False),
+                            owner_ledger.METHOD_VERSION,
+                        ))
                     conn.executemany(
-                        "INSERT INTO facts (rel, kind, status, text, valid_from, superseded_by, owner, section, in_archive) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        [(rel, fk, fst, ft, vf, sb, own, sec, int(in_archive))
-                         for fk, fst, ft, vf, sb, own, sec in facts],
+                        "INSERT INTO facts "
+                        "(fact_id, rel, kind, status, effective_status, origin, text, valid_from, "
+                        "superseded_by, effective_superseded_by, owner, section, in_archive, "
+                        "evidence_json, method_version) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        fact_rows,
                     )
                 if sections:
                     conn.executemany(
@@ -717,11 +797,217 @@ class GraphProjection:
                     "INSERT INTO docs_fts (rowid, rel, title, body) VALUES (?, ?, ?, ?)",
                     (doc_rowid, rel, title, body_only),
                 )
+            ledger_errors = self._sync_owner_ledger(
+                conn, facts_changed=(added > 0 or updated > 0 or removed > 0),
+            )
             if walk_errors == 0:
                 conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('last_sync_ts', ?)",
                              (f"{time.time():.6f}",))
         return SyncStats(added=added, updated=updated, removed=removed, unchanged=unchanged,
-                         elapsed_ms=(time.monotonic() - t0) * 1000.0, walk_errors=walk_errors)
+                         elapsed_ms=(time.monotonic() - t0) * 1000.0, walk_errors=walk_errors,
+                         ledger_errors=ledger_errors)
+
+    def _ledger_stat_sig(self) -> str:
+        try:
+            lp = owner_ledger.ledger_path(self.graph, rel_path=self.ledger_rel)
+            if not lp.exists():
+                return "absent"
+            st = lp.lstat()
+            if not stat.S_ISREG(st.st_mode):
+                return "invalid"
+            return f"{st.st_mtime_ns}:{st.st_size}:{st.st_ino}"
+        except (OSError, ValueError):
+            return "error"
+
+    def _sync_owner_ledger(self, conn: sqlite3.Connection, *, facts_changed: bool) -> int:
+        """Replay the append-only Markdown owner ledger onto `facts` and `belief_revisions`."""
+        sig = self._ledger_stat_sig()
+        prev_row = conn.execute("SELECT value FROM meta WHERE key = 'ledger_stat'").fetchone()
+        prev_err_row = conn.execute("SELECT value FROM meta WHERE key = 'ledger_errors'").fetchone()
+        if not facts_changed and prev_row is not None and prev_row["value"] == sig:
+            try:
+                return int(prev_err_row["value"]) if prev_err_row is not None else 0
+            except ValueError:
+                return 0
+        try:
+            parsed = owner_ledger.read_owner_ledger(self.graph, rel_path=self.ledger_rel)
+        except (OSError, ValueError):
+            conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('ledger_stat', ?)", (sig,))
+            conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('ledger_errors', '1')")
+            return 1
+
+        conn.execute("DELETE FROM owner_actions")
+        if parsed.acts:
+            conn.executemany(
+                "INSERT INTO owner_actions "
+                "(seq, acted_at, acted_at_utc, action, target_fact_id, by_fact_id, by_source, reason, quote, raw_line_no) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (idx, a.acted_at, owner_ledger.acted_at_sort_key(a.acted_at), a.action,
+                     a.target_fact_id, a.by_fact_id, a.by_source, a.reason, a.quote, a.line_no)
+                    for idx, a in enumerate(parsed.acts, 1)
+                ],
+            )
+
+        # Reset derived fact status/origin to primary Markdown state before replaying owner acts.
+        conn.execute(
+            "UPDATE facts SET effective_status = status, effective_superseded_by = superseded_by, "
+            "origin = CASE WHEN EXISTS ("
+            "  SELECT 1 FROM files f WHERE f.rel = facts.rel AND f.role = 'dossier'"
+            ") THEN 'dossier_derived' ELSE 'primary_quote' END"
+        )
+        conn.execute("DELETE FROM belief_revisions WHERE decided_by = 'owner'")
+
+        effective_acts = owner_ledger.resolve_effective_acts(parsed.acts)
+        for target_id, act in sorted(effective_acts.items()):
+            if act.action == "confirm":
+                conn.execute(
+                    "UPDATE facts SET origin = 'owner_confirmed', "
+                    "effective_status = CASE WHEN kind = 'open_loop' THEN 'open' ELSE 'active' END, "
+                    "effective_superseded_by = '' WHERE fact_id = ?",
+                    (target_id,),
+                )
+                conn.execute(
+                    "UPDATE belief_revisions SET status = 'dismissed' "
+                    "WHERE decided_by = 'nli_candidate' AND (old_fact_id = ? OR new_fact_id = ?)",
+                    (target_id, target_id),
+                )
+                if act.by_fact_id or act.by_source:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO belief_revisions "
+                        "(old_fact_id, new_fact_id, relation, status, score, decided_by, decided_at, reason) "
+                        "VALUES (?, ?, 'refines', 'confirmed', 1.0, 'owner', ?, ?)",
+                        (target_id, act.by_fact_id or act.by_source, act.acted_at, act.reason),
+                    )
+            elif act.action == "supersede":
+                sup_ref = act.by_source or act.by_fact_id or "owner"
+                conn.execute(
+                    "UPDATE facts SET effective_status = 'superseded', "
+                    "effective_superseded_by = ? WHERE fact_id = ?",
+                    (sup_ref, target_id),
+                )
+                conn.execute(
+                    "UPDATE belief_revisions SET status = 'dismissed' "
+                    "WHERE decided_by = 'nli_candidate' AND (old_fact_id = ? OR new_fact_id = ?)",
+                    (target_id, target_id),
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO belief_revisions "
+                    "(old_fact_id, new_fact_id, relation, status, score, decided_by, decided_at, reason) "
+                    "VALUES (?, ?, 'supersedes', 'confirmed', 1.0, 'owner', ?, ?)",
+                    (target_id, act.by_fact_id or act.by_source, act.acted_at, act.reason),
+                )
+            elif act.action == "dispute":
+                conn.execute(
+                    "UPDATE facts SET effective_status = 'disputed' WHERE fact_id = ?",
+                    (target_id,),
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO belief_revisions "
+                    "(old_fact_id, new_fact_id, relation, status, score, decided_by, decided_at, reason) "
+                    "VALUES (?, ?, 'contradicts', 'candidate', 1.0, 'owner', ?, ?)",
+                    (target_id, act.by_fact_id or act.by_source, act.acted_at, act.reason),
+                )
+            elif act.action == "reject":
+                conn.execute(
+                    "UPDATE facts SET effective_status = 'rejected' WHERE fact_id = ?",
+                    (target_id,),
+                )
+                conn.execute(
+                    "UPDATE belief_revisions SET status = 'dismissed' "
+                    "WHERE decided_by = 'nli_candidate' AND (old_fact_id = ? OR new_fact_id = ?)",
+                    (target_id, target_id),
+                )
+            elif act.action == "close_loop":
+                conn.execute(
+                    "UPDATE facts SET effective_status = 'closed', "
+                    "effective_superseded_by = ? WHERE fact_id = ?",
+                    (act.by_source or act.by_fact_id or "", target_id),
+                )
+            elif act.action == "reopen_loop":
+                conn.execute(
+                    "UPDATE facts SET effective_status = "
+                    "CASE WHEN kind = 'open_loop' THEN 'open' ELSE 'active' END, "
+                    "effective_superseded_by = '' WHERE fact_id = ?",
+                    (target_id,),
+                )
+
+        # Re-apply active NLI candidate disputed marks ONLY when explicitly marked (`mark_disputed = 1`)
+        # and no owner decision overrides them.
+        for row in conn.execute(
+            "SELECT old_fact_id FROM belief_revisions "
+            "WHERE decided_by = 'nli_candidate' AND status = 'candidate' AND mark_disputed = 1"
+        ).fetchall():
+            oid = row["old_fact_id"]
+            if oid not in effective_acts:
+                conn.execute(
+                    "UPDATE facts SET effective_status = 'disputed' "
+                    "WHERE fact_id = ? AND effective_status = 'active' AND origin != 'owner_confirmed'",
+                    (oid,),
+                )
+
+        err_count = len(parsed.errors)
+        conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('ledger_stat', ?)", (sig,))
+        conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('ledger_errors', ?)",
+                     (str(err_count),))
+        return err_count
+
+    def apply_owner_act(self, act: owner_ledger.OwnerAct) -> pathlib.Path:
+        """Append an owner semantic decision to Markdown SoT and replay immediately into SQLite."""
+        path = owner_ledger.append_owner_act(self.graph, act, rel_path=self.ledger_rel)
+        with self._connect(write=True) as conn:
+            self._sync_owner_ledger(conn, facts_changed=False)
+        return path
+
+    def record_nli_conflict(
+        self,
+        old_fact_id: str,
+        new_fact_id: str,
+        score: float,
+        *,
+        decided_at: str = "",
+        reason: str = "",
+        mark_disputed: bool = False,
+    ) -> bool:
+        """Record an NLI contradiction candidate without ever auto-superseding a decision."""
+        if not old_fact_id or not new_fact_id or old_fact_id == new_fact_id:
+            return False
+        with self._connect(write=True) as conn:
+            for endpoint in (old_fact_id, new_fact_id):
+                owner_row = conn.execute(
+                    "SELECT action FROM owner_actions WHERE target_fact_id = ? "
+                    "ORDER BY acted_at_utc DESC, raw_line_no DESC LIMIT 1",
+                    (endpoint,),
+                ).fetchone()
+                if owner_row is not None and owner_row["action"] in ("confirm", "supersede", "reject"):
+                    return False
+            conn.execute(
+                "INSERT OR REPLACE INTO belief_revisions "
+                "(old_fact_id, new_fact_id, relation, status, score, decided_by, decided_at, reason, mark_disputed) "
+                "VALUES (?, ?, 'contradicts', 'candidate', ?, 'nli_candidate', ?, ?, ?)",
+                (old_fact_id, new_fact_id, float(score), decided_at, reason, int(bool(mark_disputed))),
+            )
+            if mark_disputed:
+                conn.execute(
+                    "UPDATE facts SET effective_status = 'disputed' "
+                    "WHERE fact_id = ? AND effective_status = 'active' AND origin != 'owner_confirmed'",
+                    (old_fact_id,),
+                )
+            else:
+                still_disputed = conn.execute(
+                    "SELECT 1 FROM belief_revisions "
+                    "WHERE old_fact_id = ? AND status = 'candidate' "
+                    "AND ((decided_by = 'nli_candidate' AND mark_disputed = 1) OR decided_by = 'owner') "
+                    "LIMIT 1",
+                    (old_fact_id,),
+                ).fetchone()
+                if still_disputed is None:
+                    conn.execute(
+                        "UPDATE facts SET effective_status = status "
+                        "WHERE fact_id = ? AND effective_status = 'disputed'",
+                        (old_fact_id,),
+                    )
+        return True
 
     def _resolve_file(self, conn: sqlite3.Connection, name_or_rel: str, *,
                       include_archive: bool = False) -> sqlite3.Row | None:
@@ -790,8 +1076,10 @@ class GraphProjection:
             ]
             facts = [
                 dict(r) for r in conn.execute(
-                    "SELECT kind, status, text, valid_from, superseded_by, owner, section "
-                    "FROM facts WHERE rel = ? ORDER BY valid_from DESC, id DESC LIMIT ?",
+                    "SELECT fact_id, kind, effective_status AS status, status AS raw_status, origin, "
+                    "text, valid_from, effective_superseded_by AS superseded_by, owner, section "
+                    "FROM facts WHERE rel = ? AND effective_status != 'rejected' "
+                    "ORDER BY valid_from DESC, id DESC LIMIT ?",
                     (rel, edge_limit),
                 ).fetchall()
             ]
@@ -894,24 +1182,36 @@ class GraphProjection:
             return results
 
     def open_loops(self, *, person: str = "", topic: str = "", status: str = "open",
-                   include_archive: bool = False, limit: int = 30) -> list[dict]:
+                   include_archive: bool = False, include_rejected: bool = False,
+                   exclude_derived: bool = False, limit: int = 30) -> list[dict]:
         """List open questions, blockers, and pending action items filtered by person/topic."""
         if limit <= 0:
             return []
         with self._connect() as conn:
             selected = status if status and status != "all" else None
+            show_rejected = bool(include_rejected or selected == "rejected")
             p_fold = fold(person.strip())
             t_fold = fold(topic.strip())
             out: list[dict] = []
             cursor = conn.execute(
-                "SELECT rel, kind, status, text, valid_from, owner, section, in_archive "
+                "SELECT fact_id, rel, kind, effective_status AS status, status AS raw_status, "
+                "origin, text, valid_from, owner, section, in_archive, evidence_json "
                 "FROM facts WHERE kind IN ('open_loop', 'blocker') AND (:archive OR in_archive = 0) "
-                "AND (:status IS NULL OR status = :status OR (:status = 'open' AND status = 'active')) "
+                "AND (:show_rejected OR effective_status != 'rejected') "
+                "AND (:allow_derived OR origin != 'dossier_derived') "
+                "AND (:status IS NULL OR effective_status = :status "
+                "     OR (:status = 'open' AND effective_status = 'active')) "
                 "ORDER BY valid_from DESC, id DESC",
-                {"archive": include_archive, "status": selected},
+                {
+                    "archive": include_archive,
+                    "show_rejected": show_rejected,
+                    "allow_derived": not exclude_derived,
+                    "status": selected,
+                },
             )
             for r in cursor:
                 d = dict(r)
+                d["evidence"] = json.loads(d.pop("evidence_json") or "[]")
                 if p_fold and p_fold not in fold(d["owner"]) and p_fold not in fold(d["text"]):
                     continue
                 if t_fold and t_fold not in fold(d["rel"]) and t_fold not in fold(d["text"]):
@@ -922,29 +1222,120 @@ class GraphProjection:
             return out
 
     def decisions(self, *, topic: str = "", status: str = "all", since: str = "",
-                  include_archive: bool = True, limit: int = 30) -> list[dict]:
-        """Chronological timeline of decisions (active and superseded), including archive."""
+                  include_archive: bool = True, include_rejected: bool = False,
+                  exclude_derived: bool = False, limit: int = 30) -> list[dict]:
+        """Chronological timeline of decisions (active, disputed, superseded), including archive."""
         if limit <= 0:
             return []
         with self._connect() as conn:
             selected = status if status and status != "all" else None
+            show_rejected = bool(include_rejected or selected == "rejected")
             t_fold = fold(topic.strip())
             out: list[dict] = []
             cursor = conn.execute(
-                "SELECT rel, status, text, valid_from, superseded_by, owner, section, in_archive "
+                "SELECT fact_id, rel, effective_status AS status, status AS raw_status, origin, "
+                "text, valid_from, effective_superseded_by AS superseded_by, owner, section, "
+                "in_archive, evidence_json "
                 "FROM facts WHERE kind = 'decision' AND (:archive OR in_archive = 0) "
-                "AND (:status IS NULL OR status = :status) AND (:since IS NULL OR valid_from >= :since) "
+                "AND (:show_rejected OR effective_status != 'rejected') "
+                "AND (:allow_derived OR origin != 'dossier_derived') "
+                "AND (:status IS NULL OR effective_status = :status) "
+                "AND (:since IS NULL OR valid_from >= :since) "
                 "ORDER BY valid_from DESC, id DESC",
-                {"archive": include_archive, "status": selected, "since": since or None},
+                {
+                    "archive": include_archive,
+                    "show_rejected": show_rejected,
+                    "allow_derived": not exclude_derived,
+                    "status": selected,
+                    "since": since or None,
+                },
             )
             for r in cursor:
                 d = dict(r)
+                d["evidence"] = json.loads(d.pop("evidence_json") or "[]")
                 if t_fold and t_fold not in fold(d["rel"]) and t_fold not in fold(d["text"]):
                     continue
                 out.append(d)
                 if len(out) >= limit:
                     break
             return out
+
+    def fact_by_id(self, fact_id: str) -> dict | None:
+        """Fetch one projected fact row by stable `fact_id`."""
+        if not fact_id:
+            return None
+        with self._connect() as conn:
+            r = conn.execute(
+                "SELECT fact_id, rel, kind, effective_status AS status, status AS raw_status, "
+                "origin, text, valid_from, effective_superseded_by AS superseded_by, "
+                "owner, section, in_archive, evidence_json, method_version "
+                "FROM facts WHERE fact_id = ? LIMIT 1",
+                (fact_id,),
+            ).fetchone()
+            if r is None:
+                return None
+            d = dict(r)
+            d["evidence"] = json.loads(d.pop("evidence_json") or "[]")
+            return d
+
+    def owner_actions(self, *, target_fact_id: str = "", action: str = "",
+                      limit: int = 50) -> list[dict]:
+        """List replayed owner semantic decisions from the Markdown ledger (UTC-ordered)."""
+        if limit <= 0:
+            return []
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT seq, acted_at, action, target_fact_id, by_fact_id, by_source, "
+                "reason, quote, raw_line_no "
+                "FROM owner_actions "
+                "WHERE (:target IS NULL OR target_fact_id = :target) "
+                "AND (:action IS NULL OR action = :action) "
+                "ORDER BY acted_at_utc DESC, raw_line_no DESC LIMIT :limit",
+                {
+                    "target": target_fact_id or None,
+                    "action": fold(action.strip()) if action else None,
+                    "limit": limit,
+                },
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def effective_owner_actions(self) -> dict[str, dict]:
+        """Return the effective last-write-wins owner act per `target_fact_id` (unbounded, UTC-ordered)."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT seq, acted_at, acted_at_utc, action, target_fact_id, by_fact_id, "
+                "by_source, reason, quote, raw_line_no "
+                "FROM owner_actions "
+                "ORDER BY acted_at_utc ASC, raw_line_no ASC",
+            ).fetchall()
+            effective: dict[str, dict] = {}
+            for r in rows:
+                effective[r["target_fact_id"]] = dict(r)
+            return effective
+
+    def belief_revisions(self, *, fact_id: str = "", status: str = "all",
+                         decided_by: str = "", limit: int = 50) -> list[dict]:
+        """List belief revision records (owner confirmations/supersessions and NLI candidates)."""
+        if limit <= 0:
+            return []
+        with self._connect() as conn:
+            selected_status = status if status and status != "all" else None
+            rows = conn.execute(
+                "SELECT old_fact_id, new_fact_id, relation, status, score, "
+                "decided_by, decided_at, reason, mark_disputed "
+                "FROM belief_revisions "
+                "WHERE (:fid IS NULL OR old_fact_id = :fid OR new_fact_id = :fid) "
+                "AND (:status IS NULL OR status = :status) "
+                "AND (:by IS NULL OR decided_by = :by) "
+                "ORDER BY decided_at DESC, old_fact_id ASC, new_fact_id ASC, relation ASC LIMIT :limit",
+                {
+                    "fid": fact_id or None,
+                    "status": selected_status,
+                    "by": decided_by or None,
+                    "limit": limit,
+                },
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def dossier_sections(self, topic_or_rel: str, *, section: str = "",
                          include_archive: bool = False) -> dict | None:
@@ -995,21 +1386,29 @@ class GraphProjection:
                 "files": conn.execute("SELECT COUNT(*) FROM files").fetchone()[0],
                 "archive_files": conn.execute("SELECT COUNT(*) FROM files WHERE in_archive = 1").fetchone()[0],
                 "edges": conn.execute("SELECT COUNT(*) FROM edges").fetchone()[0],
-                "facts": conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0],
-                "decisions": conn.execute("SELECT COUNT(*) FROM facts WHERE kind = 'decision'").fetchone()[0],
-                "open_loops": conn.execute("SELECT COUNT(*) FROM facts WHERE kind IN ('open_loop', 'blocker') AND status IN ('open', 'active')").fetchone()[0],
+                "facts": conn.execute("SELECT COUNT(*) FROM facts WHERE effective_status != 'rejected'").fetchone()[0],
+                "decisions": conn.execute("SELECT COUNT(*) FROM facts WHERE kind = 'decision' AND effective_status != 'rejected'").fetchone()[0],
+                "open_loops": conn.execute(
+                    "SELECT COUNT(*) FROM facts WHERE kind IN ('open_loop', 'blocker') "
+                    "AND effective_status IN ('open', 'active')"
+                ).fetchone()[0],
+                "owner_actions": conn.execute("SELECT COUNT(*) FROM owner_actions").fetchone()[0],
+                "belief_revisions": conn.execute("SELECT COUNT(*) FROM belief_revisions").fetchone()[0],
+                "rejected_facts": conn.execute("SELECT COUNT(*) FROM facts WHERE effective_status = 'rejected'").fetchone()[0],
             }
 
 
 def open_projection(graph_dir: pathlib.Path, cache_dir: pathlib.Path, *,
                     schema: GraphSchema = PLAIN, include_archive: bool = True,
+                    ledger_rel: str = owner_ledger.DEFAULT_LEDGER_REL,
                     sync: bool = True, min_sync_interval_s: float = 0.0) -> GraphProjection:
     """Open (and optionally incrementally sync) a GraphProjection under `cache_dir`."""
     proj = GraphProjection(
         graph_dir,
-        pathlib.Path(cache_dir) / f"graph-{_schema_signature(graph_dir, schema, include_archive)}.sqlite",
+        pathlib.Path(cache_dir) / f"graph-{_schema_signature(graph_dir, schema, include_archive, ledger_rel)}.sqlite",
         schema=schema,
         include_archive=include_archive,
+        ledger_rel=ledger_rel,
     )
     if sync:
         result = proj.sync(min_interval_s=min_sync_interval_s)
