@@ -48,6 +48,7 @@
       "charoite_graph.graph_projection",
       "charoite_graph.temporal_ledger",
       "charoite_graph.owner_ledger",
+      "charoite_graph.dossier_compaction",
       "charoite_graph.owner_profile",
       "charoite_graph.proactive_ops",
       "charoite_graph.proactive"
@@ -115,7 +116,8 @@
       "grounded_feed.semantic",
       "grounded_feed.local_runner",
       "grounded_feed.runtime",
-      "dossier_incremental"
+      "dossier_incremental",
+      "dossier_compaction_runner"
     ],
     "app": [
       "daemon",
@@ -175,6 +177,7 @@
     "charoite_graph.graph_projection": "пересобираемая локальная SQLite-проекция поверх Markdown-графа: FTS5, типизированные рёбра, карточка узла, открытые нити, хронология решений и двуступенчатое чтение разделов",
     "charoite_graph.temporal_ledger": "би-темпоральный журнал решений (valid_from/superseded_by), сверка противоречий и sleep-time предсборка встреч дня",
     "charoite_graph.owner_ledger": "append-only журнал семантических решений владельца и детерминированные fact_id для воспроизводимой развивающейся памяти",
+    "charoite_graph.dossier_compaction": "пороговая compaction старых хвостов хроники досье с механическими инвариантами сохранности и атомарной CAS-записью",
     "charoite_graph.owner_profile": "локальный для конкретного графа профиль владельца (Markdown SoT) с изоляцией мульти-графов",
     "charoite_graph.proactive_ops": "локальная операционная SQLite вне vault для shadow-триггеров, гейта внимания, cooldown, snooze и метрик feedback",
     "charoite_graph.proactive": "расчёт salience/decay, Curiosity Loop (0-3 вопроса без автоподтверждения) и три shadow-триггера Wave 5"
@@ -638,6 +641,10 @@
     "charoite_graph.address_policy": "политика адреса пакета: своя сеть или нет — выпуск данных за машину",
     "charoite_graph.dossier::backup": "копия и удаление бэкапов досье: ошибка теряет прежнюю версию безвозвратно",
     "charoite_graph.owner_ledger::append_owner_act": "атомарная CAS-дозапись журнала семантических решений владельца: ошибка теряет подтверждения/отмены владельца или выходит за пределы графа",
+    "charoite_graph.dossier_compaction::compaction_enabled": "строгий opt-in гейт (is True) ночной compaction досье",
+    "charoite_graph.dossier_compaction::apply_compaction": "сворачивание старых хвостов хроники досье с пятью механическими инвариантами сохранности",
+    "charoite_graph.dossier_compaction::compact_dossier_file": "атомарная CAS-запись сжатого досье с проверкой конкурентного изменения, симлинков и pre-replace бэкапом",
+    "dossier_compaction_runner::compact_graph_dossiers": "ночная оркестрация opt-in compaction досье: вызов модели вне замка и CAS-запись под замком графа",
     "charoite_graph.owner_profile::read_owner_profile": "безопасное чтение профиля владельца конкретного графа без симлинков, выхода за корень и утечек содержимого",
     "charoite_graph.owner_profile::profile_boost": "подавление игнорируемых тем и буст фокуса владельца без изменения истинности фактов",
     "charoite_graph.proactive_ops::validate_ops_path": "запрет симлинков пути и sidecar-файлов операционной SQLite вне vault",

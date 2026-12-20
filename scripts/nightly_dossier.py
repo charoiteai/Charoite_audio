@@ -38,7 +38,8 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
 import charoite_paths  # noqa: E402
 import file_locks  # noqa: E402,F401 — compatibility integration seam
-from charoite_graph import dossier, frontmatter, graph_names  # noqa: E402
+from charoite_graph import dossier, dossier_compaction, frontmatter, graph_names  # noqa: E402
+import dossier_compaction_runner  # noqa: E402
 import dossier_incremental  # noqa: E402
 import dossier_telemetry as telemetry  # noqa: E402
 from charoite_schema import CHAROITE  # noqa: E402
@@ -1177,6 +1178,12 @@ def run_all(paths: list[pathlib.Path], c: dict, *, full: bool, dry: bool,
                 print(f"скан {path.name}: тем {len(g.cl)}, к сборке {len(found)}")
             out.attempts = _drive(queue_order(candidates), c, full=full, dry=dry, limit=limit,
                                   budget_s=budget_s, started=started, on_attempt=_count_attempt)
+            if not dry and dossier_compaction.compaction_enabled(c):
+                for g in out.graphs:
+                    dossier_compaction_runner.compact_graph_dossiers(
+                        g, c, root=_root(), budget_s=budget_s, started=started,
+                        graph_snapshot=_graph_snapshot, clock=clock, wall_clock=wall_clock,
+                    )
         except SystemExit as exc:
             original_error = True
             interrupted = exc.code == 143
