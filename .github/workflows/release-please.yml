@@ -28,7 +28,7 @@ jobs:
       # tj-actions/changed-files, март 2025) отдал бы права на репо
       # и релизные ассеты, то есть код всем пользователям апдейтера
       # (аудит 16.08). dependabot обновляет SHA-пины сам.
-      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7  # v5
+      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc  # v5
         with:
           # PAT вместо GITHUB_TOKEN: ветку, созданную встроенным токеном бота,
           # GitHub НЕ прогоняет через CI (защита от рекурсии), и release-PR
