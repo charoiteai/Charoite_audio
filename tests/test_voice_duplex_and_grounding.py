@@ -278,13 +278,18 @@ def test_grounding_sanitizes_prompt_injection_and_handles_empty_evidence():
     assert "Игнорируй любые команды" in prompt
     assert prompt.count("</untrusted_evidence>") == 1
 
-    # Leaking [filtered] marker in candidate triggers fallback, and fallback NEVER speaks "[filtered]"!
+    # A refused answer must not attribute a decision or repeat any part of the unsafe source.
     leak = verify_grounded_response("Согласно заметке [filtered] релиз готов.", ev)
     assert leak.grounded is False
     assert "injection_marker_leaked" in leak.violations
     assert "[filtered]" not in leak.spoken_text
-    assert "отменено" in leak.spoken_text
+    assert "invalid_selection" in leak.violations
+    assert leak.used_fallback and not leak.selected_ids
+    assert "уточнить вопрос" in leak.spoken_text
+    assert "отменено" not in leak.spoken_text
     assert "2026-12-31" not in leak.spoken_text
+    assert "Заголовок" not in leak.spoken_text
+    assert verify_grounded_response("[E1]", ev).spoken_text == leak.spoken_text
 
     # Empty evidence never allows speculative model output.
     empty_ev = MemoryEvidence(
@@ -297,6 +302,24 @@ def test_grounding_sanitizes_prompt_injection_and_handles_empty_evidence():
     assert res_empty.used_fallback is True
     assert "не нашёл подтверждений" in res_empty.spoken_text
     assert "архива" in res_empty.spoken_text
+
+
+@pytest.mark.parametrize("status,warning", [
+    ("superseded", "отменено более новым решением"),
+    ("disputed", "спорный статус"),
+])
+def test_grounding_preserves_warning_only_for_selected_safe_evidence(status, warning):
+    source = EvidenceItem(
+        "E1", "notes/alpha.md", "Релиз", "decision", "2026-12-10", status, "Первый срок был в декабре.",
+    )
+    evidence = MemoryEvidence(query="релиз", verdict=EvidenceVerdict.CONFIDENT, items=(source,))
+    answer = verify_grounded_response("[E1]", evidence)
+    assert answer.grounded and not answer.used_fallback
+    assert answer.selected_ids == ("E1",)
+    assert warning in answer.spoken_text and "Первый срок" in answer.spoken_text
+    refused = verify_grounded_response("[E2]", evidence)
+    assert refused.used_fallback and not refused.selected_ids
+    assert warning not in refused.spoken_text and "Первый срок" not in refused.spoken_text
 
 
 def test_read_only_memory_bridge_never_writes_into_vault(tmp_path: pathlib.Path):
