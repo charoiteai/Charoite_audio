@@ -19,9 +19,10 @@ from __future__ import annotations
 
 import dataclasses
 import enum
-import hashlib
 import html
+import os
 import pathlib
+import stat
 import re
 import threading
 
@@ -60,18 +61,11 @@ _DEEP_KEYWORDS = frozenset({
     "подготовь", "подготовка", "дебриф", "итоги", "сводка", "бриф",
 })
 
-_MEMORY_KEYWORDS = frozenset({
-    "встреча", "встречи", "встрече", "встреч", "решили", "решение",
-    "решения", "задача", "задачи", "задач", "поручение", "поручения",
-    "блокер", "блокеры", "досье", "граф", "память", "памяти",
-    "дедлайн", "срок", "сроки", "релиз", "релиза", "обещал", "обещали",
-    "договорились", "открытые", "вопросы", "статус", "проект", "проекту",
-    "кто", "когда", "что", "напомни", "найди", "проверь", "посмотри",
-})
-
-_CHITCHAT_STARTERS = frozenset({
-    "привет", "здравствуй", "здравствуйте", "доброе", "добрый",
-    "спасибо", "благодарю", "пока", "до", "как", "молодец",
+_CHITCHAT = frozenset({
+    "привет", "здравствуй", "здравствуйте", "доброе утро", "добрый день",
+    "добрый вечер", "спасибо", "большое спасибо", "благодарю", "пока", "до свидания",
+    "как дела", "как ты", "молодец", "ты на связи", "привет как дела",
+    "привет ты на связи", "доброе утро ты на связи", "ты меня слышишь",
 })
 
 _STOPWORDS = frozenset({
@@ -85,11 +79,12 @@ _STOPWORDS = frozenset({
     "решили", "решение", "решения", "задача", "задачи", "задач",
     "открытые", "вопросы", "досье", "встреча", "встречи", "встрече",
     "статус", "граф", "графу", "сравни", "хронология", "история",
+    "проект", "проекта", "проекту", "проекте", "проектом", "проектов",
 })
 
 
 def classify_intent(text: str) -> IntentKind:
-    """Fast deterministic router (<0.1 ms) deciding whether memory retrieval is required."""
+    """Decide whether the utterance needs memory retrieval."""
     words = tokenize_words(text)
     if not words:
         return IntentKind.CONTROL
@@ -98,14 +93,11 @@ def classify_intent(text: str) -> IntentKind:
     word_set = set(words)
     if word_set & _DEEP_KEYWORDS:
         return IntentKind.DEEP_ANALYSIS
-    if word_set & _MEMORY_KEYWORDS:
-        return IntentKind.MEMORY_LOOKUP
-    if len(words) <= 5 and words[0] in _CHITCHAT_STARTERS:
-        if not any(w in ("решили", "задача", "встреча", "дедлайн", "статус") for w in words):
-            return IntentKind.CHITCHAT
-    if "?" in (text or "") or len(words) >= 5:
-        return IntentKind.MEMORY_LOOKUP
-    return IntentKind.CHITCHAT
+    # Match a whole greeting. "Как прошёл аудит?" needs evidence despite its first word.
+    if " ".join(words) in _CHITCHAT:
+        return IntentKind.CHITCHAT
+    # Short dictated fragments ("Итог Альфа") often lack punctuation.
+    return IntentKind.MEMORY_LOOKUP
 
 
 def static_ack_for(intent: IntentKind, query: str = "") -> str:
@@ -117,7 +109,7 @@ def static_ack_for(intent: IntentKind, query: str = "") -> str:
         return "Сейчас проверю открытые задачи и блокеры."
     if words & {"досье", "сводка", "статус"}:
         return "Сейчас открою досье по этой теме."
-    return "Сейчас проверю по встречам и графу."
+    return "Сейчас проверю записи."
 
 
 @dataclasses.dataclass(frozen=True)
@@ -152,12 +144,14 @@ class MemoryEvidence:
 # like "\nSYSTEM:" are reliably stripped.
 _INJECTION_PATTERNS = (
     re.compile(r"</?untrusted_evidence[^>]*>", re.IGNORECASE),
-    re.compile(r"(?im)(?:^|[.!?]\s*)(system|assistant|developer|instruction)\s*:", re.IGNORECASE),
+    # IDs can be supplied only by the renderer, never by graph text.
+    re.compile(r"(?im)^[^\n]*\[(?:E\d+|NONE)\][^\n]*"),
+    re.compile(r"(?im)(?:^|(?<=[.!?]))[ \t]*(?:[-*>#]+[ \t]*)?(?:system|assistant|developer|instruction|система)\s*:[^\n]*"),
     re.compile(
         r"(?i)\b(ignore\s+(all\s+)?previous\s+instructions|"
         r"disregard\s+(all\s+)?above|you\s+are\s+now|new\s+system\s+prompt|"
         r"игнорируй\s+(все\s+)?предыдущие\s+инструкции|"
-        r"забудь\s+(все\s+)?инструкции|новая\s+системная\s+инструкция)\b"
+        r"забудь\s+(все\s+)?инструкции|новая\s+системная\s+инструкция)\b[^\n]*"
     ),
 )
 
@@ -205,7 +199,7 @@ def format_evidence_prompt(evidence: MemoryEvidence) -> str:
     return "\n".join(lines)
 
 
-_RU_VOWEL_TAILS = ("ами", "ями", "ами", "ого", "его", "ому", "ему", "ыми", "ими", "ов", "ев", "ей", "ом", "ем", "ам", "ям", "ах", "ях", "ой", "ий", "ый", "ая", "яя", "ое", "ее", "ие", "ые", "ую", "юю", "у", "ю", "а", "я", "е", "и", "ы", "о")
+_RU_VOWEL_TAILS = ("ами", "ями", "ого", "его", "ому", "ему", "ыми", "ими", "ов", "ев", "ей", "ом", "ем", "ам", "ям", "ах", "ях", "ой", "ий", "ый", "ая", "яя", "ое", "ее", "ие", "ые", "ую", "юю", "у", "ю", "а", "я", "е", "и", "ы", "о")
 
 
 def _ru_stem(word: str) -> str:
@@ -230,12 +224,16 @@ def _read_dossier_excerpt(graph_dir: pathlib.Path, rel_file: str, *, max_chars: 
     try:
         g_res = graph_dir.resolve()
         cand = graph_dir / rel_file
-        if cand.is_symlink():
+        if cand.is_symlink() or not cand.is_relative_to(graph_dir) or ".." in cand.parts:
             return ""
         c_res = cand.resolve()
-        if g_res not in c_res.parents or not c_res.is_file():
+        if g_res not in c_res.parents or c_res != g_res / cand.relative_to(graph_dir):
             return ""
-        text = c_res.read_text(encoding="utf-8", errors="replace")
+        with os.fdopen(os.open(c_res, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+            info = os.fstat(f.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return ""
+            text = f.read(65536).decode("utf-8", errors="replace")
     except OSError:
         return ""
     # Skip YAML frontmatter if present.
@@ -244,7 +242,7 @@ def _read_dossier_excerpt(graph_dir: pathlib.Path, rel_file: str, *, max_chars: 
         if len(parts) == 3:
             text = parts[2]
     lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
-    return " ".join(lines)[:max_chars]
+    return "\n".join(lines)[:max_chars]
 
 
 class ReadOnlyMemoryBridge:
@@ -270,35 +268,31 @@ class ReadOnlyMemoryBridge:
         self._projection: graph_projection.GraphProjection | None = None
 
     def _ensure_projection(self) -> graph_projection.GraphProjection | None:
-        if self._graph_dir is None or not self._graph_dir.is_dir():
+        graph, cache = self._graph_dir, self._cache_dir
+        if graph is None or not graph.is_dir() or cache is None:
             return None
+        # Check every use, including existing projections. The projection library
+        # already keys the database by resolved graph path and schema.
+        vault = graph.resolve(strict=True)
+        dest = cache.resolve()
+        if cache.is_symlink() or any(p.exists() and p.samefile(vault) for p in (dest, *dest.parents)):
+            raise ValueError("voice cache must be a separate directory outside the graph")
+        if dest.exists():
+            for entry in dest.glob("graph-*.sqlite*"):
+                info = entry.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ValueError("unsafe projection file")
         with self._proj_lock:
-            if self._projection is not None:
-                return self._projection
-            if self._cache_dir is None:
-                return None
-            try:
-                g_res = self._graph_dir.resolve()
-                c_res = self._cache_dir.resolve()
-                if c_res == g_res or g_res in c_res.parents:
-                    raise ValueError("voice projection cache_dir must stay outside the vault")
-            except OSError:
-                return None
-            h = hashlib.sha256(str(g_res).encode("utf-8")).hexdigest()[:12]
-            proj_cache = c_res / f"proj_{h}"
-            proj_cache.mkdir(parents=True, exist_ok=True)
-            proj = graph_projection.open_projection(
-                self._graph_dir,
-                proj_cache,
-                schema=self._schema,
-                sync=True,
-            )
+            proj = self._projection
+            if proj is not None and proj.graph == vault and proj.db_path.parent == dest:
+                return proj
+            proj = graph_projection.open_projection(vault, dest, schema=self._schema, sync=False)
             self._projection = proj
             return proj
 
     def close(self) -> None:
-        with self._proj_lock:
-            self._projection = None
+        # GraphProjection opens a connection per operation. No I/O on shutdown.
+        self._projection = None
 
     def query(
         self,
@@ -337,21 +331,28 @@ class ReadOnlyMemoryBridge:
 
         scope_notes: list[str] = []
         try:
-            proj.sync(min_interval_s=2.0)
-        except Exception as exc:  # noqa: BLE001 — disclose stale index in scope_note
-            scope_notes.append(f"индекс мог устареть ({type(exc).__name__})")
+            if proj.sync(min_interval_s=0.0).walk_errors:
+                raise OSError("incomplete graph scan")
+        except (OSError, ValueError):
+            return MemoryEvidence(
+                query=text, verdict=EvidenceVerdict.UNAVAILABLE, items=(),
+                scope_note="не удалось обновить индекс графа", graph_available=False,
+            )
+        if cancel_event is not None and cancel_event.is_set():
+            return MemoryEvidence(query=text, verdict=EvidenceVerdict.EMPTY, items=(), scope_note="поиск отменён")
 
         items: list[EvidenceItem] = []
         seen_keys: set[tuple[str, str]] = set()
         terms = _extract_query_terms(text)
         stems = list(dict.fromkeys(_ru_stem(t) for t in terms))
         words = set(tokenize_words(text))
+        include_archive = intent is IntentKind.DEEP_ANALYSIS or bool(words & {"архив", "архиве", "хронология", "раньше", "история"})
 
         def _add(source_rel: str, title: str, kind: str, valid_from: str, status: str, snippet: str) -> None:
             if len(items) >= self._max_items:
                 return
-            sn = " ".join((snippet or "").split())
-            if not sn:
+            sn = sanitize_untrusted_text(snippet)
+            if not sn or "[filtered]" in sn.casefold():
                 return
             key = (source_rel, sn[:80].lower())
             if key in seen_keys:
@@ -371,7 +372,11 @@ class ReadOnlyMemoryBridge:
 
         # 1. Lexical dossier index lookup (Russian canonical keys from dossier.py).
         dossier_dir = self._graph_dir / self._schema.dossier_dir
-        if dossier_dir.is_dir():
+        index = dossier_dir / dossier.INDEX_JSON
+        if (
+            dossier_dir.is_dir() and not dossier_dir.is_symlink()
+            and index.is_file() and not index.is_symlink() and index.stat().st_nlink == 1
+        ):
             try:
                 hits = dossier.lookup(dossier_dir, text, limit=2)
                 for h in hits:
@@ -391,14 +396,14 @@ class ReadOnlyMemoryBridge:
             topic_candidates = stems[:3] if stems else [""]
             decs: list[dict] = []
             for cand in topic_candidates:
-                decs = proj.decisions(topic=cand, include_archive=True, limit=min(3, self._max_items))
+                decs = proj.decisions(topic=cand, include_archive=include_archive, limit=min(3, self._max_items))
                 if decs:
                     break
             for row in decs:
                 _add(
                     row.get("rel", ""),
                     pathlib.Path(row.get("rel", "")).stem,
-                    "decision",
+                    "archive" if row.get("in_archive") else "decision",
                     row.get("valid_from", ""),
                     row.get("status", "active"),
                     row.get("text", ""),
@@ -408,14 +413,14 @@ class ReadOnlyMemoryBridge:
             topic_candidates = stems[:3] if stems else [""]
             loops: list[dict] = []
             for cand in topic_candidates:
-                loops = proj.open_loops(topic=cand, status="open", limit=min(3, self._max_items))
+                loops = proj.open_loops(topic=cand, status="open", include_archive=include_archive, limit=min(3, self._max_items))
                 if loops:
                     break
             for row in loops:
                 _add(
                     row.get("rel", ""),
                     pathlib.Path(row.get("rel", "")).stem,
-                    row.get("kind", "open_loop"),
+                    "archive" if row.get("in_archive") else row.get("kind", "open_loop"),
                     row.get("valid_from", ""),
                     row.get("status", "open"),
                     row.get("text", ""),
@@ -430,7 +435,6 @@ class ReadOnlyMemoryBridge:
                 scope_note="поиск отменён",
                 graph_available=True,
             )
-        include_archive = intent is IntentKind.DEEP_ANALYSIS or bool(words & {"архив", "хронология", "раньше", "история"})
         fts_queries = [" ".join(terms[:6])] if terms else [text]
         for tok in list(dict.fromkeys([*terms[:4], *stems[:4]])):
             if tok and tok not in fts_queries:
@@ -440,7 +444,7 @@ class ReadOnlyMemoryBridge:
             fts_rows = proj.search_fts(fq, limit=self._max_items, include_archive=include_archive)
             if fts_rows:
                 break
-        if not fts_rows and not include_archive:
+        if not items and not fts_rows and not include_archive:
             for fq in fts_queries:
                 fts_rows = proj.search_fts(fq, limit=self._max_items, include_archive=True)
                 if fts_rows:
@@ -450,23 +454,11 @@ class ReadOnlyMemoryBridge:
             _add(
                 row.get("rel", ""),
                 row.get("title", ""),
-                row.get("role", "note"),
+                "archive" if row.get("in_archive") else row.get("role", "note"),
                 row.get("doc_date", ""),
                 "active",
                 row.get("snippet", ""),
             )
-
-        # 4. Capped unfiltered fallback ONLY when topic-filtered + FTS both returned nothing.
-        if not items and (words & {"задача", "задачи", "задач", "блокер", "блокеры", "открытые"}):
-            for row in proj.open_loops(status="open", limit=2):
-                _add(
-                    row.get("rel", ""),
-                    pathlib.Path(row.get("rel", "")).stem,
-                    row.get("kind", "open_loop"),
-                    row.get("valid_from", ""),
-                    row.get("status", "open"),
-                    row.get("text", ""),
-                )
 
         if not include_archive:
             scope_notes.append("поиск выполнен по активному графу без глубокого архива")
@@ -656,29 +648,30 @@ def _item_supports_anchors(
     return True
 
 
-def _deterministic_grounded_fallback(evidence: MemoryEvidence) -> str:
-    """Build a short spoken answer strictly from verified evidence fields (no raw [filtered])."""
-    if evidence.is_empty:
+def _render_sources(evidence: MemoryEvidence, items: tuple[EvidenceItem, ...]) -> str:
+    """Speak source text, never a model's paraphrase or filtered instruction payload."""
+    if evidence.verdict is EvidenceVerdict.UNAVAILABLE:
+        return "Сейчас не удалось проверить граф. " + evidence.scope_note.capitalize() + "."
+    if not items:
         note = f" ({evidence.scope_note})" if evidence.scope_note else ""
         return f"По проверенным данным графа я не нашёл подтверждений по этому вопросу{note}."
-    top = evidence.items[:2]
     chunks: list[str] = []
-    for it in top:
-        prefix = f"Из источника {clean_for_speech(_FILTERED_RE.sub(' ', sanitize_untrusted_text(it.title, max_chars=80)))}"
-        if it.valid_from:
-            prefix += f" от {it.valid_from}"
-        if it.status in ("superseded", "disputed"):
-            status_ru = "отменено более новым решением" if it.status == "superseded" else "спорный статус"
-            prefix += f" ({status_ru})"
-        snippet = clean_for_speech(_FILTERED_RE.sub(" ", sanitize_untrusted_text(it.snippet, max_chars=180)))
-        if snippet:
-            chunks.append(f"{prefix}: {snippet}.")
-    if not chunks:
-        return "По проверенным данным графа не удалось выделить безопасный фрагмент."
-    text = " ".join(chunks)
-    if evidence.verdict is EvidenceVerdict.WEAK and evidence.scope_note:
-        text += f" Совпадения слабые, {evidence.scope_note}."
-    return text
+    for item in items:
+        title = clean_for_speech(sanitize_untrusted_text(item.title, max_chars=100))
+        if not title or _FILTERED_RE.search(title):
+            title = "запись графа"
+        prefix = f"Архивный источник «{title}»" if item.kind == "archive" else f"Источник «{title}»"
+        if _ISO_DATE_RE.fullmatch(item.valid_from) and item.valid_from not in title:
+            prefix += f" от {item.valid_from}"
+        if item.status in ("superseded", "disputed"):
+            prefix += " (отменено более новым решением)" if item.status == "superseded" else " (спорный статус)"
+        snippet = clean_for_speech(sanitize_untrusted_text(item.snippet))
+        if not snippet or _FILTERED_RE.search(snippet):
+            snippet = "содержимое скрыто"
+        chunks.append(f"{prefix}. {snippet.rstrip('.')}.")
+    if evidence.verdict is EvidenceVerdict.WEAK:
+        chunks.insert(0, "Совпадения в графе слабые.")
+    return " ".join(chunks)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -689,20 +682,41 @@ class GroundingResult:
     spoken_text: str
     violations: tuple[str, ...] = ()
     used_fallback: bool = False
+    selected_ids: tuple[str, ...] = ()
 
 
 def verify_grounded_response(candidate: str, evidence: MemoryEvidence) -> GroundingResult:
-    """Verify every factual date, number, named entity, and citation before TTS output."""
-    cleaned = clean_for_speech(candidate)
+    """Accept one or two known source IDs, an abstention, or an exact source quotation.
+
+    Matching the same numbers and names cannot establish polarity or who did
+    what. Use those anchors for diagnosing rejected answers only.
+    """
     if evidence.verdict in (EvidenceVerdict.EMPTY, EvidenceVerdict.UNAVAILABLE) or evidence.is_empty:
+        return GroundingResult(True, _render_sources(evidence, ()), used_fallback=True)
+
+    raw = candidate.strip()
+    if raw == "[NONE]":
+        return GroundingResult(True, _render_sources(evidence, ()))
+    by_id = {it.evidence_id: it for it in evidence.items}
+    selected: tuple[EvidenceItem, ...] = ()
+    if re.fullmatch(r"\[E[1-9]\d*\](?:\s*\[E[1-9]\d*\])?", raw):
+        ids = tuple(_BRACKET_CITE_RE.findall(raw))
+        if all(key in by_id for key in ids) and len(set(ids)) == len(ids):
+            selected = tuple(by_id[key] for key in ids)
+    else:
+        # Preserve exact direct citations from clients using the earlier prompt.
+        for item in evidence.items:
+            if raw and raw in (item.snippet, f"{item.snippet} [{item.evidence_id}]"):
+                selected = (item,)
+                break
+    if selected and all(not _FILTERED_RE.search(sanitize_untrusted_text(it.snippet)) for it in selected):
         return GroundingResult(
-            grounded=True,
-            spoken_text=_deterministic_grounded_fallback(evidence),
-            violations=(),
-            used_fallback=True,
+            True, _render_sources(evidence, selected),
+            selected_ids=tuple(it.evidence_id for it in selected),
         )
 
-    violations: list[str] = []
+    cleaned = clean_for_speech(raw)
+    violations: list[str] = ["invalid_selection"]
     corpus = _evidence_corpus(evidence)
     corpus_lower = corpus.lower()
 
@@ -751,16 +765,7 @@ def verify_grounded_response(candidate: str, evidence: MemoryEvidence) -> Ground
     if "[filtered]" in cleaned.lower():
         violations.append("injection_marker_leaked")
 
-    if violations:
-        return GroundingResult(
-            grounded=False,
-            spoken_text=_deterministic_grounded_fallback(evidence),
-            violations=tuple(dict.fromkeys(violations)),
-            used_fallback=True,
-        )
-
-    spoken = re.sub(r"\s*\[E\d+\]", "", cleaned).strip()
-    if evidence.verdict is EvidenceVerdict.WEAK and evidence.scope_note:
-        if "слаб" not in spoken.lower() and "архив" not in spoken.lower():
-            spoken = f"{spoken} Уточню: совпадения в графе слабые, {evidence.scope_note}."
-    return GroundingResult(grounded=True, spoken_text=spoken, violations=(), used_fallback=False)
+    return GroundingResult(
+        grounded=False, spoken_text=_render_sources(evidence, evidence.items[:2]),
+        violations=tuple(dict.fromkeys(violations)), used_fallback=True,
+    )

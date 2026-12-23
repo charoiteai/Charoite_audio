@@ -203,6 +203,7 @@ final class CodeRootPolicyTests: XCTestCase {
             "Services/NemotronEngineService.swift": 0,   // процессы — только через LongProcess (№622)
             "Services/ModelPullService.swift": 1,
             "Services/SuflerService.swift": 1,
+            "Services/VoiceProcessTransport.swift": 1,
         ]
         for (relative, expected) in requiredCalls {
             let file = root.appendingPathComponent(relative)

@@ -1,13 +1,8 @@
 """Dual-tier loopback-only cancellable LLM client for Charoite Voice.
 
-Architecture (validated on M1 Max 64 GB):
-- Fast tier (``qwen3.5:4b``, ~4.2 GB) handles quick dialogue & routing while
-  deep tier (``qwen4:35b-a3b``, ~24.9 GB) runs grounded graph synthesis.
-- Running two separate models avoids single-model serialization stalls while
-  keeping total resident VRAM ~29 GB.
-- Each tier owns a bounded single-active-slot controller: starting a newer
-  epoch immediately cancels and closes the previous HTTP stream so stale
-  requests cannot queue behind each other.
+Use the small model for conversation and the larger model for selecting
+evidence. Only a single generation owns each tier, and late arrivals must
+not evict a newer turn.
 """
 from __future__ import annotations
 
@@ -16,7 +11,7 @@ import json
 import re
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 import requests
 
@@ -121,61 +116,64 @@ class StreamAborted(Exception):
     """Raised internally when a generation slot is preempted by a newer epoch."""
 
 
+_MAX_CLOSE_THREADS = 4
+_MAX_CANCEL_WAIT_S = 5.0
+_MIN_OLLAMA_LOCAL_VERSION = (0, 34, 4)
+_STABLE_SEMVER_RE = re.compile(
+    r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+)
+
+
 class _ActiveGeneration:
-    """Tracks one in-flight streaming HTTP request for deterministic abort."""
+    """Tracks one in-flight streaming HTTP request for deterministic non-blocking abort."""
 
     def __init__(self, epoch: int, cancel_event: threading.Event) -> None:
         self.epoch = epoch
         self.cancel_event = cancel_event
         self.response: requests.Response | None = None
+        self._close_dispatched = False
         self.cancelled_at: float | None = None
         self.finished_event = threading.Event()
         self._lock = threading.Lock()
 
-    def attach_response(self, response: requests.Response) -> None:
+    def attach_response(self, response: requests.Response) -> bool:
+        """Bind response and return True if the generation was already cancelled."""
         with self._lock:
             self.response = response
-            if self.cancel_event.is_set():
-                try:
-                    response.close()
-                except Exception:  # noqa: BLE001 — closing already-closed socket
-                    pass
+            if self.cancel_event.is_set() and not self._close_dispatched:
+                self._close_dispatched = True
+                return True
+            return False
 
-    def abort(self, *, non_blocking: bool = False) -> None:
+    def abort(
+        self, dispatch: Callable[[requests.Response], bool] | None = None,
+    ) -> requests.Response | None:
+        """Mark cancelled immediately and claim attached response for one-shot close."""
         with self._lock:
             if not self.cancel_event.is_set():
                 self.cancelled_at = time.monotonic()
                 self.cancel_event.set()
-            resp = self.response
-        if resp is not None:
-            def _close_resp() -> None:
-                try:
-                    resp.close()
-                except Exception:  # noqa: BLE001 — socket may already be closed
-                    pass
+            if self.response is not None and not self._close_dispatched:
+                # If all close workers are busy, retain ownership for stream cleanup.
+                if dispatch is None or dispatch(self.response):
+                    self._close_dispatched = True
+                    return self.response
+            return None
 
-            if non_blocking:
-                threads.spawn(
-                    _close_resp,
-                    name="voice-abort-close",
-                    role="process",
-                    detached="non-blocking socket close on LLM slot eviction",
-                )
-            else:
-                _close_resp()
+    def take_unclosed_response(self) -> requests.Response | None:
+        """Claim attached response in cleanup if no abort already dispatched close."""
+        with self._lock:
+            if self.response is not None and not self._close_dispatched:
+                self._close_dispatched = True
+                return self.response
+            return None
 
     def mark_finished(self) -> float | None:
         self.finished_event.set()
         if self.cancelled_at is None:
             return None
         return max(0.0, (time.monotonic() - self.cancelled_at) * 1000.0)
-
-
-_MIN_OLLAMA_LOCAL_VERSION = (0, 34, 4)
-_STABLE_SEMVER_RE = re.compile(
-    r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
-    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
-)
 
 
 class VoiceLLMClient:
@@ -191,6 +189,7 @@ class VoiceLLMClient:
         cfg: VoiceConfig,
         *,
         session: requests.Session | None = None,
+        max_close_threads: int = _MAX_CLOSE_THREADS,
     ) -> None:
         self.ollama_url = validate_loopback_url(cfg.ollama_url, field_name="voice.ollama_url")
         self.fast_model = validate_local_model_tag(cfg.fast_model, field_name="voice.fast_model")
@@ -202,9 +201,11 @@ class VoiceLLMClient:
         self.timeout_s = cfg.llm_timeout_s
         # Injected session is used in tests; production uses thread-safe per-call requests.
         self._session = session
+        self._max_close_threads = max(1, int(max_close_threads))
         self._lock = threading.Lock()
         self._verified_local_base: str | None = None
         self._active: dict[str, _ActiveGeneration] = {}
+        self._close_threads: list[threading.Thread] = []
         self._evicted_count = 0
         self._last_cancel_release_ms: float | None = None
 
@@ -218,39 +219,75 @@ class VoiceLLMClient:
         with self._lock:
             return self._last_cancel_release_ms
 
+    def _schedule_close(self, resp: requests.Response) -> bool:
+        """Close a response on a bounded non-blocking worker thread (never blocks caller)."""
+        # urllib3 provides shutdown() specifically to wake a reader blocked
+        # inside iter_lines. close() alone can wait behind its buffered read.
+        shutdown = getattr(getattr(resp, "raw", None), "shutdown", None)
+        if shutdown is not None:
+            try:
+                shutdown()
+            except (OSError, ValueError, NotImplementedError):
+                pass
+
+        def _close_resp() -> None:
+            try:
+                resp.close()
+            except Exception:  # noqa: BLE001 — socket may already be closed
+                pass
+
+        with self._lock:
+            self._close_threads = [t for t in self._close_threads if t.is_alive()]
+            if len(self._close_threads) >= self._max_close_threads:
+                return False
+            th = threads.spawn(
+                _close_resp,
+                name="voice-abort-close",
+                role="process",
+            )
+            self._close_threads.append(th)
+        return True
+
+    def _join_close_threads(self, deadline: float) -> None:
+        with self._lock:
+            pending = list(self._close_threads)
+        for th in pending:
+            rem = max(0.0, deadline - time.monotonic())
+            th.join(timeout=rem)
+        with self._lock:
+            self._close_threads = [t for t in self._close_threads if t.is_alive()]
+
     def cancel_tier(self, tier: str, *, wait_s: float = 0.0) -> float | None:
-        """Abort the active generation on ``tier`` (``fast`` or ``deep``)."""
+        """Non-blockingly abort the active generation on ``tier`` (``fast`` or ``deep``)."""
         with self._lock:
             gen = self._active.get(tier)
         if gen is None:
             return None
-        gen.abort()
-        if wait_s > 0.0:
-            gen.finished_event.wait(timeout=wait_s)
+        gen.abort(self._schedule_close)
+        bounded_wait = min(max(0.0, float(wait_s)), _MAX_CANCEL_WAIT_S)
+        if bounded_wait > 0.0:
+            deadline = time.monotonic() + bounded_wait
+            gen.finished_event.wait(timeout=bounded_wait)
+            self._join_close_threads(deadline)
         with self._lock:
             return self._last_cancel_release_ms
 
     def cancel_all(self, *, wait_s: float = 0.0) -> None:
-        """Abort all active generations across both tiers immediately."""
+        """Non-blockingly abort all active generations across both tiers immediately."""
         with self._lock:
             gens = list(self._active.values())
         for gen in gens:
-            gen.abort()
-        if wait_s > 0.0:
-            deadline = time.monotonic() + wait_s
+            gen.abort(self._schedule_close)
+        bounded_wait = min(max(0.0, float(wait_s)), _MAX_CANCEL_WAIT_S)
+        if bounded_wait > 0.0:
+            deadline = time.monotonic() + bounded_wait
             for gen in gens:
                 rem = max(0.0, deadline - time.monotonic())
                 gen.finished_event.wait(timeout=rem)
+            self._join_close_threads(deadline)
 
     def close(self) -> None:
         self.cancel_all(wait_s=0.5)
-
-    def _request_kwargs(self, url: str) -> dict:
-        kw = privacy.proxies_for(url)
-        kw["allow_redirects"] = False
-        if "proxies" not in kw:
-            kw["proxies"] = {"http": None, "https": None, "all": None}
-        return kw
 
     def _require_local_ollama_model(self, base_url: str, model: str, *, field_name: str) -> str:
         """Verify stable Ollama >= 0.34.4 on loopback and return ``<base>:local``."""
@@ -260,9 +297,11 @@ class VoiceLLMClient:
             if self._verified_local_base == base_url:
                 return reference
         ver_url = f"{base_url}/api/version"
-        req_kw = self._request_kwargs(ver_url)
-        get_fn = self._session.get if (self._session is not None and hasattr(self._session, "get")) else requests.get
-        resp = get_fn(ver_url, timeout=(min(3.0, self.timeout_s), min(5.0, self.timeout_s)), **req_kw)
+        ver_timeout = (min(3.0, self.timeout_s), min(5.0, self.timeout_s))
+        if self._session is not None:
+            resp = self._session.get(ver_url, timeout=ver_timeout, **privacy.proxies_for(ver_url))
+        else:
+            resp = requests.get(ver_url, timeout=ver_timeout, **privacy.proxies_for(ver_url))
         try:
             if 300 <= resp.status_code < 400:
                 raise RuntimeError(f"Ollama /api/version refused HTTP redirect ({resp.status_code})")
@@ -297,10 +336,15 @@ class VoiceLLMClient:
         """Stream text chunks from the requested local tier with strict loopback guards.
 
         - Re-validates loopback URL and local model tag at call time (mutation-critical door).
-        - Explicitly disables proxies and HTTP redirects (`allow_redirects=False`).
-        - Preempts any older in-flight generation on the same tier so stale turns
+        - Explicitly disables proxies and HTTP redirects via ``privacy.proxies_for``.
+        - Preempts any older in-flight generation on the same tier non-blockingly so stale turns
           never queue behind each other.
+        - Enforces a total HTTP wall-clock deadline (``self.timeout_s``) in addition to socket timeouts.
         """
+        if cancel_event is not None and cancel_event.is_set():
+            if metrics_out is not None:
+                metrics_out.cancelled = True
+            return
         if tier not in ("fast", "deep"):
             raise ValueError(f"unknown voice LLM tier: {tier!r}")
         model = self.fast_model if tier == "fast" else self.deep_model
@@ -320,11 +364,11 @@ class VoiceLLMClient:
                 if metrics_out is not None:
                     metrics_out.cancelled = True
                 return
-            if prev is not None and prev is not gen:
+            if prev is not None:
                 self._evicted_count += 1
             self._active[tier] = gen
-        if prev is not None and prev is not gen:
-            prev.abort(non_blocking=True)
+        if prev is not None:
+            prev.abort(self._schedule_close)
 
         if ev.is_set():
             if metrics_out is not None:
@@ -349,39 +393,52 @@ class VoiceLLMClient:
                 "num_predict": int(limit),
             },
         }
-        req_kwargs = self._request_kwargs(url)
 
         t0 = time.monotonic()
+        deadline = t0 + self.timeout_s
         connect_to = min(5.0, self.timeout_s)
         total_chars = 0
         done_seen = False
-        resp: requests.Response | None = None
         try:
-            post_fn = self._session.post if self._session is not None else requests.post
-            resp = post_fn(
-                url,
-                json=payload,
-                stream=True,
-                timeout=(connect_to, self.timeout_s),
-                **req_kwargs,
-            )
-            gen.attach_response(resp)
+            if self._session is not None:
+                resp = self._session.post(
+                    url,
+                    json=payload,
+                    stream=True,
+                    timeout=(connect_to, self.timeout_s),
+                    **privacy.proxies_for(url),
+                )
+            else:
+                resp = requests.post(
+                    url,
+                    json=payload,
+                    stream=True,
+                    timeout=(connect_to, self.timeout_s),
+                    **privacy.proxies_for(url),
+                )
+            if gen.attach_response(resp):
+                if not self._schedule_close(resp):
+                    resp.close()
+                if metrics_out is not None:
+                    metrics_out.cancelled = True
+                return
             if 300 <= resp.status_code < 400:
                 raise RuntimeError(f"voice LLM refused HTTP redirect ({resp.status_code})")
             if resp.status_code != 200:
-                preview = (resp.text or "")[:200]
-                raise RuntimeError(f"voice LLM HTTP {resp.status_code}: {preview}")
+                raise RuntimeError(f"voice LLM HTTP {resp.status_code}")
 
             for raw_line in resp.iter_lines():
                 if ev.is_set():
                     if metrics_out is not None:
                         metrics_out.cancelled = True
                     return
+                if time.monotonic() > deadline:
+                    raise TimeoutError("voice LLM total stream timeout exceeded")
                 if not raw_line:
                     continue
                 data = json.loads(raw_line)
                 if isinstance(data, dict) and data.get("error"):
-                    raise RuntimeError(f"voice LLM stream error: {data['error']}")
+                    raise RuntimeError("voice LLM stream error")
                 msg = data.get("message") if isinstance(data, dict) else None
                 chunk = (msg.get("content") if isinstance(msg, dict) else None) or ""
                 if chunk:
@@ -389,7 +446,9 @@ class VoiceLLMClient:
                         metrics_out.ttft_ms = round((time.monotonic() - t0) * 1000.0, 2)
                     total_chars += len(chunk)
                     yield chunk
-                if isinstance(data, dict) and data.get("done"):
+                if isinstance(data, dict) and data.get("done") is True:
+                    if data.get("done_reason") not in (None, "stop"):
+                        raise RuntimeError("voice LLM stream truncated before natural stop")
                     done_seen = True
                     break
             if not done_seen and not ev.is_set():
@@ -400,14 +459,16 @@ class VoiceLLMClient:
                     metrics_out.cancelled = True
                 return
             if metrics_out is not None:
-                metrics_out.error = f"{type(exc).__name__}: {exc}"
+                metrics_out.error = type(exc).__name__
             raise
         finally:
-            if resp is not None:
-                try:
-                    resp.close()
-                except Exception:  # noqa: BLE001 — socket cleanup
-                    pass
+            unclosed = gen.take_unclosed_response()
+            if unclosed is not None:
+                if not ev.is_set() or not self._schedule_close(unclosed):
+                    try:
+                        unclosed.close()
+                    except Exception:  # noqa: BLE001 — socket cleanup
+                        pass
             if metrics_out is not None:
                 metrics_out.total_ms = round((time.monotonic() - t0) * 1000.0, 2)
                 metrics_out.chars = total_chars

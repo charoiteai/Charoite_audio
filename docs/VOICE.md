@@ -1,80 +1,67 @@
-# Charoite Voice
+# Voice questions in local chat
 
-***English** · [Русский](ru/VOICE.md)*
+**English** · [Русский](ru/VOICE.md)
 
-Charoite Voice is an isolated, local-only full-duplex voice companion over your
-Charoite knowledge graph, dossiers, decisions, and open loops. It runs as a
-separate process (`src/voice.py`), never modifies the Obsidian vault, and
-automatically yields whenever a live meeting recording starts.
+Open local chat on your Mac and click **Voice**. Grant microphone access on first use. Wait for the recording indicator, ask one question and click **Send voice**. The app automatically sends the question after 30 seconds. The dictation button next to it still inserts text into your draft.
 
-## Design principles & measured M1 Max 64 GB baseline
+**Cancel** discards an unsent recording or interrupts a reply. **Close** ends the voice process and clears the last exchange from the screen. Click **Voice** again to ask another question. The microphone is off during playback. Starting a meeting stops voice mode. It stays off until you start it again.
 
-Hardware spike measured on Apple M1 Max 64 GB (Ollama 0.40+, MLX runner, idle
-machine):
+## Requirements
 
-- **Dual-tier concurrency beats single-model interleaving:** two concurrent
-  requests against `qwen4:35b-a3b` serialize (the second request waited
-  `4.21 s`). Running `qwen3.5:4b` (`4.17 GB`) alongside `qwen4:35b-a3b`
-  (`24.9 GB`, `29.07 GB` combined) lets the fast model answer in `0.29 s` TTFT
-  (`0.56 s` first sentence) *while* `35B` is generating, with zero `503`s.
-  Measured end-to-end via `scripts/voice_bench.py --live --rounds 3`: chitchat
-  EOT→first audio `p50 = 353 ms` (`p95 = 379 ms`), memory EOT→static ACK
-  `p50 = 0.9 ms`, full grounded `35B` synthesis + verification `p50 = 1.55 s`
-  (`p95 = 1.61 s`).
-- **Zero pre-evidence fabrication:** before graph retrieval returns, Charoite
-  Voice speaks only a deterministic static neutral acknowledgement (no LLM call
-  before sources arrive).
-- **Post-generation fact grounding:** retrieved graph snippets are treated as
-  untrusted data (`<untrusted_evidence>` with injection filtering). Before any
-  grounded answer is sent to TTS, `verify_grounded_response` checks every stated
-  date and bracketed source citation against the retrieved evidence; unverified
-  claims fall back to a deterministic summary built strictly from verified
-  evidence items.
-- **Single-owner atomic audio output:** `SpeechOutput` serializes epoch checks,
-  playback start, ducking, and immediate hard stop under one lock to eliminate
-  barge-in TOCTOU races.
-- **Ducking before backchannel vs interrupt:** initial speech during playback
-  enters `DUCKING` so utterances like «да, подожди» trigger an immediate hard
-  interrupt instead of slipping through as a backchannel.
-- **Continuous fail-closed meeting guard:** `MeetingGuard` polls
-  `fail_closed_meeting_probe` on `logs/daemon.lock` every `0.25 s`. If a meeting
-  starts — or if the lock probe raises an I/O/permission error — voice output
-  and LLM generation abort immediately.
-- **Strict loopback privacy:** all voice LLM and HTTP TTS endpoints require
-  loopback URLs (`privacy.is_loopback_url`), disable system proxies and HTTP
-  redirects (`allow_redirects=False`), verify Ollama `>= 0.34.4` via `/api/version`,
-  and pin `<model>:local` on every chat call.
+- A microphone with system echo cancellation through VoiceProcessingIO. If setup fails, select another input in Sound settings.
+- A speech recognition model installed in advance. GigaAM works for Russian. Voice mode supports configured GigaAM, SenseVoice, MLX Whisper and Whisper adapters that accept audio in memory. It will not create a temporary WAV for Parakeet.
+- Local Ollama 0.34.4 or later with the models installed. Check your tags with `ollama list`. The `voice.fast_model` and `voice.deep_model` settings override `llm.small_model` and `llm.model`. Voice mode rejects cloud tags, non-loopback destinations and redirects.
+- For meeting answers, configure the primary graph in the app. Graph documents stay unchanged. The local search index in `data/voice_cache` can contain graph text. Protect it like the source documents.
 
-## Package layout (`src/charoite_voice/`)
+This example for `config/config.yaml` uses the built-in Russian macOS voice. To read replies silently, set `tts_backend: "null"` as a quoted string.
 
-- `config.py` — opt-in `voice:` config validation and loopback/model-tag doors.
-- `duplex.py` — pure full-duplex state machine (`DUCKING`, backchannel vs
-  interrupt), `EchoGuard`, streaming ASR `PartialTranscriptStabilizer`, and
-  adaptive Russian `EndOfTurnDetector` (with optional local Smart Turn v3 ONNX).
-- `evidence.py` — read-only `ReadOnlyMemoryBridge` (external SQLite cache under
-  `<CHAROITE_ROOT>/data/voice_cache/`, never inside the vault), multiline
-  injection sanitizer + XML attribute escaping, static ACKs, and
-  `verify_grounded_response`.
-- `llm_client.py` — dual-tier cancellable loopback Ollama client (`:local`
-  manifest pinning) with per-tier single-slot epoch eviction and Russian
-  `SentenceChunker`.
-- `tts.py` — single-owner two-phase `SpeechOutput` + `MacOSSayBackend` (stdin
-  `-f -`, immune to CLI flag injection), `LocalHttpTTSBackend`
-  (`/v1/audio/speech` for local Qwen3-TTS MLX / ONNX), and `NullTTSBackend`.
-- `engine.py` — `VoiceEngine`, fail-closed `MeetingGuard`, telemetry, and
-  non-blocking NDJSON stdio loop.
+```yaml
+voice:
+  fast_model: qwen3.5:4b
+  deep_model: qwen4:35b-a3b
+  tts_backend: macos_say
+  tts_voice: Milena
+```
 
-## Usage
+Try asking “Что решили по релизу Альфа?” Charoite searches the graph and asks the model to choose up to two sources. You hear the source name and an excerpt. If there is no supporting evidence, Charoite says so. If the model returns an invalid selection, Charoite can read retrieved passages directly. Source selection can be wrong. Check important decisions against the originals.
+
+Greetings go to the small model. Voice questions and replies stay out of chat history. The last exchange remains on screen. Separately operated Ollama and speech services have their own retention and access settings.
+
+## Neural speech on Apple Silicon
+
+You can use your own local MLX Audio server for speech. Installing packages and fetching weights require internet access. Use a separate environment on the same Mac. Keep downloads disabled while handling questions.
 
 ```sh
-# Single grounded question (headless/text mode; pass --force if voice.enabled is false)
-CHAROITE_ROOT=/path/to/data .venv/bin/python src/voice.py --force --tts null --ask "Что решили по релизу?"
+python3.12 -m venv .venv-voice-tts
+.venv-voice-tts/bin/python -m pip install 'mlx-audio[server,tts]==0.6.13'
+.venv-voice-tts/bin/hf download mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-bf16
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 .venv-voice-tts/bin/python -m mlx_audio.server --host 127.0.0.1 --port 8880
+```
 
-# Interactive CLI or NDJSON protocol (for UI integration)
-CHAROITE_ROOT=/path/to/data .venv/bin/python src/voice.py --mode cli
-CHAROITE_ROOT=/path/to/data .venv/bin/python src/voice.py --mode ndjson
+Replace the speech settings within the same `voice` section. Leave the server terminal open and press Ctrl+C when you are done. Switch back to `macos_say` and `Milena` if the service is unavailable.
 
-# Reproducible benchmark (mock for CI, live for M1 Max Ollama)
+```yaml
+voice:
+  tts_backend: local_http
+  tts_url: http://127.0.0.1:8880
+  tts_model: mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-bf16
+  tts_voice: Vivian
+```
+
+The server must accept `POST /v1/audio/speech` and return raw 16-bit mono PCM at 24 kHz. Use a trusted local service because it receives spoken text including source excerpts.
+
+## Checking a source installation
+
+The commands below assume the code and data are in the same checkout. For split installations point `CHAROITE_ROOT` at the actual data directory. Without an explicit click or `--force`, starting the process requires `voice.enabled: true`. The interactive CLI accepts typed input.
+
+```sh
 .venv/bin/python scripts/voice_bench.py --mock
+export CHAROITE_ROOT="$PWD"
+.venv/bin/python src/voice.py --force --tts null --ask "Что решили по релизу?" --json
+.venv/bin/python src/voice.py --force --mode cli
 .venv/bin/python scripts/voice_bench.py --live --rounds 3
 ```
+
+Both benchmarks use a synthetic graph and simulated playback. Only `--live` calls Ollama. `memory_llm_ttft_ms` measures time to the first model token. `grounded_model_turns` counts correct answers backed by model-selected sources. Fallbacks are counted separately. Playback timings do not measure speaker latency.
+
+The app runs `src/voice.py --mode ndjson --force`. The initial `ready` event includes `meeting_active`. The `audio` command carries Base64-encoded mono 16 kHz audio in `pcm_s16le`. A turn ends with `turn_done` or `error`. Use `cancel` to interrupt a turn and `stop` or EOF to end the process. Wait for a reply before sending `stop` if you need the result.
