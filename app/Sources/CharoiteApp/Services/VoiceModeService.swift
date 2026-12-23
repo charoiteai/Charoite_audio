@@ -148,7 +148,7 @@ final class VoiceModeService: ObservableObject {
                 statusText = ""
             }
         case .processing:
-            // Discard the entire old transport immediately (SIGTERM + grace for `say`) so no stale `turn_done` can arrive.
+            // Discard the whole transport so no stale turn_done can arrive.
             teardownSession(graceful: false)
             currentTurn = VoiceTurnEntry(interrupted: true)
             phase = .idle
@@ -179,6 +179,7 @@ final class VoiceModeService: ObservableObject {
         case .meetingPausedEvent:
             markPausedForMeeting()
         case .userClosed, .viewDisappeared, .appClosing:
+            if case .appClosing = reason { VoiceOutputBarrier.shared.interruptAll() }
             currentTurn = nil
             phase = .idle
             statusText = ""

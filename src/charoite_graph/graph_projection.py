@@ -526,6 +526,14 @@ def _extract_evidence_for_fact(rel: str, role: str, fact_text: str) -> tuple[str
     return "primary_quote", [rel]
 
 
+# Free text has no fact boundaries. Once a source has a revision, only the
+# typed APIs can safely select its current statements.
+_CURRENT_SOURCE = (
+    "NOT EXISTS (SELECT 1 FROM facts x WHERE x.rel = f.rel "
+    "AND x.effective_status NOT IN ('open', 'active'))"
+)
+
+
 class GraphProjection:
     """Rebuildable local SQLite projection over a Markdown knowledge graph."""
 
@@ -549,7 +557,8 @@ class GraphProjection:
         self._init_db()
 
     @contextmanager
-    def _connect(self, *, write: bool = False, initialize: bool = False):
+    def _connect(self, *, write: bool = False, initialize: bool = False,
+                 cancel_event: threading.Event | None = None):
         st = self.db_path.lstat()
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or self.db_path.parent.is_symlink():
             raise ValueError("unsafe projection cache")
@@ -561,7 +570,7 @@ class GraphProjection:
             conn.execute("PRAGMA busy_timeout=15000")
             if write:
                 conn.execute("PRAGMA synchronous=NORMAL")
-                conn.execute("BEGIN IMMEDIATE")
+                self._begin_write(conn, cancel_event)
             else:
                 conn.execute("BEGIN")
             if not initialize and not self._schema_matches(conn):
@@ -575,6 +584,23 @@ class GraphProjection:
             raise
         finally:
             conn.close()
+
+    def _begin_write(self, conn: sqlite3.Connection, cancel_event: threading.Event | None) -> None:
+        if cancel_event is None:
+            conn.execute("BEGIN IMMEDIATE")
+            return
+        # Avoid occupying a voice worker for the full busy timeout after cancellation.
+        deadline = time.monotonic() + 15
+        conn.execute("PRAGMA busy_timeout=75")
+        while True:
+            self._check_cancelled(cancel_event)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                break
+            except sqlite3.OperationalError as exc:
+                if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
+                    raise
+        conn.execute("PRAGMA busy_timeout=15000")
 
     def _schema_matches(self, conn: sqlite3.Connection) -> bool:
         ver = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -712,7 +738,7 @@ class GraphProjection:
                         return SyncStats(0, 0, 0, cnt, (time.monotonic() - t0) * 1000.0,
                                          walk_errors=0, skipped_ttl=True)
         added = updated = removed = unchanged = 0
-        with self._connect(write=True) as conn:
+        with self._connect(write=True, cancel_event=cancel_event) as conn:
             disk, walk_errors = self._walk_markdown() if cancel_event is None else self._walk_markdown(cancel_event)
             self._check_cancelled(cancel_event)
             root_resolved = self.graph.resolve() if self.graph.is_dir() else self.graph
@@ -841,11 +867,10 @@ class GraphProjection:
         sig = self._ledger_stat_sig()
         prev_row = conn.execute("SELECT value FROM meta WHERE key = 'ledger_stat'").fetchone()
         prev_err_row = conn.execute("SELECT value FROM meta WHERE key = 'ledger_errors'").fetchone()
-        if not facts_changed and prev_row is not None and prev_row["value"] == sig:
-            try:
-                return int(prev_err_row["value"]) if prev_err_row is not None else 0
-            except ValueError:
-                return 0
+        if (not facts_changed and prev_row is not None and prev_row["value"] == sig
+                and prev_err_row is not None and prev_err_row["value"] == "0"):
+            return 0
+        # A permission or I/O error can clear without changing the file signature.
         try:
             parsed = owner_ledger.read_owner_ledger(self.graph, rel_path=self.ledger_rel)
         except (OSError, ValueError):
@@ -1075,12 +1100,22 @@ class GraphProjection:
                 "snippet(docs_fts, 2, '[', ']', '...', 24) AS snippet, bm25(docs_fts) AS rank "
                 "FROM docs_fts JOIN files f ON f.rel = docs_fts.rel "
                 "WHERE docs_fts MATCH ? AND f.stub_to = '' AND (? OR f.in_archive = 0) "
-                "AND (NOT ? OR NOT EXISTS (SELECT 1 FROM facts x WHERE x.rel = f.rel "
-                "AND x.effective_status NOT IN ('open', 'active'))) "
+                f"AND (NOT ? OR {_CURRENT_SOURCE}) "
                 "ORDER BY rank ASC LIMIT ?",
                 (ftsq, include_archive, exclude_revised, limit),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def current_dossier_excerpt(self, rel: str, *, include_archive: bool = False) -> str:
+        """Look up a dossier in the same synchronized snapshot as its effective facts."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT substr(d.body, 1, 8192) FROM files f JOIN docs_fts d ON d.rowid = f.rowid "
+                "WHERE f.rel = ? AND f.role = 'dossier' AND f.stub_to = '' "
+                f"AND (? OR f.in_archive = 0) AND {_CURRENT_SOURCE}",
+                (rel, include_archive),
+            ).fetchone()
+            return row[0] if row else ""
 
     def node_card(self, name_or_rel: str, *, edge_limit: int = 30,
                   include_archive: bool = False) -> dict | None:

@@ -419,7 +419,9 @@ def test_stream_error_never_speaks_truncated_llm_output(tmp_path: pathlib.Path):
         assert tel.error
         assert tel.used_fallback is True
         assert "Половина обрезанного" not in tel.answer_text
-        assert "2026-12-18" in tel.answer_text
+        assert "2026-12-18" not in tel.answer_text
+        assert "Не удалось подтвердить" in tel.answer_text
+        assert not tel.selected_ids and not tel.source_rels
     finally:
         engine.close()
         bridge.close()

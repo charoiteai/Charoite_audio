@@ -693,7 +693,7 @@ class VoiceEngine:
             tel.interrupted = True
             return
 
-        # If the stream errored or truncated, discard partial buffer and use verified evidence fallback.
+        # If the stream errored or truncated, discard the partial selection and abstain.
         candidate = "" if stream_failed else "".join(buf)
         verified = verify_grounded_response(candidate, ev)
         tel.grounded = verified.grounded
@@ -703,7 +703,7 @@ class VoiceEngine:
         tel.answer_text = verified.spoken_text
         # Only verified cards actually read out, never paths from the model.
         by_id = {item.evidence_id: item for item in ev.items}
-        sources = ev.items[:2] if verified.used_fallback else tuple(by_id[i] for i in verified.selected_ids)
+        sources = tuple(by_id[i] for i in verified.selected_ids)
         tel.source_rels = tuple(dict.fromkeys(item.source_rel for item in sources if item.source_rel))
         self._emit_answer(tel, cancel_ev)
 
