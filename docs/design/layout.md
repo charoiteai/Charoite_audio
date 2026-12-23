@@ -1,6 +1,6 @@
 # Раскладка кода Чароита (генерируется `scripts/layout_map.py`, руками не править)
 
-Источник истины — `docs/design/layout.json`; гейт — `tests/test_import_boundaries.py`. Снимок allowlist: 2026-09-20T17:26Z (момент последнего `--regen`; версия файла — git). Модулей 127.
+Источник истины — `docs/design/layout.json`; гейт — `tests/test_import_boundaries.py`. Снимок allowlist: 2026-09-20T17:26Z (момент последнего `--regen`; версия файла — git). Модулей 135.
 
 ## Слои и направление стрелок
 
@@ -13,7 +13,7 @@
 - **cloud** (зависит от: base, runtime; модулей 6): `cloud`, `night_cloud`, `pii_fake`, `pii_fake_pool`, `pii_mask`, `pii_ner`
 - **audio** (зависит от: base, runtime; модулей 13): `audio`, `channel_labels`, `diarize`, `diarize_live`, `diarize_nemotron`, `frame_drops`, `live_nemotron`, `owner_voice`, `sherpa_config`, `speech_gate`, `stt`, `stt_runtime`, `voice_pitch`
 - **meeting** (зависит от: base, runtime, llm, graph, cloud, audio; модулей 46): `action_items`, `autostop`, `busy_signals`, `channel_trace`, `cloud_door`, `debrief_pipeline`, `debrief_refinement`, `dossier_compaction_runner`, `dossier_incremental`, `fact_check`, `graph_updater`, `graphs`, `grounded_feed`, `grounded_feed.accepted_source`, `grounded_feed.actor_core`, `grounded_feed.bridge`, `grounded_feed.events`, `grounded_feed.export`, `grounded_feed.local_runner`, `grounded_feed.publish`, `grounded_feed.render`, `grounded_feed.runtime`, `grounded_feed.semantic`, `grounded_feed.session`, `grounded_feed.source_actor`, `grounded_feed.thread`, `hint_guard`, `install_profile`, `lexicon`, `live_feed`, `live_sidecar`, `meeting_archive`, `meeting_processing`, `meeting_source`, `meeting_stamp`, `meeting_tail`, `meeting_thread`, `name_fixes`, `question_filter`, `rebuild_transcript`, `retro_fill`, `review_bridge`, `speaker_names`, `thesis_rules`, `transcript`, `transcript_origin`
-- **app** (зависит от: base, runtime, llm, graph, cloud, audio, meeting; модулей 8): `brain`, `daemon`, `dictate`, `dictate_note`, `main`, `mcp_server`, `transcribe_file`, `voice_memos_bridge`
+- **app** (зависит от: base, runtime, llm, graph, cloud, audio, meeting; модулей 16): `brain`, `charoite_voice`, `charoite_voice.config`, `charoite_voice.duplex`, `charoite_voice.engine`, `charoite_voice.evidence`, `charoite_voice.llm_client`, `charoite_voice.tts`, `daemon`, `dictate`, `dictate_note`, `main`, `mcp_server`, `transcribe_file`, `voice`, `voice_memos_bridge`
 
 ## Слой окружения и слои без него
 
@@ -139,6 +139,7 @@
 - `scripts/task_reviser.py` ← ручной запуск: ревизор статусов поручений локальной моделью (№998): ручной прогон и launchd; сторож --watch; проба help
 - `scripts/tasks_control.py` ← ручной запуск: контроль поручений: снятие старых и ничьих по правилам с откатом прогона (№366), ручной прогон и launchd; проба help
 - `scripts/tier3_cores.py` ← scripts/nightly.sh, src/graph_updater.py; проба help
+- `scripts/voice_bench.py` ← ручной запуск: бенчмарк Charoite Voice (--mock и --live на локальной Ollama), ручной прогон; проба help
 - `scripts/wait_for_idle.py` ← scripts/nightly.sh; проба help
 - `src/cancellable_http.py` ← ручной запуск: Task 859: internal HTTP worker launches its own file dynamically from ProcessResponse; not a user command; self-launch is not resolved by the static caller scan; проба help
 - `src/daemon.py` ← app/Sources/CharoiteApp/Models/AppSettings.swift, app/Sources/CharoiteApp/Services/SetupReadinessService.swift, app/Sources/CharoiteApp/Services/SuflerService.swift, app/Sources/CharoiteApp/Views/Settings/SettingsView.swift; проба refuse
@@ -153,6 +154,7 @@
 - `src/rebuild_transcript.py` ← app/Sources/CharoiteApp/Services/MeetingProcessingService.swift, scripts/doctor.py, src/daemon.py, src/transcript.py; проба refuse
 - `src/retro_fill.py` ← scripts/import_meeting.py; проба help
 - `src/transcribe_file.py` ← scripts/import_meeting.py; проба refuse
+- `src/voice.py` ← ручной запуск: автономная точка входа Charoite Voice (CLI и NDJSON stdio, изолирована от демона записи встреч); проба help+refuse
 - `src/voice_memos_bridge.py` ← ручной запуск: мост Диктофона — отдельный процесс, поднимается руками до №210; проба refuse
 
 ## Пути, названные кодом, но не исполняемые (подсказки и сообщения)
@@ -222,6 +224,7 @@
 - `scripts/sign_release_manifest.py` ← docs/RELEASING.md, docs/ru/RELEASING.md, docs/zh/RELEASING.md
 - `scripts/stt_bench.py` ← docs/FEATURES.md, docs/MODELS.md, docs/ru/FEATURES.md, docs/ru/MODELS.md, docs/zh/MODELS.md
 - `scripts/tier3_cores.py` ← config/config.example.en.yaml, config/config.example.yaml, docs/FEATURES.md, docs/MODELS.md, docs/ru/FEATURES.md, docs/ru/MODELS.md, docs/zh/FEATURES.md, docs/zh/MODELS.md
+- `scripts/voice_bench.py` ← docs/VOICE.md, docs/ru/VOICE.md
 - `src/audio.py` ← docs/INVARIANTS.md, docs/ru/INVARIANTS.md, docs/ru/app-windows/README.md, docs/zh/INVARIANTS.md, docs/zh/app-windows/README.md
 - `src/brain.py` ← docs/ARCHITECTURE.md, docs/FEATURES.md, docs/ru/ARCHITECTURE.md, docs/ru/FEATURES.md, docs/zh/ARCHITECTURE.md, docs/zh/FEATURES.md
 - `src/channel_labels.py` ← docs/ARCHITECTURE.md, docs/research/diarization-log.md, docs/ru/ARCHITECTURE.md, docs/zh/ARCHITECTURE.md
@@ -271,6 +274,7 @@
 - `src/tier3.py` ← config/config.example.en.yaml, config/config.example.yaml, docs/FEATURES.md, docs/ru/FEATURES.md, docs/zh/FEATURES.md
 - `src/transcript.py` ← docs/ARCHITECTURE.md, docs/ru/ARCHITECTURE.md, docs/zh/ARCHITECTURE.md
 - `src/transcript_origin.py` ← docs/ARCHITECTURE.md, docs/ru/ARCHITECTURE.md, docs/zh/ARCHITECTURE.md
+- `src/voice.py` ← config/config.example.yaml, docs/VOICE.md, docs/ru/VOICE.md
 - `src/voice_pitch.py` ← docs/DIARIZATION.md, docs/research/diarization-log.md, docs/ru/DIARIZATION.md, docs/zh/DIARIZATION.md
 
 ## Голые имена без цели в репозитории (чужие или порождаемые скрипты — справка)
