@@ -13,9 +13,10 @@ import pytest
 import charoite_schema
 from charoite_voice.config import VoiceConfig
 from charoite_voice.duplex import VoiceState
-from charoite_voice.engine import VoiceEngine, fail_closed_meeting_probe
+from charoite_voice.engine import VoiceEngine
 from charoite_voice.evidence import ReadOnlyMemoryBridge
 from charoite_voice.llm_client import StreamMetrics, VoiceLLMClient
+from charoite_voice.meeting import fail_closed_meeting_probe
 from charoite_voice.tts import NullTTSBackend, SpeechOutput
 
 
