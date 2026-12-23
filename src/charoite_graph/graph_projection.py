@@ -15,7 +15,7 @@ Provides:
 """
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 import dataclasses
 import hashlib
@@ -1276,9 +1276,16 @@ class GraphProjection:
 
     def decisions(self, *, topic: str = "", status: str = "all", since: str = "",
                   include_archive: bool = True, include_rejected: bool = False,
-                  exclude_derived: bool = False, limit: int = 30) -> list[dict]:
-        """Chronological timeline of decisions (active, disputed, superseded), including archive."""
-        if limit <= 0:
+                  exclude_derived: bool = False, limit: int = 30,
+                  matches: Callable[[dict], bool] | None = None, include_earliest: bool = False,
+                  cancel_event: threading.Event | None = None) -> list[dict]:
+        """Newest decisions first, with optional filtering before the result limit.
+
+        With include_earliest, reserve the last slot for the first matching
+        decision in the timeline. Keep memory bounded even on long histories.
+        Return no partial results when the caller cancels the scan.
+        """
+        if limit <= 0 or (cancel_event is not None and cancel_event.is_set()):
             return []
         with self._connect() as conn:
             selected = status if status and status != "all" else None
@@ -1304,14 +1311,21 @@ class GraphProjection:
                 },
             )
             for r in cursor:
+                if cancel_event is not None and cancel_event.is_set():
+                    return []
+                if t_fold and t_fold not in fold(r["rel"]) and t_fold not in fold(r["text"]):
+                    continue
                 d = dict(r)
                 d["evidence"] = json.loads(d.pop("evidence_json") or "[]")
-                if t_fold and t_fold not in fold(d["rel"]) and t_fold not in fold(d["text"]):
+                if matches is not None and not matches(d):
                     continue
-                out.append(d)
-                if len(out) >= limit:
+                if len(out) < limit:
+                    out.append(d)
+                else:
+                    out[-1] = d
+                if len(out) == limit and not include_earliest:
                     break
-            return out
+            return [] if cancel_event is not None and cancel_event.is_set() else out
 
     def fact_by_id(self, fact_id: str) -> dict | None:
         """Fetch one projected fact row by stable `fact_id`."""
