@@ -339,7 +339,7 @@ def test_read_only_memory_bridge_never_writes_into_vault(tmp_path: pathlib.Path)
     assert after == before
 
 
-def test_memory_bridge_reads_russian_dossier_index_and_does_not_crowd_out_fts(tmp_path: pathlib.Path):
+def test_dossier_alias_finds_primary_note_without_reading_summary_aloud(tmp_path: pathlib.Path):
     import json
 
     vault = tmp_path / "vault"
@@ -373,7 +373,7 @@ def test_memory_bridge_reads_russian_dossier_index_and_does_not_crowd_out_fts(tm
                         "источников": 2,
                         "собрано": "2026-12-15",
                         "отпечаток": "abc",
-                        "ключи": ["омега", "аудит", "безопасности"],
+                        "ключи": ["омега", "аудит", "безопасности", "цитрин"],
                     }
                 ],
             },
@@ -383,8 +383,9 @@ def test_memory_bridge_reads_russian_dossier_index_and_does_not_crowd_out_fts(tm
     )
     bridge = ReadOnlyMemoryBridge(graph_dir=vault, cache_dir=cache, schema=charoite_schema.CHAROITE, max_items=4)
     try:
-        ev = bridge.query("Какие открытые задачи по Омега?")
-        assert any(it.kind == "dossier" and it.valid_from == "2026-12-15" for it in ev.items)
+        ev = bridge.query("Цитрин")
+        assert ev.items and all(not it.source_rel.startswith("Досье/") for it in ev.items)
+        assert all("2026-12-20" not in it.snippet for it in ev.items)
         assert any("аудит" in it.snippet.lower() for it in ev.items)
         assert any(it.valid_from == "2026-12-14" for it in ev.items)
     finally:
@@ -556,7 +557,7 @@ def test_owner_action_cannot_be_undone_by_raw_fts(tmp_path, action, question, ne
     assert not after.items
     term = "Альфа" if action == "reject" else "Бета"
     assert proj.search_fts(term)
-    assert not proj.search_fts(term, exclude_revised=True)
+    assert not proj.search_fts(term, require_current_primary=True)
     assert note.read_bytes() == original
 
 
@@ -602,21 +603,24 @@ def test_dossier_index_cannot_resurrect_rejected_decision(tmp_path):
     vault, note, bridge = _revision_fixture(tmp_path)
     dossiers = vault / "Досье"
     dossiers.mkdir()
-    note.rename(dossiers / "Альфа.md")
+    summary = dossiers / "Альфа.md"
+    summary.write_text("# Альфа\n\nРелиз Альфа намечен на 2026-12-18.\n\n"
+                       "## Решения\n- Решили перенести релиз Альфа на 2026-12-18.\n", encoding="utf-8")
     (dossiers / "_index.json").write_text(json.dumps({"версия": 1, "досье": [{
         "тема": "Альфа", "файл": "Досье/Альфа.md", "ключи": ["альфа", "релиз"],
         "собрано": "2026-12-15", "источников": 1, "отпечаток": "abc",
     }]}), encoding="utf-8")
     question = "Что решили по релизу Альфа?"
     result = bridge.query(question)
-    assert any(item.kind == "dossier" and "2026-12-18" in item.snippet for item in result.items)
+    assert result.items and all(item.source_rel == note.relative_to(vault).as_posix() for item in result.items)
     projection = bridge._ensure_projection()
-    fact = next(row for row in projection.decisions() if "2026-12-18" in row["text"])
+    fact = next(row for row in projection.decisions(exclude_derived=True) if "2026-12-18" in row["text"])
     owner_ledger.append_owner_act(vault, owner_ledger.OwnerAct(
         acted_at="2026-12-19T09:10:00Z", action="reject", target_fact_id=fact["fact_id"], reason="Отмена",
     ))
     assert not bridge.query(question).items
-    assert not projection.current_dossier_excerpt("Досье/Альфа.md")
+    assert projection.search_fts("Альфа")
+    assert not projection.search_fts("Альфа", require_current_primary=True)
 
 
 def test_temporary_ledger_error_recovers_without_a_file_change(tmp_path, monkeypatch):

@@ -356,33 +356,14 @@ class ReadOnlyMemoryBridge:
                 )
             )
 
-        # 1. Lexical dossier index lookup (Russian canonical keys from dossier.py).
-        dossier_dir = self._graph_dir / self._schema.dossier_dir
-        index = dossier_dir / dossier.INDEX_JSON
-        if (
-            dossier_dir.is_dir() and not dossier_dir.is_symlink()
-            and index.is_file() and not index.is_symlink() and index.stat().st_nlink == 1
-        ):
-            try:
-                hits = dossier.lookup(dossier_dir, text, limit=2)
-                for h in hits:
-                    rel_file = str(h.get("файл") or "")
-                    theme = str(h.get("тема") or rel_file)
-                    assembled = str(h.get("собрано") or "")
-                    body = proj.current_dossier_excerpt(rel_file, include_archive=include_archive)
-                    lines = (ln.strip() for ln in body.splitlines() if ln.strip() and not ln.strip().startswith("#"))
-                    excerpt = "\n".join(lines)[:320]
-                    if excerpt:
-                        _add(rel_file, theme, "dossier", assembled, "excerpt", excerpt)
-            except Exception as exc:  # noqa: BLE001 — optional dossier index
-                scope_notes.append(f"индекс досье не прочитан ({type(exc).__name__})")
-
-        # 2. Topic-filtered decisions & open loops (try stemmed query terms; never dump unrelated).
+        # Topic-filtered decisions & open loops (try stemmed query terms; never dump unrelated).
         if words & {"решили", "решение", "решения", "договорились", "дедлайн", "перенесли", "сравни", "хронология", "изменилось"}:
             topic_candidates = stems[:3] if stems else [""]
             decs: list[dict] = []
             for cand in topic_candidates:
-                decs = proj.decisions(topic=cand, include_archive=include_archive, limit=min(3, self._max_items))
+                decs = proj.decisions(
+                    topic=cand, include_archive=include_archive, exclude_derived=True, limit=min(3, self._max_items),
+                )
                 if decs:
                     break
             for row in decs:
@@ -399,7 +380,10 @@ class ReadOnlyMemoryBridge:
             topic_candidates = stems[:3] if stems else [""]
             loops: list[dict] = []
             for cand in topic_candidates:
-                loops = proj.open_loops(topic=cand, status="open", include_archive=include_archive, limit=min(3, self._max_items))
+                loops = proj.open_loops(
+                    topic=cand, status="open", include_archive=include_archive,
+                    exclude_derived=True, limit=min(3, self._max_items),
+                )
                 if loops:
                     break
             for row in loops:
@@ -412,7 +396,7 @@ class ReadOnlyMemoryBridge:
                     row.get("text", ""),
                 )
 
-        # 3. Full-text FTS5 search (using canonical ``doc_date`` column + Russian stem fallback).
+        # Full-text FTS5 search (using canonical ``doc_date`` column + Russian stem fallback).
         if cancel_event is not None and cancel_event.is_set():
             return MemoryEvidence(
                 query=text,
@@ -425,20 +409,32 @@ class ReadOnlyMemoryBridge:
         for tok in list(dict.fromkeys([*terms[:4], *stems[:4]])):
             if tok and tok not in fts_queries:
                 fts_queries.append(tok)
+        # Dossiers can provide aliases, never an answer. A stale summary may
+        # paraphrase a rejected fact without retaining its primary fact ID.
+        dossier_dir = self._graph_dir / self._schema.dossier_dir
+        index = dossier_dir / dossier.INDEX_JSON
+        if not items and _safe_source(proj.graph, str(index.relative_to(self._graph_dir))):
+            try:
+                for hit in dossier.lookup(dossier_dir, text, limit=2):
+                    topic = " ".join(_extract_query_terms(str(hit.get("тема") or ""))[:4])
+                    if topic and topic not in fts_queries:
+                        fts_queries.append(topic)
+            except Exception as exc:  # noqa: BLE001 — optional alias index
+                scope_notes.append(f"индекс досье не прочитан ({type(exc).__name__})")
         fts_rows: list[dict] = []
         for fq in fts_queries:
             if len(items) >= self._max_items:
                 break
             if cancel_event is not None and cancel_event.is_set():
                 return MemoryEvidence(query=text, verdict=EvidenceVerdict.EMPTY, items=(), scope_note="поиск отменён")
-            fts_rows = proj.search_fts(fq, limit=self._max_items, include_archive=include_archive, exclude_revised=True)
+            fts_rows = proj.search_fts(fq, limit=self._max_items, include_archive=include_archive, require_current_primary=True)
             if fts_rows:
                 break
         if not items and not fts_rows and not include_archive:
             for fq in fts_queries:
                 if cancel_event is not None and cancel_event.is_set():
                     return MemoryEvidence(query=text, verdict=EvidenceVerdict.EMPTY, items=(), scope_note="поиск отменён")
-                fts_rows = proj.search_fts(fq, limit=self._max_items, include_archive=True, exclude_revised=True)
+                fts_rows = proj.search_fts(fq, limit=self._max_items, include_archive=True, require_current_primary=True)
                 if fts_rows:
                     include_archive = True
                     break

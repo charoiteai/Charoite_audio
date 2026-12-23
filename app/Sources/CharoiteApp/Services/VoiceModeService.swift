@@ -158,9 +158,9 @@ final class VoiceModeService: ObservableObject {
         }
     }
 
-    /// Cleanly closes the voice session (sends `cmd=stop`, closes stdin off-main, drops ephemeral UI).
+    /// No speech can outlive Close. An idle worker can finish its in-band stop.
     func closeSession() {
-        teardownSession(graceful: true)
+        teardownSession(graceful: phase != .processing)
         currentTurn = nil
         phase = .idle
         statusText = ""

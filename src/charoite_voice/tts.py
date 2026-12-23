@@ -15,15 +15,20 @@ from __future__ import annotations
 import dataclasses
 import datetime
 import math
+import os
+import pathlib
 import re
+import stat
 import subprocess
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any, Protocol
 
 import requests
 
+import file_locks
 import privacy
 from charoite_voice.config import validate_loopback_url
 
@@ -162,6 +167,32 @@ class _MacOSSayHandle:
             pass
 
 
+@contextmanager
+def _speech_lock(root: pathlib.Path | None) -> Iterator[tuple[int, ...]]:
+    """Let say itself keep a shared, content-free lock across worker or app exit."""
+    if root is None or os.name != "posix":
+        yield ()
+        return
+    logs = root / "logs"
+    logs.mkdir(mode=0o700, exist_ok=True)
+    directory = os.open(logs, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fd = os.open("voice-output.lock", os.O_RDONLY | os.O_CREAT | os.O_NONBLOCK | os.O_NOFOLLOW,
+                     0o600, dir_fd=directory)
+    finally:
+        os.close(directory)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError("invalid speech lock")
+        file_locks.flock(fd, file_locks.LOCK_SH | file_locks.LOCK_NB)
+        yield (fd,)
+    finally:
+        # Never LOCK_UN here. The shared open file description belongs to the
+        # playback child until its last descriptor is closed.
+        os.close(fd)
+
+
 class MacOSSayBackend:
     """Zero-dependency built-in Russian TTS on macOS (e.g., ``Milena``).
 
@@ -171,7 +202,8 @@ class MacOSSayBackend:
 
     name = "macos_say"
 
-    def __init__(self, *, voice: str = "Milena", rate: int = 195, output_aiff: str = "") -> None:
+    def __init__(self, *, voice: str = "Milena", rate: int = 195, output_aiff: str = "",
+                 data_root: pathlib.Path | None = None) -> None:
         if not isinstance(voice, str):
             raise ValueError(f"invalid macOS say voice: {voice!r}")
         v = voice.strip()
@@ -187,6 +219,7 @@ class MacOSSayBackend:
         self.voice = v
         self.rate = rate
         self.output_aiff = aiff
+        self.data_root = data_root
 
     def prepare(self, text: str, *, cancel_event: threading.Event | None = None) -> str | None:
         if cancel_event is not None and cancel_event.is_set():
@@ -200,13 +233,15 @@ class MacOSSayBackend:
             cmd.extend(["-o", self.output_aiff])
         cmd.extend(["-f", "-"])
         t0 = time.monotonic()
-        proc = subprocess.Popen(
-            cmd,
-            shell=False,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        with _speech_lock(self.data_root) as inherited:
+            proc = subprocess.Popen(
+                cmd,
+                shell=False,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                pass_fds=inherited,
+            )
         if proc.stdin is not None:
             try:
                 proc.stdin.write((prepared + "\n").encode("utf-8"))

@@ -240,7 +240,7 @@ class TurnTelemetry:
     error: str = ""
 
 
-def build_tts_backend(cfg: VoiceConfig) -> TTSBackend:
+def build_tts_backend(cfg: VoiceConfig, *, data_root: pathlib.Path | None = None) -> TTSBackend:
     """Construct the configured TTS backend (local-only)."""
     if cfg.tts_backend == "null":
         return NullTTSBackend()
@@ -250,7 +250,7 @@ def build_tts_backend(cfg: VoiceConfig) -> TTSBackend:
             model=cfg.tts_model,
             voice=cfg.tts_voice,
         )
-    return MacOSSayBackend(voice=cfg.tts_voice, rate=cfg.tts_rate)
+    return MacOSSayBackend(voice=cfg.tts_voice, rate=cfg.tts_rate, data_root=data_root)
 
 
 class VoiceEngine:
@@ -287,7 +287,7 @@ class VoiceEngine:
             else:
                 self.echo_guard.clear_playback()
 
-        backend = tts_backend if tts_backend is not None else build_tts_backend(cfg)
+        backend = tts_backend if tts_backend is not None else build_tts_backend(cfg, data_root=data_root)
         self.speech = SpeechOutput(backend, on_playback_state=_playback_state_cb, clock=clock)
         self.duplex = DuplexStateMachine(
             backchannel_max_s=cfg.backchannel_max_s,
