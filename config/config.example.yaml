@@ -337,3 +337,22 @@ sufler:
 log:
   transcripts_dir: transcripts
   recordings_dir: recordings
+
+# Изолированный голосовой режим (Charoite Voice, см. docs/VOICE.md).
+# Работает отдельным процессом (src/voice.py), строго вне живой записи встречи,
+# только на loopback-моделях (без облака) и в режиме только чтения графа.
+# voice:
+#   enabled: false                  # строгий opt-in (только явное true)
+#   ollama_url: http://127.0.0.1:11434
+#   fast_model: qwen3.5:4b          # быстрый разговор (~4.2 ГБ VRAM)
+#   deep_model: qwen4:35b-a3b       # глубокий синтез по графу (~24.9 ГБ VRAM)
+#   deep_think_for_analysis: false  # true — включать рассуждение для сравнений
+#   tts_backend: macos_say          # macos_say | local_http | null
+#   tts_voice: Milena               # встроенный русский голос macOS
+#   # tts_url: http://127.0.0.1:8880  # для local_http (Qwen3-TTS MLX / ONNX)
+#   aec_mode: headphones            # voice_processing_io | headphones | echo_guard
+#   vad_pause_s: 0.42
+#   vad_continuation_pause_s: 0.85
+#   backchannel_max_s: 0.75
+#   meeting_poll_s: 0.25
+#   # smart_turn_model: models/voice/smart_turn_v3.onnx

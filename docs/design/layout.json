@@ -129,7 +129,15 @@
       "transcribe_file",
       "voice_memos_bridge",
       "install_profile",
-      "brain"
+      "brain",
+      "voice",
+      "charoite_voice",
+      "charoite_voice.config",
+      "charoite_voice.duplex",
+      "charoite_voice.evidence",
+      "charoite_voice.llm_client",
+      "charoite_voice.tts",
+      "charoite_voice.engine"
     ]
   },
   "allowed": {
@@ -318,6 +326,8 @@
     "scripts/nemotron_shadow_replay.py": "прогон записи через тень Nemotron без звонка, ручной прогон (№478 B)",
     "scripts/preflight.sh": "приёмка перед кругом голов и чужой работы — ручной запуск (№339)",
     "scripts/proactive_shadow.py": "ручной прогон shadow-триггеров Wave 5, Curiosity Loop, feedback и метрик полезности/шума",
+    "scripts/voice_bench.py": "бенчмарк Charoite Voice (--mock и --live на локальной Ollama), ручной прогон",
+    "src/voice.py": "автономная точка входа Charoite Voice (CLI и NDJSON stdio, изолирована от демона записи встреч)",
     "scripts/stt_bench.py": "бенчмарк STT, ручной прогон",
     "src/diarize.py": "диаризация одной записи из терминала ради замеров; конвейер зовёт модуль импортом, не процессом",
     "src/mcp_server.py": "запускает конфиг настольного MCP-клиента вне репозитория",
@@ -566,6 +576,10 @@
       "mode": "help",
       "why": "по коду: argparse"
     },
+    "scripts/voice_bench.py": {
+      "mode": "help",
+      "why": "по коду: argparse (--mock / --live)"
+    },
     "scripts/wait_for_idle.py": {
       "mode": "help",
       "why": "по коду: argparse"
@@ -622,6 +636,10 @@
     "src/transcribe_file.py": {
       "mode": "refuse",
       "why": "по коду: дверь корня name_data_root_or_exit — без CHAROITE_ROOT код 5 и рецепт; №340"
+    },
+    "src/voice.py": {
+      "mode": "help+refuse",
+      "why": "по коду: argparse + дверь корня name_data_root_or_exit — без CHAROITE_ROOT код 5 и рецепт"
     },
     "src/voice_memos_bridge.py": {
       "mode": "refuse",
@@ -709,7 +727,11 @@
     "llm::LLM.stream": "сериализует явные запреты truncate/shift и output_schema: ошибка пропускает нелокальный путь или теряет ограничения",
     "llm::LLM._iter_ollama_stream": "читает NDJSON-поток Ollama, ловит error, length при схеме и обрыв без done: ошибка принимает усечённый результат",
     "llm::LLM._iter_strict_stream": "единый путь строгого JSON-фолбэка до первого чанка для stream и grounded_answer: ошибка склеивает поток или теряет отказ",
-    "grounded_feed.local_runner": "локальный раннер живой нити и ручного ответа: loopback-проверка и отказ от облачного шлюза — ошибка выпускает стенограмму встречи за машину"
+    "grounded_feed.local_runner": "локальный раннер живой нити и ручного ответа: loopback-проверка и отказ от облачного шлюза — ошибка выпускает стенограмму встречи за машину",
+    "charoite_voice.config::validate_loopback_url": "строгий loopback-гейт URL голосового контура: ошибка выпускает голосовые запросы и контекст графа за пределы машины",
+    "charoite_voice.config::validate_local_model_tag": "запрет облачных и удалённых селекторов моделей в голосовом контуре",
+    "charoite_voice.llm_client::VoiceLLMClient.stream_chat": "транспорт голосового LLM строго на loopback без прокси и HTTP-редиректов",
+    "charoite_voice.tts::LocalHttpTTSBackend.synthesize_pcm": "транспорт локального HTTP TTS строго на loopback без прокси и HTTP-редиректов"
   },
   "mutation_not_critical": {
     "busy_signals": "сторож занятости: в сеть — только GET переписи моделей Ollama на loopback (№595); пишет лишь свой замок мутатора, не данные владельца",
@@ -731,6 +753,8 @@
     "scripts/nightly_dossier.py": "генерация досье; перенос правок владельца — функцией run в mutation_critical",
     "scripts/nightly_dossier_review.py": "оркестрация ревизии — производная; дверь записи _review_loop решена отдельно в mutation_critical",
     "dossier_telemetry": "закрытые счётчики в памяти и stdout — производная; не допускают модель и не пишут данные графа",
-    "graphs": "пишет только производный content-free sidecar logs/dossier_quarantine.json (не данные владельца, сбрасывается --full и TTL)"
+    "graphs": "пишет только производный content-free sidecar logs/dossier_quarantine.json (не данные владельца, сбрасывается --full и TTL)",
+    "charoite_voice.engine": "оркестратор голосового режима: только чтение графа, сетевые двери в mutation_critical",
+    "charoite_voice.evidence": "только чтение графа и верификация фактов; проекция кэшируется строго вне vault"
   }
 }
