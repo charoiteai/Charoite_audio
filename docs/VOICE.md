@@ -25,7 +25,7 @@ voice:
 
 Try asking “Что решили по релизу Альфа?” Charoite searches the graph and asks the model to choose up to two sources. You hear the source name and an excerpt. If there is no supporting evidence, Charoite says so. If the model returns an invalid selection, Charoite can read retrieved passages directly. Source selection can be wrong. Check important decisions against the originals.
 
-Greetings go to the small model. Voice questions and replies stay out of chat history. The last exchange remains on screen. Separately operated Ollama and speech services have their own retention and access settings.
+Greetings go to the small model. Voice questions and replies stay out of chat history. The last exchange remains on screen. You can read the reply during playback and open matching notes using the links below it. Separately operated Ollama and speech services have their own retention and access settings. Cancel stops playback and closes the connection. A separate local server may finish an ongoing computation later. When running the worker from a terminal, an ongoing speech recognition call can also finish after cancellation.
 
 ## Neural speech on Apple Silicon
 
@@ -64,4 +64,4 @@ export CHAROITE_ROOT="$PWD"
 
 Both benchmarks use a synthetic graph and simulated playback. Only `--live` calls Ollama. `memory_llm_ttft_ms` measures time to the first model token. `grounded_model_turns` counts correct answers backed by model-selected sources. Fallbacks are counted separately. Playback timings do not measure speaker latency.
 
-The app runs `src/voice.py --mode ndjson --force`. The initial `ready` event includes `meeting_active`. The `audio` command carries Base64-encoded mono 16 kHz audio in `pcm_s16le`. A turn ends with `turn_done` or `error`. Use `cancel` to interrupt a turn and `stop` or EOF to end the process. Wait for a reply before sending `stop` if you need the result.
+The app runs `src/voice.py --mode ndjson --force`. The initial `ready` event includes `meeting_active`. The `audio` command carries Base64-encoded mono 16 kHz audio in `pcm_s16le`. Before playback, `answer_ready` provides the text and relative paths in `source_rels`. A turn ends with `turn_done` or `error`. Use `cancel` to interrupt a turn and `stop` or EOF to end the process. Wait for a reply before sending `stop` if you need the result.

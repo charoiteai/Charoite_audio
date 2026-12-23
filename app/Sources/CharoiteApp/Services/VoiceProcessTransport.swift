@@ -8,8 +8,8 @@ private final class VoiceProcessBox: @unchecked Sendable {
     init(_ process: Process) { self.process = process }
 }
 
-/// Synchronized lifecycle reaper ensuring we only ever signal our own live child process
-/// and always give `SIGTERM` grace so `voice.py` can cleanly stop its `say` subprocess before `SIGKILL`.
+/// Signal the isolated worker group only while its leader is still our live child.
+/// This silences say even if Python is stuck in a native call during shutdown.
 final class VoiceProcessReaper: @unchecked Sendable {
     typealias SignalFn = @Sendable (pid_t, Int32) -> Int32
 
@@ -32,8 +32,13 @@ final class VoiceProcessReaper: @unchecked Sendable {
         let box = VoiceProcessBox(process)
         self.isRunningCheck = { box.process.isRunning }
         self.pidProvider = { box.process.processIdentifier }
-        self.terminateProcess = { box.process.terminate() }
-        self.signalFn = signal
+        let signalWorker: SignalFn = { pid, sig in
+            guard pid > 1, box.process.isRunning, box.process.processIdentifier == pid,
+                  getpgid(pid) == pid, pid != getpgrp() else { return ESRCH }
+            return signal(-pid, sig)
+        }
+        self.terminateProcess = { _ = signalWorker(box.process.processIdentifier, SIGTERM) }
+        self.signalFn = signalWorker
     }
 
     init(
@@ -131,7 +136,7 @@ protocol VoiceProcessTransporting: AnyObject {
 /// Launches `src/voice.py --mode ndjson --force` via `AppSettings.preparePython` with:
 /// - zero disk/log output of user text or audio (`standardError = FileHandle.nullDevice`),
 /// - ordered, bounded, non-blocking, cancellable off-main stdin writing (`VoiceStdinWriter`),
-/// - child-only `SIGTERM` -> grace -> `SIGKILL` teardown (`VoiceProcessReaper`) so `voice.py` stops `say`.
+/// - isolated group `SIGTERM` -> grace -> `SIGKILL` teardown while the worker is live.
 @MainActor
 final class PythonVoiceTransport: VoiceProcessTransporting {
     /// Grace after `SIGTERM` so `voice.py` can catch the signal and cleanly stop its `say` subprocess.
@@ -214,7 +219,10 @@ final class PythonVoiceTransport: VoiceProcessTransporting {
 
         do {
             try p.run()
+            let pid = p.processIdentifier
+            try VoiceOutputBarrier.shared.register(pid: pid, group: getpgid(pid))
         } catch {
+            if p.isRunning { p.terminate() }
             outFH.readabilityHandler = nil
             p.terminationHandler = nil
             writer.cancelAndCloseImmediately()

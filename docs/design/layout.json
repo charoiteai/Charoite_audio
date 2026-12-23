@@ -327,7 +327,6 @@
     "scripts/preflight.sh": "приёмка перед кругом голов и чужой работы — ручной запуск (№339)",
     "scripts/proactive_shadow.py": "ручной прогон shadow-триггеров Wave 5, Curiosity Loop, feedback и метрик полезности/шума",
     "scripts/voice_bench.py": "бенчмарк Charoite Voice (--mock и --live на локальной Ollama), ручной прогон",
-    "src/voice.py": "автономная точка входа Charoite Voice (CLI и NDJSON stdio, изолирована от демона записи встреч)",
     "scripts/stt_bench.py": "бенчмарк STT, ручной прогон",
     "src/diarize.py": "диаризация одной записи из терминала ради замеров; конвейер зовёт модуль импортом, не процессом",
     "src/mcp_server.py": "запускает конфиг настольного MCP-клиента вне репозитория",

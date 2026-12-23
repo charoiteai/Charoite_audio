@@ -154,7 +154,7 @@
 - `src/rebuild_transcript.py` ← app/Sources/CharoiteApp/Services/MeetingProcessingService.swift, scripts/doctor.py, src/daemon.py, src/transcript.py; проба refuse
 - `src/retro_fill.py` ← scripts/import_meeting.py; проба help
 - `src/transcribe_file.py` ← scripts/import_meeting.py; проба refuse
-- `src/voice.py` ← ручной запуск: автономная точка входа Charoite Voice (CLI и NDJSON stdio, изолирована от демона записи встреч); проба help+refuse
+- `src/voice.py` ← app/Sources/CharoiteApp/Services/VoiceProcessTransport.swift; проба help+refuse
 - `src/voice_memos_bridge.py` ← ручной запуск: мост Диктофона — отдельный процесс, поднимается руками до №210; проба refuse
 
 ## Пути, названные кодом, но не исполняемые (подсказки и сообщения)

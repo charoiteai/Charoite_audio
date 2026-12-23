@@ -499,6 +499,11 @@ def test_ndjson_stdio_loop_and_static_ack_before_deep_answer(tmp_path: pathlib.P
     assert turn["ack_text"].startswith("Сейчас")
     assert turn["grounded"] is True
     assert turn["selected_ids"] == ["E1"]
+    preview = next(e for e in lines if e["type"] == "answer_ready")
+    assert types.index("answer_ready") < types.index("turn_done")
+    assert preview["answer_text"] == turn["answer_text"]
+    assert preview["source_rels"] == turn["source_rels"] and len(turn["source_rels"]) == 1
+    assert turn["source_rels"][0].endswith(".md") and not pathlib.Path(turn["source_rels"][0]).is_absolute()
     assert "2026-12-18" in turn["answer_text"]
     # Static ACK was spoken FIRST before the grounded answer!
     assert tts.spoken_texts[0] == turn["ack_text"]
@@ -561,7 +566,9 @@ def test_audio_latest_wins_and_does_not_leak_cancelled_recognition():
     assert seen == [b"aa", b"cc"]
     assert "private-cancelled" not in output.getvalue()
     events = [json.loads(line) for line in output.getvalue().splitlines()]
-    assert [event["type"] for event in events] == ["ready", "cancelled", "status", "turn_done"]
+    assert [event["type"] for event in events] == ["ready", "cancelled", "status", "answer_ready", "turn_done"]
+    assert events[-2]["user_text"] == "Что решили?"
+    assert events[-2]["answer_text"] == events[-1]["answer_text"]
     assert events[-1]["user_text"] == "Что решили?"
     assert events[-1]["used_fallback"] is True
 

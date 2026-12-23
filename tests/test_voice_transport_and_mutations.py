@@ -415,6 +415,46 @@ def test_release_slot_fractional_cancel_ms_and_active_generation_oneshot(monkeyp
     assert gen2.take_unclosed_response() is None
 
 
+def test_pre_cancelled_generation_never_consumes_a_chat_slot_or_response():
+    cfg = VoiceConfig(enabled=True)
+    cancelled = threading.Event()
+    cancelled.set()
+    session = _QueueSession([])
+    client = VoiceLLMClient(cfg, session=session)
+    metrics = StreamMetrics(model=cfg.fast_model, tier="fast", epoch=4)
+    assert not list(client.stream_chat(
+        tier="fast", messages=[], epoch=4, cancel_event=cancelled, metrics_out=metrics,
+    ))
+    assert metrics.cancelled and not session.post_calls
+    assert client.cancel_tier("fast") is None
+    late = _ActiveGeneration(epoch=4, cancel_event=cancelled)
+    assert late.attach_response(_FakeResp()) is True
+    assert late.take_unclosed_response() is None
+    assert late.abort() is None
+
+
+def test_stream_cleanup_releases_normal_connections_inline_but_dispatches_cancellation(monkeypatch):
+    cfg = VoiceConfig(enabled=True)
+    event = threading.Event()
+    frame = b'{"message":{"content":"ok"},"done":true}'
+    normal = _FakeResp(lines=[frame])
+    cancelled = _FakeResp(lines=[frame], on_line=lambda _: event.set())
+    client = VoiceLLMClient(cfg, session=_QueueSession([normal, cancelled]))
+    pending = []
+
+    def enqueue(response):
+        pending.append(response)
+        return True
+
+    monkeypatch.setattr(client, "_schedule_close", enqueue)
+    assert list(client.stream_chat(tier="fast", messages=[], epoch=1)) == ["ok"]
+    assert normal.close_count == 1 and not pending
+    assert not list(client.stream_chat(tier="fast", messages=[], epoch=2, cancel_event=event))
+    assert pending == [cancelled] and not cancelled.closed
+    pending.pop().close()
+    assert cancelled.close_count == 1
+
+
 # --- Direct requests transport path (session=None) via conftest guard -------
 
 def test_sessionless_llm_and_tts_use_direct_requests_with_proxies_for(_сеть_закрыта):
@@ -451,6 +491,7 @@ def test_sessionless_llm_and_tts_use_direct_requests_with_proxies_for(_сеть_
     tts = LocalHttpTTSBackend(base_url="http://127.0.0.1:8880")  # session=None -> real requests.post
     assert tts.synthesize_pcm("Тест") == b"\x01\x02\x03\x04"
     assert seen_tts[0]["kwargs"]["allow_redirects"] is False
+    assert seen_tts[0]["kwargs"]["stream"] is True
     assert seen_tts[0]["kwargs"]["proxies"] == {"http": None, "https": None, "all": None}
 
 
@@ -530,7 +571,11 @@ def test_local_http_pcm_limits_cancellation_and_russian_profile():
             raise AssertionError("must stop reading on cancellation")
 
     response = CancelResponse()
-    client = LocalHttpTTSBackend(base_url="http://localhost", session=_QueueSession([response]))
+    direct = CancelResponse()
+    client = LocalHttpTTSBackend(base_url="http://localhost", session=_QueueSession([direct, response]))
+    assert client.synthesize_pcm("Стоп", cancel_event=event) == b""
+    assert event.is_set() and direct.close_count == 1
+    event.clear()
     assert client.prepare("Стоп", cancel_event=event) is None
     assert response.closed
 

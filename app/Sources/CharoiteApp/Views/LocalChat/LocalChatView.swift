@@ -326,6 +326,9 @@ struct LocalChatView: View {
                             .font(.callout)
                             .textSelection(.enabled)
                     }
+                    if !turn.sources.isEmpty {
+                        SourceChipsRow(sources: turn.sources)
+                    }
                     if turn.pausedForMeeting {
                         Text(L.t("пауза: идёт запись встречи", "paused: meeting recording active", "已暂停：正在录制会议"))
                             .font(.caption2)
