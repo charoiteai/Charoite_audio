@@ -314,7 +314,7 @@ final class VoiceModeTests: XCTestCase {
         var running = true
         var signalTargets: [pid_t] = []
         let barrier = VoiceOutputBarrier(
-            groupExists: { _ in true }, groupOf: { $0 },
+            outputIsQuiet: { true }, groupOf: { $0 },
             signalGroup: { signalTargets.append($0); return true }
         )
         let pid: pid_t = 400001
@@ -336,7 +336,7 @@ final class VoiceModeTests: XCTestCase {
     func testShutdownEscalatesAfterGraceWhileOwnedLeaderIsAlive() async throws {
         var targets: [pid_t] = []
         let barrier = VoiceOutputBarrier(
-            groupExists: { _ in true }, groupOf: { $0 },
+            outputIsQuiet: { true }, groupOf: { $0 },
             signalGroup: { targets.append($0); return true }
         )
         try barrier.register(pid: 400002) { true }
@@ -351,7 +351,7 @@ final class VoiceModeTests: XCTestCase {
         var leaders = alive
         var interrupted: Set<pid_t> = []
         let barrier = VoiceOutputBarrier(
-            groupExists: { alive.contains($0) },
+            outputIsQuiet: { alive.isEmpty },
             groupOf: { leaders.contains($0) || $0 == getpgrp() ? $0 : -1 },
             signalGroup: { interrupted.insert($0); return true }
         )
@@ -366,6 +366,7 @@ final class VoiceModeTests: XCTestCase {
         barrier.whenSilent(timeout: .milliseconds(750)) { result = $0 }
         XCTAssertNil(result)
         XCTAssertEqual(interrupted, [400001], "never target a group with no live leader")
+        leaders.remove(400001)
         alive.remove(400001)
         try await Task.sleep(for: .milliseconds(40))
         XCTAssertNil(result, "a previous speech child still owns its group")
@@ -381,6 +382,30 @@ final class VoiceModeTests: XCTestCase {
         XCTAssertEqual(result, true, "no delay when voice is inactive")
     }
 
+    func testSpeechLockSurvivesWorkerExitAndIsVisibleToFreshApp() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let logs = root.appendingPathComponent("logs")
+        try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let lock = logs.appendingPathComponent("voice-output.lock")
+        let quiet = { VoiceOutputBarrier.speechIsQuiet(root: root) }
+        XCTAssertTrue(quiet())
+        let child = Darwin.open(lock.path, O_RDONLY | O_CREAT | O_SHLOCK | O_NONBLOCK, 0o600)
+        guard child >= 0 else { return XCTFail("cannot lock temporary speech fixture") }
+        XCTAssertFalse(quiet())
+        let fresh = VoiceOutputBarrier(outputIsQuiet: quiet)
+        var released: Bool?
+        fresh.whenSilent(timeout: .seconds(1)) { released = $0 }
+        XCTAssertNil(released, "no PID is needed to detect active playback")
+        Darwin.close(child)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(released, true)
+        XCTAssertTrue(quiet())
+        try FileManager.default.removeItem(at: lock)
+        try FileManager.default.createSymbolicLink(at: lock, withDestinationURL: root)
+        XCTAssertFalse(quiet())
+    }
+
     func testMeetingWaitsForTerminationOfStuckWorkerAndItsAudioChild() async throws {
         // The leader would exit on TERM, leaving the speech child behind.
         // Interrupt must silence both while ownership can still be verified.
@@ -394,7 +419,7 @@ final class VoiceModeTests: XCTestCase {
         let pid = worker.processIdentifier
         let childLine = pipe.fileHandleForReading.availableData
         let child = try XCTUnwrap(pid_t(String(decoding: childLine, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)))
-        let barrier = VoiceOutputBarrier()
+        let barrier = VoiceOutputBarrier(outputIsQuiet: { true })
         try barrier.register(pid: pid) { worker.isRunning }
         XCTAssertEqual(getpgid(child), pid)
         barrier.interrupt(pid)
@@ -403,6 +428,12 @@ final class VoiceModeTests: XCTestCase {
         }
         XCTAssertTrue(silent)
         XCTAssertFalse(worker.isRunning)
+        // The test sleep does not implement the real speaker lock. Allow
+        // launchd to reap the already signalled child independently of its parent.
+        let deadline = ContinuousClock.now + .seconds(1)
+        while Darwin.kill(child, 0) == 0 && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         XCTAssertEqual(Darwin.kill(child, 0), -1)
         XCTAssertEqual(errno, ESRCH)
     }
@@ -421,6 +452,25 @@ final class VoiceModeTests: XCTestCase {
     }
 
     // MARK: - VoiceModeService lifecycle, cancel transport reset, 30s timer, send failure
+
+    func testCloseBeforeSendingStopsAnIdleWorkerGracefully() {
+        let transport = FakeTransport()
+        let capture = FakeCapture()
+        let service = VoiceModeService(
+            makeTransport: { transport },
+            makeCapture: { capture },
+            requestMicPermission: { cb in cb(true) },
+            isMeetingActive: { false }
+        )
+        service.toggleRecordOrSend()
+        transport.emitLine(#"{"type":"ready","state":"idle","meeting_active":false}"#)
+        XCTAssertTrue(capture.isCapturing)
+        service.closeSession()
+        XCTAssertFalse(capture.isCapturing)
+        XCTAssertEqual(transport.stopGracefullyCount, 1)
+        XCTAssertEqual(transport.terminateImmediatelyCount, 0)
+        XCTAssertEqual(service.phase, .idle)
+    }
 
     func testHappyPathClosesMicBeforeSendingAudioAndDoesNotTouchChatHistory() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -466,7 +516,8 @@ final class VoiceModeTests: XCTestCase {
         service.closeSession()
         XCTAssertEqual(service.phase, .idle)
         XCTAssertNil(service.currentTurn)
-        XCTAssertEqual(transport.stopGracefullyCount, 1)
+        XCTAssertEqual(transport.terminateImmediatelyCount, 1)
+        XCTAssertEqual(transport.stopGracefullyCount, 0)
     }
 
     func testCancelDuringProcessingResetsEntireTransportAndBlocksStaleTurnDoneInNextTurn() {

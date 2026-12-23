@@ -526,14 +526,6 @@ def _extract_evidence_for_fact(rel: str, role: str, fact_text: str) -> tuple[str
     return "primary_quote", [rel]
 
 
-# Free text has no fact boundaries. Once a source has a revision, only the
-# typed APIs can safely select its current statements.
-_CURRENT_SOURCE = (
-    "NOT EXISTS (SELECT 1 FROM facts x WHERE x.rel = f.rel "
-    "AND x.effective_status NOT IN ('open', 'active'))"
-)
-
-
 class GraphProjection:
     """Rebuildable local SQLite projection over a Markdown knowledge graph."""
 
@@ -1085,11 +1077,12 @@ class GraphProjection:
         ).fetchone()
 
     def search_fts(self, query: str, *, limit: int = 10, include_archive: bool = False,
-                   exclude_revised: bool = False) -> list[dict]:
+                   require_current_primary: bool = False) -> list[dict]:
         """BM25 search. Raw snippets cannot distinguish a retired fact from adjacent prose.
 
-        Readers presenting an answer can omit these documents and rely on the
-        typed decision and loop APIs, which include the effective owner status.
+        Voice can omit revised documents and derived dossiers. A summary can
+        repeat a rejected decision without sharing the primary fact's ID.
+        Typed decision and loop APIs return the effective status separately.
         """
         ftsq = _fts_query(query)
         if not ftsq or limit <= 0:
@@ -1100,22 +1093,13 @@ class GraphProjection:
                 "snippet(docs_fts, 2, '[', ']', '...', 24) AS snippet, bm25(docs_fts) AS rank "
                 "FROM docs_fts JOIN files f ON f.rel = docs_fts.rel "
                 "WHERE docs_fts MATCH ? AND f.stub_to = '' AND (? OR f.in_archive = 0) "
-                f"AND (NOT ? OR {_CURRENT_SOURCE}) "
+                "AND (NOT ? OR (f.role != 'dossier' AND NOT EXISTS ("
+                "SELECT 1 FROM facts x WHERE x.rel = f.rel "
+                "AND x.effective_status NOT IN ('open', 'active')))) "
                 "ORDER BY rank ASC LIMIT ?",
-                (ftsq, include_archive, exclude_revised, limit),
+                (ftsq, include_archive, require_current_primary, limit),
             ).fetchall()
             return [dict(r) for r in rows]
-
-    def current_dossier_excerpt(self, rel: str, *, include_archive: bool = False) -> str:
-        """Look up a dossier in the same synchronized snapshot as its effective facts."""
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT substr(d.body, 1, 8192) FROM files f JOIN docs_fts d ON d.rowid = f.rowid "
-                "WHERE f.rel = ? AND f.role = 'dossier' AND f.stub_to = '' "
-                f"AND (? OR f.in_archive = 0) AND {_CURRENT_SOURCE}",
-                (rel, include_archive),
-            ).fetchone()
-            return row[0] if row else ""
 
     def node_card(self, name_or_rel: str, *, edge_limit: int = 30,
                   include_archive: bool = False) -> dict | None:

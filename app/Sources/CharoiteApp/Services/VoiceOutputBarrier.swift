@@ -6,7 +6,21 @@ import Foundation
 /// Includes workers detached by Close while their in-band stop is still pending.
 @MainActor
 final class VoiceOutputBarrier {
-    static let shared = VoiceOutputBarrier()
+    static let shared = VoiceOutputBarrier(outputIsQuiet: { speechIsQuiet(root: AppSettings.charoiteRoot) })
+
+    /// The speaker inherits a shared lock across exec. This also covers an
+    /// orphaned speaker after a crash and a newly launched instance of the app.
+    static func speechIsQuiet(root: URL) -> Bool {
+        let flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
+        let logs = Darwin.open(root.appendingPathComponent("logs").path, flags | O_DIRECTORY)
+        guard logs >= 0 else { return errno == ENOENT }
+        defer { Darwin.close(logs) }
+        let fd = Darwin.openat(logs, "voice-output.lock", flags | O_EXLOCK)
+        guard fd >= 0 else { return errno == ENOENT }
+        defer { Darwin.close(fd) }
+        var info = stat()
+        return fstat(fd, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG && info.st_nlink == 1
+    }
 
     private final class Group {
         let leaderRunning: () -> Bool
@@ -18,16 +32,16 @@ final class VoiceOutputBarrier {
     }
 
     private var groups: [pid_t: Group] = [:]
-    private let groupExists: (pid_t) -> Bool
+    private let outputIsQuiet: () -> Bool
     private let groupOf: (pid_t) -> pid_t
     private let signalGroup: (pid_t) -> Bool
 
     init(
-        groupExists: @escaping (pid_t) -> Bool = { Darwin.kill(-$0, 0) == 0 || errno != ESRCH },
+        outputIsQuiet: @escaping () -> Bool,
         groupOf: @escaping (pid_t) -> pid_t = { getpgid($0) },
         signalGroup: @escaping (pid_t) -> Bool = { Darwin.kill(-$0, SIGKILL) == 0 }
     ) {
-        self.groupExists = groupExists
+        self.outputIsQuiet = outputIsQuiet
         self.groupOf = groupOf
         self.signalGroup = signalGroup
     }
@@ -41,12 +55,12 @@ final class VoiceOutputBarrier {
     }
 
     func prune() {
-        groups = groups.filter { pid, group in
-            // An exited leader with a surviving child has a group, but no PID.
-            // A new leader with the same number cannot belong to the old group.
-            groupExists(pid) && (group.leaderRunning() || groupOf(pid) != pid)
-        }
+        // Never keep, signal or await a numeric group ID after its leader exits.
+        // The inherited lock tracks the sound independently of PID reuse.
+        groups = groups.filter { $0.value.leaderRunning() }
     }
+
+    private var silent: Bool { groups.isEmpty && outputIsQuiet() }
 
     func interrupt(_ pid: pid_t) {
         guard let group = groups[pid], !group.interrupted, group.leaderRunning(),
@@ -73,17 +87,17 @@ final class VoiceOutputBarrier {
     /// The normal path with no voice session needs no dispatch or delay.
     func whenSilent(timeout: Duration = .seconds(2.5), _ completion: @escaping @MainActor (Bool) -> Void) {
         interruptAll()
-        guard !groups.isEmpty else {
+        if silent {
             completion(true)
             return
         }
         let deadline = ContinuousClock.now + timeout
         Task { @MainActor in
-            while !groups.isEmpty && ContinuousClock.now < deadline {
+            while !silent && ContinuousClock.now < deadline {
                 try? await Task.sleep(for: .milliseconds(15))
                 prune()
             }
-            completion(groups.isEmpty)
+            completion(silent)
         }
     }
 }

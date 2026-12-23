@@ -678,3 +678,63 @@ def test_cancel_wakes_blocked_reader_even_when_close_slots_are_full():
     finally:
         blocker.set()
         client.close()
+
+
+def test_speaker_inherits_content_free_lock_until_exit(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    import sys
+
+    import file_locks
+    from charoite_voice.engine import build_tts_backend
+
+    if os.name != "posix":
+        pytest.skip("macOS speaker ownership uses POSIX file descriptors")
+    children = []
+    popen = subprocess.Popen
+
+    def speaker(_cmd, **options):
+        # Hold the actual inherited descriptor until the synthetic child sees EOF.
+        children.append(popen([sys.executable, "-c", "import sys; sys.stdin.buffer.read()"], **options))
+        return SimpleNamespace(stdin=None)
+
+    monkeypatch.setattr("charoite_voice.tts.subprocess.Popen", speaker)
+    backend = build_tts_backend(VoiceConfig(tts_backend="macos_say"), data_root=tmp_path)
+    backend.start_prepared("Проверка")
+    marker = tmp_path / "logs" / "voice-output.lock"
+    try:
+        assert marker.stat().st_size == 0 and marker.stat().st_mode & 0o777 == 0o600
+        with marker.open("rb") as check, pytest.raises(BlockingIOError):
+            file_locks.flock(check.fileno(), file_locks.LOCK_EX | file_locks.LOCK_NB)
+    finally:
+        children[0].stdin.close()
+        assert children[0].wait(timeout=5) == 0
+    with marker.open("rb") as check:
+        file_locks.flock(check.fileno(), file_locks.LOCK_EX | file_locks.LOCK_NB)
+        with pytest.raises(BlockingIOError):
+            backend.start_prepared("Стоп")
+        assert len(children) == 1
+
+
+@pytest.mark.parametrize("kind", ["symlink", "hardlink", "logs_link"])
+def test_speaker_lock_never_follows_links(tmp_path, monkeypatch, kind):
+    import os
+
+    if os.name != "posix":
+        pytest.skip("macOS speaker ownership uses POSIX file descriptors")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    original = outside / "marker"
+    original.write_text("unchanged", encoding="utf-8")
+    logs = tmp_path / "logs"
+    if kind == "logs_link":
+        logs.symlink_to(outside, target_is_directory=True)
+    else:
+        logs.mkdir()
+        path = logs / "voice-output.lock"
+        (path.symlink_to if kind == "symlink" else path.hardlink_to)(original)
+    monkeypatch.setattr("charoite_voice.tts.subprocess.Popen", lambda *a, **k: pytest.fail("unsafe launch"))
+    with pytest.raises(OSError):
+        MacOSSayBackend(data_root=tmp_path).start_prepared("Стоп")
+    assert original.read_text(encoding="utf-8") == "unchanged"
+    assert list(outside.iterdir()) == [original]

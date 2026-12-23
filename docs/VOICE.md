@@ -4,7 +4,7 @@
 
 Open local chat on your Mac and click **Voice**. Grant microphone access on first use. Wait for the recording indicator, ask one question and click **Send voice**. The app automatically sends the question after 30 seconds. The dictation button next to it still inserts text into your draft.
 
-**Cancel** discards an unsent recording or interrupts a reply. **Close** ends the voice process and clears the last exchange from the screen. Click **Voice** again to ask another question. The microphone is off during playback. Starting a meeting stops voice mode. It stays off until you start it again.
+**Cancel** discards an unsent recording or interrupts a reply. **Close** ends the voice process and clears the last exchange from the screen. Click **Voice** again to ask another question. The microphone is off during playback. Starting a meeting stops voice mode. It stays off until you start it again. During system speech the player holds an empty `logs/voice-output.lock` file. Even after an app restart, meeting capture waits for silence or asks you to try again.
 
 ## Requirements
 
@@ -23,7 +23,7 @@ voice:
   tts_voice: Milena
 ```
 
-Try asking “Что решили по релизу Альфа?” Charoite searches the graph and asks the model to choose up to two sources. You hear the source name and an excerpt. If there is no supporting evidence, Charoite says so. If the selection is invalid or the connection breaks, Charoite asks you to clarify the question. Source selection can be wrong. Check important decisions against the originals.
+Try asking “Что решили по релизу Альфа?” Charoite searches the graph and asks the model to choose up to two sources. You hear the source name and an excerpt. Charoite uses the dossier index for topic aliases and skips dossier summaries that could repeat an outdated decision. If there is no supporting evidence, Charoite says so. If the selection is invalid or the connection breaks, Charoite asks you to clarify the question. Source selection can be wrong. Check important decisions against the originals.
 
 Greetings go to the small model. Voice questions and replies stay out of chat history. The last exchange remains on screen. You can read the reply during playback and open matching notes using the links below it. Separately operated Ollama and speech services have their own retention and access settings. Cancel stops playback and closes the connection. A separate local server may finish an ongoing computation later. When running the worker from a terminal, an ongoing speech recognition call can also finish after cancellation.
 
