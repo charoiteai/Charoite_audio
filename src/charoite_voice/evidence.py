@@ -210,8 +210,68 @@ def _ru_stem(word: str) -> str:
     return w
 
 
-def _extract_query_terms(query: str) -> list[str]:
-    return [w for w in tokenize_words(query) if len(w) >= 3 and w not in _STOPWORDS]
+def _query_terms(tokens: list[str]) -> list[str]:
+    return [w for w in tokens if len(w) >= 3 and w not in _STOPWORDS]
+
+
+_HISTORY_PREFIXES = ("изначальн", "первоначальн", "прежн", "предыдущ", "исходн")
+_DATE_TERMS = frozenset({"срок", "сроки", "срока", "сроков", "дату", "дата", "даты", "дедлайн"})
+_DECISION_WORDS = frozenset({
+    "решили", "решение", "решения", "договорились", "дедлайн", "перенесли", "сравни", "хронология", "изменилось",
+})
+_SUBJECT_MARKERS = frozenset({"релиз", "выпуск", "запуск", "проект"})
+_NON_NAMES = _STOPWORDS | _DECISION_WORDS | _DATE_TERMS | {
+    "после", "раньше", "планировали", "планировался", "назначен", "состоится", "перенести",
+    "запрещён", "запрещен", "отменён", "отменен", "отложен", "почему", "сравнение",
+}
+
+
+def _name_stem(word: str) -> str:
+    # Short project names may be inflected too ("Бета", "Беты"). Match whole stems only.
+    if len(word) == 4 and word[-1] in "ауыяюеи":
+        return word[:-1]
+    return _ru_stem(word)
+
+
+def _named_subjects(tokens: list[str]) -> list[str]:
+    """Recognize up to two one-word names, including lower-case dictated pairs."""
+    names: list[str] = []
+    for i, word in enumerate(tokens[:-1]):
+        if _ru_stem(word) not in _SUBJECT_MARKERS:
+            continue
+        candidates = [tokens[i + 1]]
+        if i + 3 < len(tokens) and tokens[i + 2] == "и":
+            candidates.append(tokens[i + 3])
+        for name in candidates:
+            if (len(name) >= 3 and name not in _NON_NAMES and _ru_stem(name) not in _SUBJECT_MARKERS
+                    and not name.startswith(_HISTORY_PREFIXES) and name not in names):
+                names.append(name)
+                if len(names) == 2:
+                    return names
+    return names
+
+
+def _owner_topic(tokens: list[str]) -> list[str]:
+    """A separate responsibility question needs its own terms, never just 'кто'."""
+    for i, word in enumerate(tokens):
+        if word == "и" and tokens[i + 1:i + 4] == ["кто", "отвечает", "за"]:
+            topic = _query_terms(tokens[i + 4:])
+            if len(topic) >= 2 or _named_subjects(tokens[i + 4:]):
+                return topic[:4]
+    return []
+
+
+def _mentions_owner(text: str) -> bool:
+    return any(w.startswith(("ответственн", "отвеча", "исполнител", "поручен", "поручил")) for w in tokenize_words(text))
+
+
+def _timeline_topics(terms: list[str]) -> list[str]:
+    """Prefer words shared by the current and earlier decision."""
+    return [
+        word for word in terms
+        if word not in _DATE_TERMS and word not in {"планировали", "планировался", "раньше", "после"}
+        and not word.startswith((*_HISTORY_PREFIXES, "текущ", "новы", "новую"))
+    ]
 
 
 def _safe_source(graph_dir: pathlib.Path, rel_file: str) -> bool:
@@ -234,12 +294,14 @@ def _sentence_key(fragment: str) -> str:
     return clean_for_speech(body).replace("[", "").replace("]", "").casefold()
 
 
-def _distinct_excerpt(text: str, facts: list[str]) -> str:
+def _distinct_excerpt(text: str, facts: list[str], title: str) -> str:
     """Keep complete sentences, removing only entire matches with structured facts."""
     sequences = [tuple(map(_sentence_key, _split_verification_sentences(fact))) for fact in facts]
     kept: list[str] = []
     lines = text.strip().splitlines()
     for i, raw in enumerate(lines):
+        if facts and title and i == 0 and raw.startswith("# ") and _sentence_key(raw) == _sentence_key(title):
+            continue  # The source title is already read aloud.
         parts = _split_verification_sentences(sanitize_untrusted_text(raw))
         # FTS5 cuts at a token boundary. Either edge can omit a negation or qualifier.
         if i == 0 and raw.startswith("..."):
@@ -255,6 +317,9 @@ def _distinct_excerpt(text: str, facts: list[str]) -> str:
                     covered = max(covered, end)
             if index >= covered:
                 kept.append(part)
+    # A clipped final list item can leave just a section label. Keep all warnings.
+    while facts and kept and kept[-1] in {"## Решения", "## Открытые вопросы"}:
+        kept.pop()
     return " ".join(kept)
 
 
@@ -359,12 +424,35 @@ class ReadOnlyMemoryBridge:
 
         items: list[EvidenceItem] = []
         seen_keys: set[tuple[str, str]] = set()
-        terms = _extract_query_terms(text)
-        stems = list(dict.fromkeys(_ru_stem(t) for t in terms))
-        words = set(tokenize_words(text))
-        include_archive = intent is IntentKind.DEEP_ANALYSIS or bool(words & {"архив", "архиве", "хронология", "раньше", "история"})
+        tokens = tokenize_words(text)
+        terms = _query_terms(tokens)
+        words = set(tokens)
+        subjects = _named_subjects(tokens)
+        history = bool(words & {"архив", "архиве", "хронология", "раньше", "история"})
+        comparison = bool(words & {"сравни", "сравнение"})
+        past = history or any(w.startswith(_HISTORY_PREFIXES) for w in words)
+        timeline = bool(words & (_DATE_TERMS | {"когда"})) and (past or comparison)
+        timeline = timeline or bool(subjects and words & {"история", "хронология"})
+        include_archive = history or timeline or intent is IntentKind.DEEP_ANALYSIS
+        # A comparison across projects asks for their latest plans unless a past date was requested.
+        show_previous = past or (comparison and len(subjects) < 2)
+        decisions = timeline or bool(words & _DECISION_WORDS) or bool(subjects and words & _DATE_TERMS)
+        owner_topic = _owner_topic(tokens) if subjects else []
+        # Reserve the second search for the person responsible when that is the follow-up.
+        primary = subjects[:1] if owner_topic else subjects
+        search_terms = primary or (_timeline_topics(terms) if timeline else terms)
+        stemmer = _name_stem if primary else _ru_stem
+        search_stems = list(dict.fromkeys(stemmer(t) for t in search_terms))
+        subject_stems = {_name_stem(name) for name in subjects}
 
-        def _add(source_rel: str, title: str, kind: str, valid_from: str, status: str, snippet: str) -> None:
+        def _other_subject(snippet: str, focus: str = "") -> bool:
+            if not subjects:
+                return False
+            names = {_name_stem(name) for name in _named_subjects(tokenize_words(snippet))}
+            return bool(names - subject_stems) or bool(focus and names and focus not in names)
+
+        def _add(source_rel: str, title: str, kind: str, valid_from: str, status: str, snippet: str,
+                 *, focus: str = "", owner: bool = False) -> None:
             if len(items) >= self._max_items or not _safe_source(proj.graph, source_rel):
                 return
             sn = sanitize_untrusted_text(snippet)
@@ -376,8 +464,17 @@ class ReadOnlyMemoryBridge:
                 facts = [it.snippet for it in items
                          if it.source_rel == source_rel and it.status != "excerpt"]
                 if facts or sn.startswith("...") or sn.endswith("..."):
-                    sn = sanitize_untrusted_text(_distinct_excerpt(snippet, facts))
+                    sn = sanitize_untrusted_text(_distinct_excerpt(snippet, facts, title))
                     if not sn or "[filtered]" in sn.casefold():
+                        return
+                if _other_subject(sn, focus) or (owner and _other_subject(title, focus)):
+                    return
+                if owner and not _mentions_owner(sn):
+                    return
+                if decisions and focus and not facts and not owner:
+                    # FTS may match only the note heading and return unrelated introductory prose.
+                    body = " ".join(line for line in snippet.splitlines() if not line.lstrip().startswith("#"))
+                    if not any(_name_stem(w) == focus for w in tokenize_words(body)):
                         return
             key = (source_rel, sn.casefold())
             if key in seen_keys:
@@ -395,28 +492,54 @@ class ReadOnlyMemoryBridge:
                 )
             )
 
-        # Topic-filtered decisions & open loops (try stemmed query terms; never dump unrelated).
-        if words & {"решили", "решение", "решения", "договорились", "дедлайн", "перенесли", "сравни", "хронология", "изменилось"}:
-            topic_candidates = stems[:3] if stems else [""]
-            decs: list[dict] = []
-            for cand in topic_candidates:
-                decs = proj.decisions(
-                    topic=cand, include_archive=include_archive, exclude_derived=True, limit=min(3, self._max_items),
-                )
-                if decs:
-                    break
-            for row in decs:
+        def _add_decisions(rows: list[dict]) -> None:
+            for row in rows:
                 _add(
-                    row.get("rel", ""),
-                    pathlib.Path(row.get("rel", "")).stem,
-                    "archive" if row.get("in_archive") else "decision",
-                    row.get("valid_from", ""),
-                    row.get("status", "active"),
-                    row.get("text", ""),
+                    row["rel"], pathlib.Path(row["rel"]).stem,
+                    "archive" if row["in_archive"] else "decision",
+                    row["valid_from"], row["status"], row["text"],
                 )
 
+        # Match the subject before limiting results. A series of newer decisions
+        # about "Альфавит" must not push "Альфа" out of the timeline.
+        if decisions:
+            topic_candidates = search_stems[:3] if terms else [""]
+            parts = max(1, len(primary) + bool(owner_topic))
+            limit = min(3, max(1, self._max_items // parts))
+            for cand in topic_candidates:
+                def _matches(row: dict, stem: str = cand) -> bool:
+                    if not show_previous and row["status"] == "superseded":
+                        return False
+                    if _other_subject(row["text"], stem):
+                        return False
+                    topic_words = tokenize_words(row["text"] + " " + pathlib.Path(row["rel"]).stem)
+                    return any(_name_stem(w) == stem for w in topic_words)
+
+                decs = proj.decisions(
+                    topic=cand, include_archive=include_archive, exclude_derived=True,
+                    matches=_matches if subjects else None, include_earliest=timeline and show_previous,
+                    limit=limit, cancel_event=cancel_event,
+                )
+                _add_decisions(decs)
+                if decs and not subjects:
+                    break
+
+        if items and owner_topic and len(items) < self._max_items:
+            owner_stems = {_name_stem(t) for t in owner_topic}
+            owner_focus = _name_stem(subjects[-1])
+
+            def _matches_owner(row: dict) -> bool:
+                return (row["status"] == "active" and _mentions_owner(row["text"])
+                        and not _other_subject(row["rel"] + " " + row["text"], owner_focus)
+                        and owner_stems.issubset(_name_stem(w) for w in tokenize_words(row["text"])))
+
+            _add_decisions(proj.decisions(
+                topic=_name_stem(owner_topic[0]), include_archive=include_archive, exclude_derived=True,
+                matches=_matches_owner, limit=2, cancel_event=cancel_event,
+            ))
+
         if words & {"задача", "задачи", "задач", "поручение", "поручения", "блокер", "блокеры", "открытые", "вопросы"}:
-            topic_candidates = stems[:3] if stems else [""]
+            topic_candidates = list(dict.fromkeys(_ru_stem(t) for t in terms))[:3] or [""]
             loops: list[dict] = []
             for cand in topic_candidates:
                 loops = proj.open_loops(
@@ -444,48 +567,63 @@ class ReadOnlyMemoryBridge:
                 scope_note="поиск отменён",
                 graph_available=True,
             )
-        fts_queries = [" ".join(terms[:6])] if terms else [text]
-        for tok in list(dict.fromkeys([*terms[:4], *stems[:4]])):
+        fts_queries = [" ".join(search_terms[:6])] if search_terms else []
+        if not terms:
+            fts_queries.append(text)
+        for tok in dict.fromkeys([*search_terms[:4], *search_stems[:4]]):
             if tok and tok not in fts_queries:
                 fts_queries.append(tok)
         # Dossiers can provide aliases, never an answer. A stale summary may
         # paraphrase a rejected fact without retaining its primary fact ID.
         dossier_dir = self._graph_dir / self._schema.dossier_dir
         index = dossier_dir / dossier.INDEX_JSON
-        if not items and _safe_source(proj.graph, str(index.relative_to(self._graph_dir))):
+        if not items and len(subjects) <= 1 and _safe_source(proj.graph, str(index.relative_to(self._graph_dir))):
             try:
-                for hit in dossier.lookup(dossier_dir, text, limit=2):
-                    topic = " ".join(_extract_query_terms(str(hit.get("тема") or ""))[:4])
+                for hit in dossier.lookup(dossier_dir, subjects[0] if subjects else text, limit=2):
+                    topic = " ".join(_query_terms(tokenize_words(str(hit.get("тема") or "")))[:4])
                     if topic and topic not in fts_queries:
                         fts_queries.append(topic)
             except Exception as exc:  # noqa: BLE001 — optional alias index
                 scope_notes.append(f"индекс досье не прочитан ({type(exc).__name__})")
-        fts_rows: list[dict] = []
-        for fq in fts_queries:
-            if len(items) >= self._max_items:
-                break
+
+        def _search(queries: list[str], archive: bool, budget: int, focus: str, owner: bool) -> None:
+            start = len(items)
+            for fq in queries:
+                if len(items) >= self._max_items or (cancel_event is not None and cancel_event.is_set()):
+                    return
+                rows = proj.search_fts(fq, limit=self._max_items, include_archive=archive, require_current_primary=True)
+                for row in rows:
+                    _add(
+                        row["rel"], row.get("title", ""),
+                        "archive" if row.get("in_archive") else row.get("role", "note"),
+                        row.get("doc_date", ""), "excerpt", row.get("snippet", ""), focus=focus, owner=owner,
+                    )
+                    if len(items) - start >= budget:
+                        return
+                # A different project may fill every row for one phrasing of the owner question.
+                if rows and (not owner or len(items) > start):
+                    return
+
+        # Each named subject needs a search of its own, even if the first has hits.
+        if len(primary) > 1:
+            groups = [([name], _name_stem(name), False) for name in primary]
+        else:
+            groups = [(fts_queries, _name_stem(primary[0]) if primary else "", False)]
+        if owner_topic:
+            topic = " ".join(owner_topic)
+            queries = [f"{topic} отвечает", f"{topic} ответственный", topic]
+            groups.append((queries, _name_stem(subjects[-1]), True))
+        for archive in ([True] if include_archive else [False, True]):
+            budget = max(1, (self._max_items - len(items)) // len(groups))
+            for queries, focus, owner in groups:
+                if owner and not items:
+                    break  # Never supply an unrelated owner for an unknown primary project.
+                _search(queries, archive, budget, focus, owner)
             if cancel_event is not None and cancel_event.is_set():
                 return MemoryEvidence(query=text, verdict=EvidenceVerdict.EMPTY, items=(), scope_note="поиск отменён")
-            fts_rows = proj.search_fts(fq, limit=self._max_items, include_archive=include_archive, require_current_primary=True)
-            if fts_rows:
+            if items:
+                include_archive = archive
                 break
-        if not items and not fts_rows and not include_archive:
-            for fq in fts_queries:
-                if cancel_event is not None and cancel_event.is_set():
-                    return MemoryEvidence(query=text, verdict=EvidenceVerdict.EMPTY, items=(), scope_note="поиск отменён")
-                fts_rows = proj.search_fts(fq, limit=self._max_items, include_archive=True, require_current_primary=True)
-                if fts_rows:
-                    include_archive = True
-                    break
-        for row in fts_rows:
-            _add(
-                row.get("rel", ""),
-                row.get("title", ""),
-                "archive" if row.get("in_archive") else row.get("role", "note"),
-                row.get("doc_date", ""),
-                "excerpt",
-                row.get("snippet", ""),
-            )
 
         if not include_archive:
             scope_notes.append("поиск выполнен по активному графу без глубокого архива")
@@ -693,6 +831,8 @@ def _render_sources(evidence: MemoryEvidence, items: tuple[EvidenceItem, ...]) -
         if item.status in ("superseded", "disputed"):
             prefix += " (отменено более новым решением)" if item.status == "superseded" else " (спорный статус)"
         snippet = clean_for_speech(sanitize_untrusted_text(item.snippet))
+        if item.status == "superseded":
+            snippet = re.sub(r"^~~([^~]+)~~$", r"\1", snippet)
         if not snippet or _FILTERED_RE.search(snippet):
             snippet = "содержимое скрыто"
         chunks.append(f"{prefix}. {snippet.rstrip('.')}.")
