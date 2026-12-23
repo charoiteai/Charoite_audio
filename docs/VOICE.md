@@ -4,7 +4,7 @@
 
 Open local chat on your Mac and click **Voice**. Grant microphone access on first use. Wait for the recording indicator, ask one question and click **Send voice**. The app automatically sends the question after 30 seconds. The dictation button next to it still inserts text into your draft.
 
-**Cancel** discards an unsent recording or interrupts a reply. **Close** ends the voice process and clears the last exchange from the screen. Click **Voice** again to ask another question. The microphone is off during playback. Starting a meeting stops voice mode. It stays off until you start it again. During system speech the player holds an empty `logs/voice-output.lock` file. Even after an app restart, meeting capture waits for silence or asks you to try again.
+**Cancel** discards an unsent recording or interrupts a reply. **Close** ends the voice process and clears the last exchange from the screen. Click **Voice** again to ask another question. The microphone is off during playback. Starting a meeting stops voice mode. It stays off until you start it again. Both speech players hold a shared lock on the empty `logs/voice-output.lock` file. Meeting capture must obtain exclusive access before startup and keeps it through shutdown. After an app restart, an old reply cannot start playing during capture. If playback is still ending, the app waits briefly or asks you to try again.
 
 ## Requirements
 

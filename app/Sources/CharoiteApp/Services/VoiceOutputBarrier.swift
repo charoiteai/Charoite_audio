@@ -6,20 +6,25 @@ import Foundation
 /// Includes workers detached by Close while their in-band stop is still pending.
 @MainActor
 final class VoiceOutputBarrier {
-    static let shared = VoiceOutputBarrier(outputIsQuiet: { speechIsQuiet(root: AppSettings.charoiteRoot) })
+    static let shared = VoiceOutputBarrier(reserve: { recordingLock(root: AppSettings.charoiteRoot) })
 
-    /// The speaker inherits a shared lock across exec. This also covers an
-    /// orphaned speaker after a crash and a newly launched instance of the app.
-    static func speechIsQuiet(root: URL) -> Bool {
+    /// Keep the exclusive descriptor until recording teardown, including daemon
+    /// startup. A worker orphaned during synthesis cannot start playback later.
+    static func recordingLock(root: URL) -> FileHandle? {
         let flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
-        let logs = Darwin.open(root.appendingPathComponent("logs").path, flags | O_DIRECTORY)
-        guard logs >= 0 else { return errno == ENOENT }
+        let path = root.appendingPathComponent("logs").path
+        guard Darwin.mkdir(path, 0o700) == 0 || errno == EEXIST else { return nil }
+        let logs = Darwin.open(path, flags | O_DIRECTORY)
+        guard logs >= 0 else { return nil }
         defer { Darwin.close(logs) }
-        let fd = Darwin.openat(logs, "voice-output.lock", flags | O_EXLOCK)
-        guard fd >= 0 else { return errno == ENOENT }
-        defer { Darwin.close(fd) }
+        let fd = Darwin.openat(logs, "voice-output.lock", flags | O_EXLOCK | O_CREAT, 0o600)
+        guard fd >= 0 else { return nil }
         var info = stat()
-        return fstat(fd, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG && info.st_nlink == 1
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_nlink == 1 else {
+            Darwin.close(fd)
+            return nil
+        }
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     }
 
     private final class Group {
@@ -32,16 +37,16 @@ final class VoiceOutputBarrier {
     }
 
     private var groups: [pid_t: Group] = [:]
-    private let outputIsQuiet: () -> Bool
+    private let reserve: () -> FileHandle?
     private let groupOf: (pid_t) -> pid_t
     private let signalGroup: (pid_t) -> Bool
 
     init(
-        outputIsQuiet: @escaping () -> Bool,
+        reserve: @escaping () -> FileHandle?,
         groupOf: @escaping (pid_t) -> pid_t = { getpgid($0) },
         signalGroup: @escaping (pid_t) -> Bool = { Darwin.kill(-$0, SIGKILL) == 0 }
     ) {
-        self.outputIsQuiet = outputIsQuiet
+        self.reserve = reserve
         self.groupOf = groupOf
         self.signalGroup = signalGroup
     }
@@ -60,7 +65,7 @@ final class VoiceOutputBarrier {
         groups = groups.filter { $0.value.leaderRunning() }
     }
 
-    private var silent: Bool { groups.isEmpty && outputIsQuiet() }
+    private func claim() -> FileHandle? { groups.isEmpty ? reserve() : nil }
 
     func interrupt(_ pid: pid_t) {
         guard let group = groups[pid], !group.interrupted, group.leaderRunning(),
@@ -85,19 +90,26 @@ final class VoiceOutputBarrier {
     }
 
     /// The normal path with no voice session needs no dispatch or delay.
-    func whenSilent(timeout: Duration = .seconds(2.5), _ completion: @escaping @MainActor (Bool) -> Void) {
+    func reserveRecording(
+        timeout: Duration = .seconds(2.5),
+        _ completion: @escaping @MainActor (FileHandle?) -> Void
+    ) {
         interruptAll()
-        if silent {
-            completion(true)
+        if let lock = claim() {
+            completion(lock)
             return
         }
         let deadline = ContinuousClock.now + timeout
         Task { @MainActor in
-            while !silent && ContinuousClock.now < deadline {
+            while ContinuousClock.now < deadline {
                 try? await Task.sleep(for: .milliseconds(15))
                 prune()
+                if let lock = claim() {
+                    completion(lock)
+                    return
+                }
             }
-            completion(silent)
+            completion(nil)
         }
     }
 }

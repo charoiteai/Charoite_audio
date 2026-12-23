@@ -314,7 +314,7 @@ final class VoiceModeTests: XCTestCase {
         var running = true
         var signalTargets: [pid_t] = []
         let barrier = VoiceOutputBarrier(
-            outputIsQuiet: { true }, groupOf: { $0 },
+            reserve: { FileHandle.nullDevice }, groupOf: { $0 },
             signalGroup: { signalTargets.append($0); return true }
         )
         let pid: pid_t = 400001
@@ -323,7 +323,7 @@ final class VoiceModeTests: XCTestCase {
         running = false
         barrier.interrupt(pid)
         var silent = false
-        barrier.whenSilent { silent = $0 }
+        barrier.reserveRecording { silent = $0 != nil }
         XCTAssertTrue(silent, "a recycled PID does not block a meeting")
         try barrier.register(pid: pid) { true }
         try await Task.sleep(for: .milliseconds(100))
@@ -336,7 +336,7 @@ final class VoiceModeTests: XCTestCase {
     func testShutdownEscalatesAfterGraceWhileOwnedLeaderIsAlive() async throws {
         var targets: [pid_t] = []
         let barrier = VoiceOutputBarrier(
-            outputIsQuiet: { true }, groupOf: { $0 },
+            reserve: { FileHandle.nullDevice }, groupOf: { $0 },
             signalGroup: { targets.append($0); return true }
         )
         try barrier.register(pid: 400002) { true }
@@ -351,7 +351,7 @@ final class VoiceModeTests: XCTestCase {
         var leaders = alive
         var interrupted: Set<pid_t> = []
         let barrier = VoiceOutputBarrier(
-            outputIsQuiet: { alive.isEmpty },
+            reserve: { alive.isEmpty ? FileHandle.nullDevice : nil },
             groupOf: { leaders.contains($0) || $0 == getpgrp() ? $0 : -1 },
             signalGroup: { interrupted.insert($0); return true }
         )
@@ -363,7 +363,7 @@ final class VoiceModeTests: XCTestCase {
         }
         leaders.remove(400002)
         var result: Bool?
-        barrier.whenSilent(timeout: .milliseconds(750)) { result = $0 }
+        barrier.reserveRecording(timeout: .milliseconds(750)) { result = $0 != nil }
         XCTAssertNil(result)
         XCTAssertEqual(interrupted, [400001], "never target a group with no live leader")
         leaders.remove(400001)
@@ -371,14 +371,14 @@ final class VoiceModeTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(40))
         XCTAssertNil(result, "a previous speech child still owns its group")
         let timedOut: Bool = await withCheckedContinuation { done in
-            barrier.whenSilent(timeout: .zero) { done.resume(returning: $0) }
+            barrier.reserveRecording(timeout: .zero) { done.resume(returning: $0 != nil) }
         }
         XCTAssertFalse(timedOut)
         alive.removeAll()
         try await Task.sleep(for: .milliseconds(75))
         XCTAssertEqual(result, true)
         result = nil
-        barrier.whenSilent { result = $0 }
+        barrier.reserveRecording { result = $0 != nil }
         XCTAssertEqual(result, true, "no delay when voice is inactive")
     }
 
@@ -388,22 +388,44 @@ final class VoiceModeTests: XCTestCase {
         try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let lock = logs.appendingPathComponent("voice-output.lock")
-        let quiet = { VoiceOutputBarrier.speechIsQuiet(root: root) }
-        XCTAssertTrue(quiet())
+        let reserve = { VoiceOutputBarrier.recordingLock(root: root) }
+        try XCTUnwrap(reserve()).close()
         let child = Darwin.open(lock.path, O_RDONLY | O_CREAT | O_SHLOCK | O_NONBLOCK, 0o600)
         guard child >= 0 else { return XCTFail("cannot lock temporary speech fixture") }
-        XCTAssertFalse(quiet())
-        let fresh = VoiceOutputBarrier(outputIsQuiet: quiet)
-        var released: Bool?
-        fresh.whenSilent(timeout: .seconds(1)) { released = $0 }
-        XCTAssertNil(released, "no PID is needed to detect active playback")
+        XCTAssertNil(reserve())
+        let fresh = VoiceOutputBarrier(reserve: reserve)
+        var held: FileHandle?
+        fresh.reserveRecording(timeout: .seconds(1)) { held = $0 }
+        XCTAssertNil(held, "no PID is needed to detect active playback")
         Darwin.close(child)
         try await Task.sleep(for: .milliseconds(100))
-        XCTAssertEqual(released, true)
-        XCTAssertTrue(quiet())
+        try XCTUnwrap(held).close()
+        try XCTUnwrap(reserve()).close()
         try FileManager.default.removeItem(at: lock)
         try FileManager.default.createSymbolicLink(at: lock, withDestinationURL: root)
-        XCTAssertFalse(quiet())
+        XCTAssertNil(reserve())
+    }
+
+    func testMeetingReservationPreventsLatePlaybackUntilFinalTeardown() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fresh = VoiceOutputBarrier(reserve: { VoiceOutputBarrier.recordingLock(root: root) })
+        var held: FileHandle?
+        fresh.reserveRecording { held = $0 }
+        let owner = try XCTUnwrap(held)
+        let path = root.appendingPathComponent("logs/voice-output.lock").path
+        let speaker = { Darwin.open(path, O_RDONLY | O_SHLOCK | O_NONBLOCK) }
+        let childDuringRecording = speaker()
+        let error = errno
+        if childDuringRecording >= 0 { Darwin.close(childDuringRecording) }
+        XCTAssertEqual(childDuringRecording, -1, "a reply prepared before the crash cannot play during a recording")
+        XCTAssertEqual(error, EWOULDBLOCK)
+        XCTAssertNil(VoiceOutputBarrier.recordingLock(root: root))
+        try owner.close()
+        let child = speaker()
+        guard child >= 0 else { return XCTFail("recording did not release its lock") }
+        Darwin.close(child)
     }
 
     func testMeetingWaitsForTerminationOfStuckWorkerAndItsAudioChild() async throws {
@@ -419,12 +441,12 @@ final class VoiceModeTests: XCTestCase {
         let pid = worker.processIdentifier
         let childLine = pipe.fileHandleForReading.availableData
         let child = try XCTUnwrap(pid_t(String(decoding: childLine, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)))
-        let barrier = VoiceOutputBarrier(outputIsQuiet: { true })
+        let barrier = VoiceOutputBarrier(reserve: { FileHandle.nullDevice })
         try barrier.register(pid: pid) { worker.isRunning }
         XCTAssertEqual(getpgid(child), pid)
         barrier.interrupt(pid)
         let silent: Bool = await withCheckedContinuation { done in
-            barrier.whenSilent(timeout: .seconds(2)) { done.resume(returning: $0) }
+            barrier.reserveRecording(timeout: .seconds(2)) { done.resume(returning: $0 != nil) }
         }
         XCTAssertTrue(silent)
         XCTAssertFalse(worker.isRunning)

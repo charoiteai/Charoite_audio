@@ -291,7 +291,13 @@ final class SuflerService: ObservableObject {
         }
     }
 
+    private var voiceRecordingLock: FileHandle?
+
     func publishLifecycle() {
+        if lifecycleGate.state == .idle {
+            try? voiceRecordingLock?.close()
+            voiceRecordingLock = nil
+        }
         lifecycle = lifecycleGate.state
         isRunning = lifecycle == .recording
         flushLines()   // смена фазы не ждёт 250-мс коалессер: хвост ленты
@@ -329,15 +335,9 @@ final class SuflerService: ObservableObject {
                 self.beginFailedStartCleanup(token: token)
                 return
             }
-            VoiceOutputBarrier.shared.whenSilent { [weak self] silent in
-                guard let self, self.lifecycleGate.owns(token, in: .starting) else { return }
-                guard silent else {
-                    self.fail(L.t("Озвучка ещё завершается. Повторите запуск записи",
-                                  "Speech is still stopping. Try starting the recording again",
-                                  "语音播放正在停止，请重试开始录音"))
-                    self.beginFailedStartCleanup(token: token)
-                    return
-                }
+            VoiceOutputBarrier.shared.reserveRecording { [weak self] lock in
+                guard let self, let lock = self.acceptVoiceReservation(lock, token: token) else { return }
+                self.voiceRecordingLock = lock
                 self.continueStart(token: token, preserveUI: preserveUI)
             }
         }

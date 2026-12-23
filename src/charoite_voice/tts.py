@@ -23,7 +23,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from typing import Any, Protocol
 
 import requests
@@ -169,7 +169,7 @@ class _MacOSSayHandle:
 
 @contextmanager
 def _speech_lock(root: pathlib.Path | None) -> Iterator[tuple[int, ...]]:
-    """Let say itself keep a shared, content-free lock across worker or app exit."""
+    """Exclude meeting capture through PCM drain or the last inherited say descriptor."""
     if root is None or os.name != "posix":
         yield ()
         return
@@ -254,7 +254,9 @@ class MacOSSayBackend:
 class _PCMPlaybackHandle:
     """PCM audio playback handle backed by ``sounddevice`` with immediate abort."""
 
-    def __init__(self, pcm_bytes: bytes, samplerate: int, *, started_ts: float) -> None:
+    def __init__(
+        self, pcm_bytes: bytes, samplerate: int, *, started_ts: float, data_root: pathlib.Path | None = None,
+    ) -> None:
         import numpy as np
         import sounddevice as sd
 
@@ -285,18 +287,23 @@ class _PCMPlaybackHandle:
                 if self._pos >= len(self._samples):
                     raise sd.CallbackStop()
 
-        self._stream = sd.OutputStream(
-            samplerate=samplerate,
-            channels=1,
-            dtype="float32",
-            callback=_cb,
-            finished_callback=self._done.set,
-        )
-        try:
-            self._stream.start()
-        except Exception:
-            self._stream.close()
-            raise
+        # No playback device is opened unless we can exclude meeting capture.
+        # Keep the shared lock through device drain, cancellation and teardown.
+        with ExitStack() as lease:
+            lease.enter_context(_speech_lock(data_root))
+            self._stream = sd.OutputStream(
+                samplerate=samplerate,
+                channels=1,
+                dtype="float32",
+                callback=_cb,
+                finished_callback=self._done.set,
+            )
+            try:
+                self._stream.start()
+            except Exception:
+                self._stream.close()
+                raise
+            self._lease = lease.pop_all()
 
     @property
     def started_ts(self) -> float:
@@ -332,6 +339,8 @@ class _PCMPlaybackHandle:
             stream.close()
         except Exception:  # noqa: BLE001 — audio device cleanup
             pass
+        finally:
+            self._lease.close()
 
 
 class LocalHttpTTSBackend:
@@ -352,7 +361,9 @@ class LocalHttpTTSBackend:
         samplerate: int = 24000,
         timeout_s: float = 20.0,
         session: requests.Session | None = None,
+        data_root: pathlib.Path | None = None,
     ) -> None:
+        self.data_root = data_root
         self.base_url = validate_loopback_url(base_url, field_name="voice.tts_url")
         if not isinstance(model, str) or not model.strip() or "\x00" in model:
             raise ValueError(f"invalid local TTS model: {model!r}")
@@ -429,7 +440,7 @@ class LocalHttpTTSBackend:
 
     def start_prepared(self, prepared: bytes, *, ducked: bool = False) -> PlaybackHandle:
         t0 = time.monotonic()
-        handle = _PCMPlaybackHandle(prepared, self.samplerate, started_ts=t0)
+        handle = _PCMPlaybackHandle(prepared, self.samplerate, started_ts=t0, data_root=self.data_root)
         if ducked:
             handle.set_ducked(True)
         return handle

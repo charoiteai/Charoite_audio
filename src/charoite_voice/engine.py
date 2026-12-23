@@ -247,6 +247,7 @@ def build_tts_backend(cfg: VoiceConfig, *, data_root: pathlib.Path | None = None
     if cfg.tts_backend == "local_http":
         return LocalHttpTTSBackend(
             base_url=cfg.tts_url,
+            data_root=data_root,
             model=cfg.tts_model,
             voice=cfg.tts_voice,
         )
