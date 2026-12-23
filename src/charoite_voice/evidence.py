@@ -228,22 +228,27 @@ def _safe_source(graph_dir: pathlib.Path, rel_file: str) -> bool:
         return False
 
 
-def _comparison_text(text: str) -> str:
-    """Ignore FTS5 highlights and Markdown only when comparing snippets."""
-    return clean_for_speech(text).replace("[", "").replace("]", "").casefold()
+def _sentence_key(fragment: str) -> str:
+    """Ignore Markdown list syntax and FTS5 highlights only for comparison."""
+    body = re.sub(r"^[-+*]\s+(?:\[[ xX]\]\s+)?", "", fragment)
+    return clean_for_speech(body).replace("[", "").replace("]", "").casefold()
 
 
-def _distinct_excerpt(text: str, facts: set[str]) -> str:
-    """Drop only matching lines or complete sentences, keeping adjacent warnings."""
-    def repeated(fragment: str) -> bool:
-        body = re.sub(r"^[-+*]\s+(?:\[[ xX]\]\s+)?", "", fragment)
-        return _comparison_text(body) in facts
-
+def _distinct_excerpt(text: str, facts: list[str]) -> str:
+    """Remove complete facts, preserving adjacent warnings and partial matches."""
+    sequences = [tuple(map(_sentence_key, _split_verification_sentences(fact))) for fact in facts]
     kept: list[str] = []
     for raw in text.splitlines():
-        line = sanitize_untrusted_text(raw)
-        if not repeated(line):
-            kept.extend(part for part in _split_verification_sentences(line) if not repeated(part))
+        parts = _split_verification_sentences(sanitize_untrusted_text(raw))
+        keys = tuple(map(_sentence_key, parts))
+        covered = 0
+        for index, part in enumerate(parts):
+            for seq in sequences:
+                end = index + len(seq)
+                if keys[index:end] == seq:
+                    covered = max(covered, end)
+            if index >= covered:
+                kept.append(part)
     return " ".join(kept)
 
 
@@ -362,8 +367,8 @@ class ReadOnlyMemoryBridge:
             # Filter the original excerpt before comparing its component lines.
             # A matched decision must not swallow a different fact from the same note.
             if status == "excerpt":
-                facts = {_comparison_text(it.snippet) for it in items
-                         if it.source_rel == source_rel and it.status != "excerpt"}
+                facts = [it.snippet for it in items
+                         if it.source_rel == source_rel and it.status != "excerpt"]
                 if facts:
                     sn = sanitize_untrusted_text(_distinct_excerpt(snippet, facts))
                     if not sn or "[filtered]" in sn.casefold():
