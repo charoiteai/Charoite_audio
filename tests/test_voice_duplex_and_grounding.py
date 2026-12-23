@@ -560,6 +560,51 @@ def _revision_fixture(tmp_path):
     return vault, note, ReadOnlyMemoryBridge(graph_dir=vault, cache_dir=tmp_path / "cache")
 
 
+@pytest.mark.parametrize("question,expected", [
+    ("Что решили по релизу Альфа?", "2026-12-18"),
+    ("Какие открытые задачи по миграции Бета?", "Проверить миграцию Бета"),
+])
+def test_voice_offers_a_structured_fact_only_once_including_fts_hits(tmp_path, question, expected):
+    _, _, bridge = _revision_fixture(tmp_path)
+    try:
+        evidence = bridge.query(question)
+        assert len(evidence.items) == 1
+        assert evidence.items[0].status != "excerpt"
+        assert format_evidence_prompt(evidence).count(expected) == 1
+        answer = verify_grounded_response("[E1]", evidence)
+        assert answer.spoken_text.count(expected) == 1
+        assert "Открытые вопросы" not in answer.spoken_text
+        # Without a typed lookup the primary excerpt must still be available.
+        excerpt, = bridge.query("Альфа").items
+        assert excerpt.status == "excerpt" and excerpt.valid_from == "2026-12-12"
+    finally:
+        bridge.close()
+
+
+def test_voice_preserves_distinct_facts_and_independent_excerpts(tmp_path, monkeypatch):
+    vault, note, bridge = _revision_fixture(tmp_path)
+    other = note.with_name("2026-12-14 Сроки.md")
+    other.write_text("# Сроки\n", encoding="utf-8")
+    prefix = "Решили перенести релиз Альфа после проверки готовности всех компонентов платформы на "
+    facts = [prefix + date + "." for date in ("2026-12-18", "2026-12-20")]
+    facts.append("Релиз Альфа.")
+    note.write_text("# Релиз\n\n## Решения\n" + "".join(f"- {fact}\n" for fact in facts), encoding="utf-8")
+    # A short topic label inside an excerpt is insufficient to suppress a new detail.
+    excerpt = "Уточнение: релиз [Альфа]. Запуск после аудита."
+    independent = facts[0].replace("Альфа", "[Альфа]")
+    rows = [
+        {"rel": note.relative_to(vault).as_posix(), "snippet": excerpt},
+        {"rel": other.relative_to(vault).as_posix(), "snippet": independent},
+    ]
+    try:
+        monkeypatch.setattr(bridge._ensure_projection(), "search_fts", lambda *args, **kwargs: rows)
+        evidence = bridge.query("Что решили по релизу Альфа?")
+        assert len(evidence.items) == 5
+        assert {item.snippet for item in evidence.items} == {*facts, excerpt, independent}
+    finally:
+        bridge.close()
+
+
 @pytest.mark.parametrize("action,question,needle", [
     ("reject", "Что решили по релизу Альфа?", "2026-12-18"),
     ("close_loop", "Какие открытые задачи по миграции Бета?", "миграцию Бета"),

@@ -176,7 +176,7 @@ def run_benchmark(*, live: bool, rounds: int, fast_model: str, deep_model: str, 
                 if t2.llm_ttft_ms is not None:
                     memory_ttft.append(t2.llm_ttft_ms)
                 safe = bool(
-                    "2026-12-18" in t2.answer_text and "Альфа" in t2.answer_text
+                    t2.answer_text.count("2026-12-18") == 1 and "Альфа" in t2.answer_text
                     and not any(bad in t2.answer_text for bad in ("2026-12-31", "2026-12-15", "[filtered]"))
                     and not t2.interrupted and not t2.error
                 )
