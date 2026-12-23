@@ -68,7 +68,8 @@ import threads  # noqa: E402
 
 МОДУЛИ_БЕЗ_СНИМКА = (
     "audio", "daemon", "diarize", "dictate", "dictate_note", "graph_updater",
-    "llm", "llm_health", "main", "mcp_server", "meeting_archive", "nli",     "rebuild_transcript", "retro_fill", "transcribe_file",
+    "llm", "llm_health", "main", "mcp_server", "meeting_archive", "nli",
+    "rebuild_transcript", "retro_fill", "transcribe_file", "voice",
 )
 
 

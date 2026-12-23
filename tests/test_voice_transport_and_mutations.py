@@ -1,0 +1,635 @@
+"""Deterministic transport, non-blocking cancel, command-safety, and mutation tests for Charoite Voice."""
+from __future__ import annotations
+
+import json
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+import requests
+
+import charoite_voice.llm_client as llm_client_mod
+from charoite_voice.config import VoiceConfig
+from charoite_voice.llm_client import StreamMetrics, VoiceLLMClient, _ActiveGeneration
+from charoite_voice.tts import (
+    LocalHttpTTSBackend,
+    MacOSSayBackend,
+    NullTTSBackend,
+    SpeechOutput,
+    pronunciation,
+)
+
+
+def test_voice_reads_calendar_dates_but_preserves_invalid_dates_and_identifiers():
+    raw = "Источник «2024-02-29». Задача на 2026-12-18."
+    assert pronunciation(raw) == (
+        "Источник двадцать девятое февраля две тысячи двадцать четвёртого года. "
+        "Задача на восемнадцатое декабря две тысячи двадцать шестого года."
+    )
+    assert pronunciation("до 2023-01-03") == "до третьего января две тысячи двадцать третьего года"
+    assert pronunciation("к 2000-09-20") == "к двадцатому сентября двухтысячного года"
+    assert pronunciation("с 2030-10-31") == "с тридцать первого октября две тысячи тридцатого года"
+    tricky = "2025-02-29, 2026-13-10, item-2025-01-01, /2025-01-02/path, 2025-01-03T09:10"
+    assert pronunciation(tricky) == tricky
+
+
+class _FakeResp:
+    def __init__(
+        self,
+        status_code: int = 200,
+        *,
+        lines: list[bytes] | None = None,
+        content: bytes = b"",
+        text: str = "",
+        json_body: object = None,
+        invalid_json: bool = False,
+        on_line=None,
+    ):
+        self.status_code = status_code
+        self._lines = lines or []
+        self.content = content
+        self.text = text
+        self._json_body = json_body
+        self._invalid_json = invalid_json
+        self._on_line = on_line
+        self.closed = False
+        self.close_count = 0
+
+    def iter_lines(self):
+        for idx, line in enumerate(self._lines):
+            if self._on_line is not None:
+                self._on_line(idx)
+            yield line
+
+    def iter_content(self, chunk_size):
+        assert chunk_size == 16384
+        yield self.content
+
+    def json(self):
+        if self._invalid_json:
+            raise ValueError("bad json")
+        return self._json_body
+
+    def close(self) -> None:
+        self.closed = True
+        self.close_count += 1
+
+
+class _QueueSession:
+    def __init__(self, post_resps: list[_FakeResp], *, version_resps: list[_FakeResp] | None = None):
+        self._post_resps = list(post_resps)
+        self._version_resps = list(version_resps or [_FakeResp(200, json_body={"version": "0.40.21"})])
+        self.post_calls: list[dict] = []
+        self.get_calls: list[dict] = []
+
+    def get(self, url, **kwargs):
+        self.get_calls.append({"url": url, "kwargs": kwargs})
+        return self._version_resps.pop(0) if len(self._version_resps) > 1 else self._version_resps[0]
+
+    def post(self, url, **kwargs):
+        self.post_calls.append({"url": url, "kwargs": kwargs})
+        return self._post_resps.pop(0) if len(self._post_resps) > 1 else self._post_resps[0]
+
+
+# --- Ollama /api/version contract boundaries & caching ----------------------
+
+def test_ollama_version_exact_boundary_cache_hit_and_all_rejections():
+    # Exact minimum version 0.34.4 succeeds and caches across subsequent calls.
+    r1 = _FakeResp(200, lines=[json.dumps({"message": {"content": "раз"}, "done": True}).encode()])
+    r2 = _FakeResp(200, lines=[json.dumps({"message": {"content": "два"}, "done": True}).encode()])
+    ver_ok = _FakeResp(200, json_body={"version": "0.34.4"})
+    sess = _QueueSession([r1, r2], version_resps=[ver_ok])
+    cfg = VoiceConfig(enabled=True, llm_timeout_s=2.0, fast_num_predict=77, deep_num_predict=188)
+    client = VoiceLLMClient(cfg, session=sess)
+
+    assert "".join(client.stream_chat(tier="fast", messages=[], epoch=1)) == "раз"
+    assert ver_ok.closed is True
+    assert sess.get_calls[0]["kwargs"]["timeout"] == (2.0, 2.0)
+    assert sess.post_calls[0]["kwargs"]["timeout"] == (2.0, 2.0)
+    assert sess.post_calls[0]["kwargs"]["json"]["options"]["num_predict"] == 77
+
+    # Second call reuses verified base (no second GET) and still pins :local and deep num_predict.
+    assert "".join(
+        client.stream_chat(tier="deep", messages=[], epoch=2, think=True)
+    ) == "два"
+    assert len(sess.get_calls) == 1
+    assert sess.post_calls[1]["kwargs"]["json"]["model"] == f"{cfg.deep_model}:local"
+    assert sess.post_calls[1]["kwargs"]["json"]["think"] is True
+    assert sess.post_calls[1]["kwargs"]["json"]["options"]["num_predict"] == 188
+
+    # Explicit num_predict override wins over tier default; unknown tier raises ValueError.
+    r3 = _FakeResp(200, lines=[json.dumps({"message": {"content": "три"}, "done": True}).encode()])
+    sess._post_resps = [r3]
+    assert "".join(client.stream_chat(tier="fast", messages=[], epoch=3, num_predict=33)) == "три"
+    assert sess.post_calls[2]["kwargs"]["json"]["options"]["num_predict"] == 33
+    with pytest.raises(ValueError, match="unknown voice LLM tier"):
+        list(client.stream_chat(tier="invalid", messages=[], epoch=4))
+
+    # Rejections on /api/version: exact 300 redirect, 500 HTTP, invalid JSON, non-dict, error dict, prerelease.
+    cases = [
+        (_FakeResp(300), "redirect"),
+        (_FakeResp(400), "HTTP 400"),
+        (_FakeResp(500), "HTTP 500"),
+        (_FakeResp(200, invalid_json=True), "invalid /api/version JSON"),
+        (_FakeResp(200, json_body=["0.40.0"]), "unexpected /api/version"),
+        (_FakeResp(200, json_body={"error": "version endpoint disabled"}), "unexpected /api/version"),
+        (_FakeResp(200, json_body={"version": "0.34.3"}), "0.34.4"),
+        (_FakeResp(200, json_body={"version": "0.34.4-rc1"}), "0.34.4"),
+        (_FakeResp(200, json_body={"version": 12345}), "0.34.4"),
+    ]
+    for bad_ver, expected_msg in cases:
+        c = VoiceLLMClient(cfg, session=_QueueSession([_FakeResp(200)], version_resps=[bad_ver]))
+        with pytest.raises(RuntimeError, match=expected_msg):
+            list(c.stream_chat(tier="fast", messages=[], epoch=1))
+        assert bad_ver.closed is True
+
+
+# --- HTTP error boundaries, exact metrics, and total HTTP stream deadline ---
+
+def test_stream_chat_exact_300_redirect_503_preview_and_exact_metrics(monkeypatch):
+    cfg = VoiceConfig(enabled=True, llm_timeout_s=10.0)
+
+    # Exact lower redirect boundary 300 refused as redirect.
+    r300 = _FakeResp(300)
+    c300 = VoiceLLMClient(cfg, session=_QueueSession([r300]))
+    with pytest.raises(RuntimeError, match="redirect"):
+        list(c300.stream_chat(tier="fast", messages=[], epoch=1))
+    assert r300.closed is True
+
+    # No upstream error text in application diagnostics.
+    long_err = "runner busy " + ("q" * 240)
+    r503 = _FakeResp(503, text=long_err)
+    c503 = VoiceLLMClient(cfg, session=_QueueSession([r503]))
+    with pytest.raises(RuntimeError, match=r"503") as exc_info:
+        list(c503.stream_chat(tier="fast", messages=[], epoch=1))
+    assert "runner busy" not in str(exc_info.value)
+    assert r503.closed is True
+
+    # Deterministic monotonic clock checks fractional ttft_ms, total_ms, blank-line skip, and exact deadline boundary.
+    times = iter([100.0, 100.01, 100.01234, 100.01234, 110.0, 110.05678])
+    monkeypatch.setattr(llm_client_mod, "time", SimpleNamespace(monotonic=lambda: next(times)))
+    lines = [
+        b"",
+        json.dumps({"message": {"content": "АБ"}, "done": False}).encode(),
+        json.dumps({"message": {"content": "ВГД"}, "done": True}).encode(),
+    ]
+    r_ok = _FakeResp(200, lines=lines)
+    c_ok = VoiceLLMClient(cfg, session=_QueueSession([r_ok]))
+    m = StreamMetrics(model=cfg.fast_model, tier="fast", epoch=1)
+    assert "".join(c_ok.stream_chat(tier="fast", messages=[], epoch=1, metrics_out=m)) == "АБВГД"
+    assert m.ttft_ms == 12.34
+    assert m.total_ms == 10056.78
+    assert m.chars == 5
+    assert r_ok.closed is True
+    assert r_ok.close_count == 1
+
+
+def test_stream_chat_enforces_total_http_deadline_and_records_errors(monkeypatch):
+    cfg = VoiceConfig(enabled=True, llm_timeout_s=5.0)
+    # t0 = 10.0 -> deadline = 15.0; first line at 15.001 exceeds total stream lifetime!
+    times = iter([10.0, 15.001, 15.002])
+    monkeypatch.setattr(llm_client_mod, "time", SimpleNamespace(monotonic=lambda: next(times)))
+    r_slow = _FakeResp(200, lines=[json.dumps({"message": {"content": "поздно"}, "done": True}).encode()])
+    c_slow = VoiceLLMClient(cfg, session=_QueueSession([r_slow]))
+    m_to = StreamMetrics(model=cfg.fast_model, tier="fast", epoch=1)
+    with pytest.raises(TimeoutError, match="total stream timeout"):
+        list(c_slow.stream_chat(tier="fast", messages=[], epoch=1, metrics_out=m_to))
+    assert "TimeoutError" in m_to.error
+    assert r_slow.closed is True
+
+    # RequestException without cancel populates metrics_out.error and re-raises.
+    class _FailPostSess(_QueueSession):
+        def post(self, url, **kwargs):
+            _ = (url, kwargs)
+            raise requests.ConnectionError("refused")
+
+    monkeypatch.setattr(llm_client_mod, "time", SimpleNamespace(monotonic=lambda: 20.0))
+    c_err = VoiceLLMClient(cfg, session=_FailPostSess([]))
+    m_err = StreamMetrics(model=cfg.fast_model, tier="fast", epoch=1)
+    with pytest.raises(requests.ConnectionError):
+        list(c_err.stream_chat(tier="fast", messages=[], epoch=1, metrics_out=m_err))
+    assert m_err.error == "ConnectionError"
+
+
+# --- Mid-stream cancel, cancel during post(), cancel-error metrics, slot release ---
+
+def test_stream_chat_mid_stream_cancel_and_cancel_exception_metrics(monkeypatch):
+    cfg = VoiceConfig(enabled=True)
+    ev = threading.Event()
+
+    def _cancel_on_second(idx: int) -> None:
+        if idx == 1:
+            ev.set()
+
+    r_mid = _FakeResp(
+        200,
+        lines=[
+            json.dumps({"message": {"content": "первый"}, "done": False}).encode(),
+            json.dumps({"message": {"content": "второй-не-должен-выйти"}, "done": True}).encode(),
+        ],
+        on_line=_cancel_on_second,
+    )
+    client = VoiceLLMClient(cfg, session=_QueueSession([r_mid]))
+    m = StreamMetrics(model=cfg.fast_model, tier="fast", epoch=1)
+    chunks = list(client.stream_chat(tier="fast", messages=[], epoch=1, cancel_event=ev, metrics_out=m))
+    client.close()
+    assert chunks == ["первый"]
+    assert m.cancelled is True
+    assert m.error == ""
+    assert r_mid.closed is True
+
+    # OSError raised while cancel_event is set marks cancelled=True and suppresses exception.
+    ev2 = threading.Event()
+
+    class _RaiseOnCancelResp(_FakeResp):
+        def iter_lines(self):
+            ev2.set()
+            raise OSError("socket aborted")
+            yield b""
+
+    r_os = _RaiseOnCancelResp(200)
+    client2 = VoiceLLMClient(cfg, session=_QueueSession([r_os]))
+    m2 = StreamMetrics(model=cfg.fast_model, tier="fast", epoch=2)
+    assert list(client2.stream_chat(tier="fast", messages=[], epoch=2, cancel_event=ev2, metrics_out=m2)) == []
+    client2.close()
+    assert m2.cancelled is True
+    assert m2.error == ""
+    assert r_os.closed is True
+
+
+def test_cancel_during_in_flight_post_closes_once_and_emits_nothing():
+    cfg = VoiceConfig(enabled=True)
+    in_post = threading.Event()
+    release_post = threading.Event()
+    late_resp = _FakeResp(
+        200,
+        lines=[json.dumps({"message": {"content": "утечка"}, "done": True}).encode()],
+    )
+
+    class _SlowPostSess(_QueueSession):
+        def post(self, url, **kwargs):
+            _ = (url, kwargs)
+            in_post.set()
+            release_post.wait(timeout=2.0)
+            return late_resp
+
+    client = VoiceLLMClient(cfg, session=_SlowPostSess([]))
+    m = StreamMetrics(model=cfg.fast_model, tier="fast", epoch=1)
+    out: list[str] = []
+
+    def _run():
+        out.extend(client.stream_chat(tier="fast", messages=[], epoch=1, metrics_out=m))
+
+    th = threading.Thread(target=_run)
+    th.start()
+    assert in_post.wait(timeout=2.0)
+
+    # Cancel while post() has not yet attached a response.
+    client.cancel_tier("fast", wait_s=0.0)
+    release_post.set()
+    th.join(timeout=2.0)
+    client.close()
+
+    assert out == []
+    assert m.cancelled is True
+    assert late_resp.closed is True
+    assert late_resp.close_count == 1
+
+
+def test_non_blocking_cancel_all_eviction_and_bounded_close_threads():
+    cfg = VoiceConfig(enabled=True)
+    release_close = threading.Event()
+    close_started = threading.Event()
+
+    class _HungReadAndCloseResp:
+        def __init__(self):
+            self.status_code = 200
+            self.text = ""
+            self.closed = False
+            self.close_count = 0
+            self.read_started = threading.Event()
+            self._unblock_read = threading.Event()
+
+        def iter_lines(self):
+            self.read_started.set()
+            self._unblock_read.wait(timeout=5.0)
+            raise OSError("unblocked")
+            yield b""
+
+        def close(self) -> None:
+            close_started.set()
+            release_close.wait(timeout=5.0)
+            self.close_count += 1
+            self.closed = True
+            self._unblock_read.set()
+
+    resps = [_HungReadAndCloseResp() for _ in range(4)]
+    client = VoiceLLMClient(cfg, session=_QueueSession(resps), max_close_threads=2)
+    workers: list[threading.Thread] = []
+
+    try:
+        # Start fast and deep streams with hung reads and hung close().
+        t_fast = threading.Thread(target=lambda: list(client.stream_chat(tier="fast", messages=[], epoch=1)))
+        t_deep = threading.Thread(target=lambda: list(client.stream_chat(tier="deep", messages=[], epoch=1)))
+        t_fast.start()
+        t_deep.start()
+        workers.extend([t_fast, t_deep])
+        assert resps[0].read_started.wait(timeout=2.0)
+        assert resps[1].read_started.wait(timeout=2.0)
+
+        # cancel_all(wait_s=0.0) MUST return immediately even while close() is hung!
+        t0 = time.monotonic()
+        client.cancel_all(wait_s=0.0)
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        assert elapsed_ms < 80.0
+        assert close_started.wait(timeout=2.0)
+
+        # Close-thread cap (max_close_threads=2): 3rd schedule is refused while 2 close workers are hung!
+        assert client._schedule_close(_FakeResp(200)) is False
+
+        # Same-epoch eviction (epoch == prev.epoch) also evicts prev without blocking; stale epoch (<) is rejected.
+        r_same1 = _HungReadAndCloseResp()
+        r_same2 = _FakeResp(200, lines=[json.dumps({"message": {"content": "новый"}, "done": True}).encode()])
+        c2 = VoiceLLMClient(cfg, session=_QueueSession([r_same1, r_same2]), max_close_threads=2)
+        t_old = threading.Thread(target=lambda: list(c2.stream_chat(tier="deep", messages=[], epoch=5)))
+        t_old.start()
+        assert r_same1.read_started.wait(timeout=2.0)
+
+        m_stale = StreamMetrics(model=cfg.deep_model, tier="deep", epoch=4)
+        assert list(c2.stream_chat(tier="deep", messages=[], epoch=4, metrics_out=m_stale)) == []
+        assert m_stale.cancelled is True
+        assert c2.evicted_count == 0
+
+        t_ev0 = time.monotonic()
+        got = "".join(c2.stream_chat(tier="deep", messages=[], epoch=5))
+        assert (time.monotonic() - t_ev0) * 1000.0 < 120.0
+        assert got == "новый"
+        assert c2.evicted_count == 1
+        # Below cap, _schedule_close returns True and closes cleanly.
+        r_extra = _FakeResp(200)
+        assert c2._schedule_close(r_extra) is True
+    finally:
+        release_close.set()
+        for r in resps:
+            r._unblock_read.set()
+        client.close()
+        for w in workers:
+            w.join(timeout=2.0)
+        if "r_same1" in locals():
+            r_same1._unblock_read.set()
+            t_old.join(timeout=2.0)
+            c2.close()
+
+
+def test_release_slot_fractional_cancel_ms_and_active_generation_oneshot(monkeypatch):
+    cfg = VoiceConfig(enabled=True)
+    # Direct unit test of _ActiveGeneration one-shot close & exact fractional release ms.
+    ev = threading.Event()
+    gen = _ActiveGeneration(epoch=1, cancel_event=ev)
+    resp = _FakeResp(200)
+    assert gen.attach_response(resp) is False
+    monkeypatch.setattr(llm_client_mod, "time", SimpleNamespace(monotonic=lambda: 10.0))
+    assert gen.abort() is resp
+    assert gen.abort() is None
+    assert gen.take_unclosed_response() is None
+
+    monkeypatch.setattr(llm_client_mod, "time", SimpleNamespace(monotonic=lambda: 10.01567))
+    client = VoiceLLMClient(cfg, session=_QueueSession([]))
+    client._active["deep"] = gen
+    client._release_slot("deep", gen)
+    assert client.last_cancel_release_ms == 15.67
+    assert client.cancel_tier("deep") is None  # slot cleared cleanly
+
+    # Stale evicted gen finishing must NOT delete a newer active gen from _active[tier].
+    newer = _ActiveGeneration(epoch=2, cancel_event=threading.Event())
+    client._active["deep"] = newer
+    client._release_slot("deep", gen)
+    assert client._active.get("deep") is newer
+
+    # Normal take_unclosed_response is also one-shot.
+    gen2 = _ActiveGeneration(epoch=3, cancel_event=threading.Event())
+    r2 = _FakeResp(200)
+    assert gen2.attach_response(r2) is False
+    assert gen2.take_unclosed_response() is r2
+    assert gen2.take_unclosed_response() is None
+
+
+# --- Direct requests transport path (session=None) via conftest guard -------
+
+def test_sessionless_llm_and_tts_use_direct_requests_with_proxies_for(_сеть_закрыта):
+    seen_ver: list[dict] = []
+    seen_chat: list[dict] = []
+    seen_tts: list[dict] = []
+
+    def _ver_route(url, **kwargs):
+        seen_ver.append({"url": url, "kwargs": kwargs})
+        return _FakeResp(200, json_body={"version": "0.40.21"})
+
+    def _chat_route(url, **kwargs):
+        seen_chat.append({"url": url, "kwargs": kwargs})
+        return _FakeResp(200, lines=[json.dumps({"message": {"content": "ок"}, "done": True}).encode()])
+
+    def _tts_route(url, **kwargs):
+        seen_tts.append({"url": url, "kwargs": kwargs})
+        return _FakeResp(200, content=b"\x01\x02\x03\x04")
+
+    _сеть_закрыта[("GET", "http://127.0.0.1:11434/api/version")] = _ver_route
+    _сеть_закрыта[("POST", "http://127.0.0.1:11434/api/chat")] = _chat_route
+    _сеть_закрыта[("POST", "http://127.0.0.1:8880/v1/audio/speech")] = _tts_route
+
+    cfg = VoiceConfig(enabled=True, ollama_url="http://127.0.0.1:11434")
+    llm = VoiceLLMClient(cfg)  # session=None -> real requests.get / requests.post
+    assert "".join(llm.stream_chat(tier="fast", messages=[], epoch=1)) == "ок"
+    assert seen_ver[0]["kwargs"]["allow_redirects"] is False
+    assert seen_ver[0]["kwargs"]["proxies"] == {"http": None, "https": None, "all": None}
+    assert seen_chat[0]["kwargs"]["allow_redirects"] is False
+    assert seen_chat[0]["kwargs"]["proxies"] == {"http": None, "https": None, "all": None}
+    assert seen_chat[0]["kwargs"]["stream"] is True
+    assert seen_chat[0]["kwargs"]["timeout"] == (5.0, 45.0)
+
+    tts = LocalHttpTTSBackend(base_url="http://127.0.0.1:8880")  # session=None -> real requests.post
+    assert tts.synthesize_pcm("Тест") == b"\x01\x02\x03\x04"
+    assert seen_tts[0]["kwargs"]["allow_redirects"] is False
+    assert seen_tts[0]["kwargs"]["proxies"] == {"http": None, "https": None, "all": None}
+
+
+# --- TTS command safety and zero output after cancel ------------------------
+
+def test_tts_command_safety_and_no_output_after_cancel():
+    # MacOSSayBackend rejects flag injection, NUL/newline, and out-of-range rates.
+    for bad_voice in ("", "  ", "-f", "Milena\n-o", "Milena\x00", 123):
+        with pytest.raises(ValueError):
+            MacOSSayBackend(voice=bad_voice)  # type: ignore[arg-type]
+    for bad_rate in (True, 50, 700, "195"):
+        with pytest.raises(ValueError):
+            MacOSSayBackend(rate=bad_rate)  # type: ignore[arg-type]
+    for bad_aiff in ("-f", "/tmp/a\x00.aiff", "/tmp/a\n.aiff", 123):
+        with pytest.raises(ValueError):
+            MacOSSayBackend(output_aiff=bad_aiff)  # type: ignore[arg-type]
+
+    # Cancelled prepare returns None for both MacOSSayBackend and LocalHttpTTSBackend.
+    ev = threading.Event()
+    ev.set()
+    assert MacOSSayBackend().prepare("текст", cancel_event=ev) is None
+
+    sess = _QueueSession([_FakeResp(200, content=b"\x00\x01")])
+    tts = LocalHttpTTSBackend(base_url="http://127.0.0.1:8880", session=sess)
+    assert tts.prepare("текст", cancel_event=ev) is None
+    assert sess.post_calls == []
+
+    # LocalHttpTTSBackend rejects invalid model/voice/samplerate/timeout_s.
+    with pytest.raises(ValueError):
+        LocalHttpTTSBackend(base_url="http://127.0.0.1:8880", model="bad\x00")
+    with pytest.raises(ValueError):
+        LocalHttpTTSBackend(base_url="http://127.0.0.1:8880", voice="")
+    with pytest.raises(ValueError):
+        LocalHttpTTSBackend(base_url="http://127.0.0.1:8880", samplerate=0)
+    with pytest.raises(ValueError):
+        LocalHttpTTSBackend(base_url="http://127.0.0.1:8880", timeout_s=500.0)
+
+    # SpeechOutput refuses pre-cancelled speak() before calling backend.prepare().
+    called: list[str] = []
+    backend = NullTTSBackend(prepare_hook=called.append)
+    out = SpeechOutput(backend)
+    out.sync_epoch(1)
+    res = out.speak(1, "не должно звучать", cancel_event=ev)
+    assert res.spoken is False
+    assert res.interrupted is True
+    assert called == []
+    assert backend.spoken_texts == []
+
+
+def test_local_http_pcm_limits_cancellation_and_russian_profile():
+    model = "mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-bf16"
+    event = threading.Event()
+    for size in (0, 1, 122):
+        resp = _FakeResp(200, content=b"\0" * size)
+        client = LocalHttpTTSBackend(base_url="http://localhost", samplerate=1, session=_QueueSession([resp]))
+        with pytest.raises(ValueError):
+            client.synthesize_pcm("Один")
+        assert resp.closed
+    wav = _FakeResp(200, content=b"RIFFwav!")
+    valid = _FakeResp(200, content=b"\1\2" * 60)
+    session = _QueueSession([wav, valid])
+    client = LocalHttpTTSBackend(
+        base_url="http://localhost", model=model, voice="Vivian", samplerate=1, session=session,
+    )
+    with pytest.raises(ValueError):
+        client.synthesize_pcm("Два")
+    assert client.prepare("Три", cancel_event=event) == valid.content
+    assert session.post_calls[-1]["kwargs"]["json"]["lang_code"] == "russian"
+    assert session.post_calls[-1]["kwargs"]["json"]["temperature"] == 0.3
+    assert session.post_calls[-1]["kwargs"]["stream"] is True
+    assert valid.closed and wav.closed
+
+    class CancelResponse(_FakeResp):
+        def iter_content(self, chunk_size):
+            event.set()
+            yield b"\0\1"
+            raise AssertionError("must stop reading on cancellation")
+
+    response = CancelResponse()
+    client = LocalHttpTTSBackend(base_url="http://localhost", session=_QueueSession([response]))
+    assert client.prepare("Стоп", cancel_event=event) is None
+    assert response.closed
+
+
+def test_say_nonzero_is_not_success_and_resets_playback(monkeypatch):
+    from types import SimpleNamespace
+
+    proc = SimpleNamespace(stdin=None, wait=lambda timeout: 2)
+    monkeypatch.setattr("charoite_voice.tts.subprocess.Popen", lambda *a, **k: proc)
+    out = SpeechOutput(MacOSSayBackend())
+    out.sync_epoch(1)
+    with pytest.raises(RuntimeError, match="speech process"):
+        out.speak(1, "Привет")
+    assert not out.is_speaking
+
+
+def test_pcm_waits_for_device_to_drain_before_closing(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from charoite_voice.tts import _PCMPlaybackHandle
+
+    class Stop(Exception):
+        pass
+
+    seen = []
+
+    class Output:
+        def __init__(self, **kwargs):
+            self.callback = kwargs["callback"]
+            self.finished = kwargs["finished_callback"]
+            seen.append(self)
+
+        def start(self):
+            pass
+
+        def abort(self):
+            seen.append("abort")
+
+        def close(self):
+            seen.append("close")
+
+    monkeypatch.setitem(sys.modules, "sounddevice", SimpleNamespace(OutputStream=Output, CallbackStop=Stop))
+    handle = _PCMPlaybackHandle(b"\x00\x40", 24000, started_ts=0)
+    frame = np.zeros((4, 1), dtype=np.float32)
+    with pytest.raises(Stop):
+        seen[0].callback(frame, 4, None, None)
+    assert frame[:, 0].tolist() == [0.5, 0.0, 0.0, 0.0]
+    assert not handle.wait(timeout=0)
+    seen[0].finished()
+    assert handle.wait(timeout=0)
+    assert seen[1:] == ["abort", "close"]
+
+
+def test_bad_terminal_frames_never_look_complete():
+    for terminal in ({"done": "true"}, {"done": True, "done_reason": "length"}):
+        response = _FakeResp(200, lines=[json.dumps(terminal).encode()])
+        client = VoiceLLMClient(VoiceConfig(), session=_QueueSession([response]))
+        with pytest.raises(RuntimeError, match="truncated"):
+            list(client.stream_chat(tier="deep", messages=[], epoch=1))
+        assert response.closed
+
+
+def test_cancel_wakes_blocked_reader_even_when_close_slots_are_full():
+    cfg = VoiceConfig()
+    reading = threading.Event()
+    woke = threading.Event()
+    blocker = threading.Event()
+    in_close = threading.Event()
+
+    class Read(_FakeResp):
+        def iter_lines(self):
+            reading.set()
+            assert woke.wait(timeout=3)
+            yield b'{"done": true}'
+
+        def shutdown(self):
+            woke.set()
+
+    class Busy(_FakeResp):
+        def close(self):
+            in_close.set()
+            blocker.wait(timeout=3)
+
+    response = Read()
+    response.raw = response
+    client = VoiceLLMClient(cfg, session=_QueueSession([response]), max_close_threads=1)
+    worker = threading.Thread(target=lambda: list(client.stream_chat(tier="deep", messages=[], epoch=1)))
+    try:
+        assert client._schedule_close(Busy())
+        assert in_close.wait(timeout=1)
+        worker.start()
+        assert reading.wait(timeout=2)
+        client.cancel_all()
+        worker.join(timeout=1)
+        assert woke.is_set() and not worker.is_alive()
+        assert response.close_count == 1
+    finally:
+        blocker.set()
+        client.close()

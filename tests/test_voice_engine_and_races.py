@@ -1,11 +1,14 @@
 """Concurrency, TOCTOU, meeting preemption, cancel-storm, and NDJSON tests for Charoite Voice."""
 from __future__ import annotations
 
+import base64
 import io
 import json
 import pathlib
 import threading
 import time
+
+import pytest
 
 import charoite_schema
 from charoite_voice.config import VoiceConfig
@@ -367,6 +370,14 @@ def test_fail_closed_meeting_probe_detects_flock_and_raises_on_io_error(tmp_path
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
     assert fail_closed_meeting_probe(tmp_path) is False
 
+    with lock_file.open("r") as reader:
+        fcntl.flock(reader.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+        assert fail_closed_meeting_probe(tmp_path) is False
+    lock_file.unlink()
+    lock_file.symlink_to(logs / "missing")
+    with pytest.raises(OSError):
+        fail_closed_meeting_probe(tmp_path)
+
     # PermissionError / unreadable lock -> raises (so MeetingGuard fails closed!).
     monkeypatch.setattr("charoite_voice.engine.os.open", lambda *_a, **_k: (_ for _ in ()).throw(PermissionError("denied")))
     try:
@@ -416,6 +427,18 @@ def test_stream_error_never_speaks_truncated_llm_output(tmp_path: pathlib.Path):
 
 # --- NDJSON stdio protocol & full grounded turn with static ACK -------------
 
+class _EventOutput(io.StringIO):
+    def __init__(self):
+        super().__init__()
+        self.done = threading.Event()
+
+    def write(self, line):
+        written = super().write(line)
+        if json.loads(line)["type"] == "turn_done":
+            self.done.set()
+        return written
+
+
 def test_ndjson_stdio_loop_and_static_ack_before_deep_answer(tmp_path: pathlib.Path):
     vault = tmp_path / "vault"
     cache = tmp_path / "cache"
@@ -438,24 +461,29 @@ def test_ndjson_stdio_loop_and_static_ack_before_deep_answer(tmp_path: pathlib.P
             if tier == "fast":
                 yield "Привет, рад слышать!"
             else:
-                yield "По встрече Релиз от 12 декабря релиз перенесли на 18 декабря."
+                yield "[E1]"
 
     cfg = VoiceConfig(enabled=True, tts_backend="null")
     bridge = ReadOnlyMemoryBridge(graph_dir=vault, cache_dir=cache, schema=charoite_schema.CHAROITE)
     tts = NullTTSBackend()
     engine = VoiceEngine(cfg, memory_bridge=bridge, llm_client=_DeepStub(), tts_backend=tts, meeting_probe=lambda: False)
 
-    stdin = io.StringIO(
+    commands = io.StringIO(
         json.dumps({"cmd": "partial", "text": "что решили по"}) + "\n"
         + json.dumps({"cmd": "utterance", "text": "Что решили по релизу?"}) + "\n"
         + json.dumps([1, 2, 3]) + "\n"
         + json.dumps({"cmd": "barge_in", "duration_s": "nan-bad"}) + "\n"
         + json.dumps({"cmd": "status"}) + "\n"
         + "not-json\n"
-        + json.dumps({"cmd": "stop"}) + "\n"
     )
-    stdout = io.StringIO()
-    rc = engine.run_ndjson_stdio(stdin, stdout)
+    stdout = _EventOutput()
+
+    def messages():
+        yield from commands
+        assert stdout.done.wait(timeout=4)
+        yield '{"cmd":"stop"}\n'
+
+    rc = engine.run_ndjson_stdio(messages(), stdout)
     bridge.close()
 
     assert rc == 0
@@ -470,7 +498,255 @@ def test_ndjson_stdio_loop_and_static_ack_before_deep_answer(tmp_path: pathlib.P
     turn = next(e for e in lines if e["type"] == "turn_done")
     assert turn["ack_text"].startswith("Сейчас")
     assert turn["grounded"] is True
-    assert "18 декабря" in turn["answer_text"]
+    assert turn["selected_ids"] == ["E1"]
+    assert "2026-12-18" in turn["answer_text"]
     # Static ACK was spoken FIRST before the grounded answer!
     assert tts.spoken_texts[0] == turn["ack_text"]
-    assert "18 декабря" in " ".join(tts.spoken_texts[1:])
+    assert "восемнадцатое декабря две тысячи двадцать шестого года" in " ".join(tts.spoken_texts[1:])
+
+
+@pytest.mark.parametrize("eof", [False, True])
+def test_stop_aborts_in_flight_turn_before_join(eof):
+    client = _HangingLLMClient()
+    tts = NullTTSBackend()
+    engine = VoiceEngine(VoiceConfig(enabled=True), llm_client=client, tts_backend=tts, meeting_probe=lambda: False)
+    output = _EventOutput()
+    stop_times = []
+
+    def messages():
+        yield '{"cmd":"utterance","text":"Привет"}\n'
+        assert client.in_stream.wait(timeout=2)
+        stop_times.append(time.monotonic())
+        if not eof:
+            yield '{"cmd":"stop"}\n'
+
+    assert engine.run_ndjson_stdio(messages(), output) == 0
+    assert client.cancelled_ev.is_set()
+    assert time.monotonic() - stop_times[0] < 0.7
+    assert not output.done.is_set() and not tts.spoken_texts
+
+
+def _audio_cmd(pcm):
+    return json.dumps({"cmd": "audio", "pcm_s16le": base64.b64encode(pcm).decode()}) + "\n"
+
+
+def test_audio_latest_wins_and_does_not_leak_cancelled_recognition():
+    engine = VoiceEngine(VoiceConfig(enabled=True, tts_backend="null"), meeting_probe=lambda: False)
+    output = _EventOutput()
+    started = threading.Event()
+    release = threading.Event()
+    seen = []
+
+    def recognize(pcm):
+        seen.append(pcm)
+        if pcm == b"aa":
+            started.set()
+            assert release.wait(timeout=3)
+            return "private-cancelled"
+        return "Что решили?"
+
+    def messages():
+        yield _audio_cmd(b"aa")
+        assert started.wait(timeout=2)
+        yield '{"cmd":"cancel"}\n'
+        for _ in range(10):
+            yield _audio_cmd(b"bb")
+        yield _audio_cmd(b"cc")
+        yield '{"cmd":"status"}\n'
+        release.set()
+        assert output.done.wait(timeout=3)
+        yield '{"cmd":"stop"}\n'
+
+    assert engine.run_ndjson_stdio(messages(), output, transcribe=recognize) == 0
+    assert seen == [b"aa", b"cc"]
+    assert "private-cancelled" not in output.getvalue()
+    events = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert [event["type"] for event in events] == ["ready", "cancelled", "status", "turn_done"]
+    assert events[-1]["user_text"] == "Что решили?"
+    assert events[-1]["used_fallback"] is True
+
+
+def test_audio_discarded_across_meeting_even_after_resume():
+    meeting = threading.Event()
+    started = threading.Event()
+    release = threading.Event()
+    engine = VoiceEngine(VoiceConfig(enabled=True, tts_backend="null"), meeting_probe=meeting.is_set)
+    output = _EventOutput()
+    seen = []
+
+    def recognize(pcm):
+        seen.append(pcm)
+        started.set()
+        assert release.wait(timeout=3)
+        return "private-stale"
+
+    def messages():
+        yield _audio_cmd(b"aa")
+        assert started.wait(timeout=2)
+        yield _audio_cmd(b"bb")
+        meeting.set()
+        assert engine.meeting_guard.check_once()
+        yield _audio_cmd(b"cc")
+        yield '{"cmd":"partial","text":"private-live"}\n'
+        meeting.clear()
+        assert not engine.meeting_guard.check_once()
+        release.set()
+        yield '{"cmd":"utterance","text":"стоп"}\n'
+        assert output.done.wait(timeout=2)
+
+    engine.run_ndjson_stdio(messages(), output, transcribe=recognize)
+    assert seen == [b"aa"]
+    assert "private-" not in output.getvalue()
+    assert "meeting_paused" in output.getvalue()
+    assert "meeting_resumed" in output.getvalue()
+
+
+def test_audio_bad_frames_and_nonfinite_numbers_are_rejected():
+    engine = VoiceEngine(VoiceConfig(enabled=True, tts_backend="null"), meeting_probe=lambda: False)
+    messages = [
+        _audio_cmd(b""), _audio_cmd(b"a"), _audio_cmd(b"a" * 960002),
+        '{"cmd":"audio","pcm_s16le":"%%%"}', '{"cmd":"audio"}', '{"cmd":"utterance","text":5}',
+        '{"cmd":"barge_in","duration_s":"inf"}', '{"cmd":"barge_in","mic_rms":"NaN"}',
+    ]
+    output = _EventOutput()
+    seen = []
+    engine.run_ndjson_stdio(iter(messages), output, transcribe=seen.append)
+    assert not seen
+    events = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert sum(event["type"] == "error" for event in events) == len(messages)
+
+
+def test_local_transcriber_is_lazy_in_memory_and_normalizes_pcm(monkeypatch):
+    import numpy as np
+
+    import stt
+    import voice
+
+    seen = []
+
+    class Fake:
+        def __init__(self, _):
+            seen.append("init")
+
+        def transcribe(self, audio, rate):
+            assert rate == 16000 and audio.dtype == np.float32
+            assert audio.tolist() == [-1.0, 0.0, 0.5]
+            return "Привет"
+
+    monkeypatch.setattr(stt, "STT", Fake)
+    fn = voice._local_transcriber({"stt": {"backend": "gigaam"}})
+    assert not seen
+    for _ in range(2):
+        assert fn(b"\x00\x80\x00\x00\x00\x40") == "Привет"
+    assert seen == ["init"]
+    with pytest.raises(ValueError):
+        voice._local_transcriber({"stt": {"backend": "parakeet"}})(b"ab")
+
+
+def test_meeting_between_synthesis_and_playback_fences_output():
+    meeting = threading.Event()
+    tts = NullTTSBackend(prepare_hook=lambda _: meeting.set())
+    engine = VoiceEngine(VoiceConfig(), tts_backend=tts, meeting_probe=meeting.is_set)
+    try:
+        # The watchdog has not even started yet. Check again at the audio boundary.
+        result = engine.handle_utterance("Что решили?")
+        assert result.interrupted and result.paused_for_meeting
+        assert not tts.spoken_texts
+        assert not engine._history
+    finally:
+        engine.close()
+
+
+def test_missing_root_symlink_directory_and_nonregular_lock_fail_closed(tmp_path):
+    import os
+
+    with pytest.raises(OSError):
+        fail_closed_meeting_probe(tmp_path / "missing")
+    logs = tmp_path / "logs"
+    logs.symlink_to(tmp_path / "other", target_is_directory=True)
+    with pytest.raises(OSError):
+        fail_closed_meeting_probe(tmp_path)
+    logs.unlink()
+    logs.mkdir()
+    os.mkfifo(logs / "daemon.lock")
+    with pytest.raises(OSError, match="invalid meeting lock"):
+        fail_closed_meeting_probe(tmp_path)
+
+def test_tts_failure_keeps_text_reply_without_retrying_the_same_broken_device():
+    attempts = []
+
+    def fail(_):
+        attempts.append(1)
+        raise RuntimeError("private device information")
+
+    tts = NullTTSBackend(prepare_hook=fail)
+    engine = VoiceEngine(VoiceConfig(), tts_backend=tts, meeting_probe=lambda: False)
+    try:
+        result = engine.handle_utterance("Что решили?")
+        assert result.error == "tts_unavailable"
+        assert result.answer_text and "граф" in result.answer_text
+        assert not result.interrupted and result.eot_to_first_audio_ms is None
+        assert not tts.spoken_texts and attempts == [1]
+    finally:
+        engine.close()
+
+
+def test_ndjson_stt_error_does_not_disclose_transcriber_details():
+    received = threading.Event()
+
+    class ObservedOutput(io.StringIO):
+        def write(self, line):
+            count = super().write(line)
+            if json.loads(line)["type"] == "error":
+                received.set()
+            return count
+
+    def recognize(_):
+        raise FileNotFoundError("private example")
+
+    def messages():
+        yield '{"cmd":"audio","pcm_s16le":"AAA="}\n'
+        assert received.wait(2)
+        yield '{"cmd":"stop"}\n'
+
+    output = ObservedOutput()
+    engine = VoiceEngine(VoiceConfig(tts_backend="null"), meeting_probe=lambda: False)
+    assert engine.run_ndjson_stdio(messages(), output, transcribe=recognize) == 0
+    assert "stt_unavailable" in output.getvalue()
+    assert "private example" not in output.getvalue()
+
+
+def test_ndjson_limits_read_size_and_drains_oversized_message_before_next_command():
+    class BoundedStream(io.StringIO):
+        def readline(self, size=-1):
+            assert 0 < size <= 1_281_025
+            return super().readline(size)
+
+    engine = VoiceEngine(VoiceConfig(enabled=True, tts_backend="null"), meeting_probe=lambda: False)
+    bad = " " * 1_281_025 + '{"cmd":"stop"}\n'
+    # The tail of the first line must not end the session. The last line has no newline.
+    stream = BoundedStream(bad + '{"cmd":"status"}\n' + "a" * 1_500_000)
+    output = io.StringIO()
+    assert engine.run_ndjson_stdio(stream, output) == 0
+    events = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert [ev["error"] for ev in events if ev["type"] == "error"] == ["message_too_large"] * 2
+    assert sum(ev["type"] == "status" for ev in events) == 1
+
+
+def test_benchmark_counts_verified_model_selection_separately_from_safe_fallback(monkeypatch):
+    monkeypatch.syspath_prepend(str(pathlib.Path(__file__).resolve().parents[1] / "scripts"))
+    import voice_bench
+
+    args = dict(live=False, rounds=1, fast_model="fast", deep_model="deep", ollama_url="http://127.0.0.1:11434")
+    ok = voice_bench.run_benchmark(**args)
+    assert ok["grounded_model_turns"] == ok["grounded_turns_safe"] == "1/1"
+    assert ok["fallback_turns"] == ok["failed_rounds"] == 0
+    assert ok["adversarial_hallucinations_caught"] and ok["tts_backend"] == "simulated"
+
+    def hallucinate(self, *, tier, **kwargs):
+        yield "[E99]" if tier == "deep" else "Привет!"
+
+    monkeypatch.setattr(voice_bench._MockLLMClient, "stream_chat", hallucinate)
+    fallback = voice_bench.run_benchmark(**args)
+    assert fallback["grounded_model_turns"] == "0/1"
+    assert fallback["fallback_turns"] == 1

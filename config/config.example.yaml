@@ -342,14 +342,17 @@ log:
 # Работает отдельным процессом (src/voice.py), строго вне живой записи встречи,
 # только на loopback-моделях (без облака) и в режиме только чтения графа.
 # voice:
-#   enabled: false                  # строгий opt-in (только явное true)
+#   enabled: false                  # запуск из терминала без --force. Кнопка «Голос» запускает явно
 #   ollama_url: http://127.0.0.1:11434
-#   fast_model: qwen3.5:4b          # быстрый разговор (~4.2 ГБ VRAM)
-#   deep_model: qwen4:35b-a3b       # глубокий синтез по графу (~24.9 ГБ VRAM)
+#   fast_model: qwen3.5:4b          # короткие приветствия
+#   deep_model: qwen4:35b-a3b       # выбор проверяемых фрагментов графа
 #   deep_think_for_analysis: false  # true — включать рассуждение для сравнений
-#   tts_backend: macos_say          # macos_say | local_http | null
+#   tts_backend: macos_say          # macos_say | local_http | "null" (строка без озвучки)
 #   tts_voice: Milena               # встроенный русский голос macOS
-#   # tts_url: http://127.0.0.1:8880  # для local_http (Qwen3-TTS MLX / ONNX)
+#   # Для local_http запустите свой локальный сервер, замените Milena на Vivian.
+#   # tts_url: http://127.0.0.1:8880
+#   # tts_model: mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-bf16
+#   # Параметры событий NDJSON. В приложении микрофон всегда требует VoiceProcessingIO.
 #   aec_mode: headphones            # voice_processing_io | headphones | echo_guard
 #   vad_pause_s: 0.42
 #   vad_continuation_pause_s: 0.85

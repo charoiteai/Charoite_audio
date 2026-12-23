@@ -302,11 +302,9 @@ class EndOfTurnDetector:
         self.continuation_pause_s = float(continuation_pause_s)
         self.smart_turn_threshold = float(smart_turn_threshold)
         self._onnx_session = None
-        self._onnx_path: pathlib.Path | None = None
-        if smart_turn_model:
-            p = pathlib.Path(smart_turn_model)
-            if p.is_file():
-                self._try_load_onnx(p)
+        # Button-driven turns never need the optional model. Defer loading until there is real input.
+        self._onnx_path = pathlib.Path(smart_turn_model) if smart_turn_model else None
+        self._load_attempted = False
 
     def _try_load_onnx(self, path: pathlib.Path) -> None:
         try:
@@ -348,6 +346,10 @@ class EndOfTurnDetector:
         req_pause, reason = self._required_pause(partial_text)
 
         # Optional local Smart Turn v3 ONNX check when audio is provided.
+        if audio_16k is not None and audio_16k.size >= 1600 and not self._load_attempted:
+            self._load_attempted = True
+            if self._onnx_path is not None and self._onnx_path.is_file():
+                self._try_load_onnx(self._onnx_path)
         if self._onnx_session is not None and audio_16k is not None and audio_16k.size >= 1600:
             try:
                 inp = self._onnx_session.get_inputs()[0]
@@ -447,7 +449,7 @@ class DuplexStateMachine:
 
     def finish_speaking(self, epoch: int) -> Transition:
         with self._lock:
-            if epoch != self._epoch or self._state not in (VoiceState.SPEAKING, VoiceState.DUCKING):
+            if epoch != self._epoch or self._state not in (VoiceState.THINKING, VoiceState.SPEAKING, VoiceState.DUCKING):
                 return Transition(self._state, self._state, self._epoch, reason="stale_or_not_speaking")
             prev = self._state
             self._state = VoiceState.IDLE

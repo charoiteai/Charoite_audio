@@ -1,0 +1,587 @@
+import AVFoundation
+import Darwin
+import XCTest
+@testable import CharoiteApp
+
+private extension VoicePCMBuffer {
+    /// Convenience helper for synthetic Float32 mono tests.
+    func appendMonoFloat(_ mono: [Float], sampleRate: Double) {
+        guard !mono.isEmpty, sampleRate.isFinite, sampleRate > 0 else { return }
+        guard let fmt = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: sampleRate,
+            channels: 1,
+            interleaved: false
+        ),
+        let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(mono.count)),
+        let dst = buf.floatChannelData?[0] else {
+            return
+        }
+        buf.frameLength = AVAudioFrameCount(mono.count)
+        for i in 0..<mono.count {
+            dst[i] = mono[i]
+        }
+        append(buffer: buf)
+    }
+}
+
+#if os(macOS)
+
+@MainActor
+final class VoiceModeTests: XCTestCase {
+
+    private final class SyncBox<Value>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Value
+        init(_ value: Value) { self.value = value }
+        func get() -> Value {
+            lock.lock(); defer { lock.unlock() }
+            return value
+        }
+        func mutate(_ body: (inout Value) -> Void) {
+            lock.lock(); defer { lock.unlock() }
+            body(&value)
+        }
+    }
+
+    // MARK: - Synthetic test doubles (no audio hardware, no subprocesses, no disk I/O)
+
+    private final class FakeTransport: VoiceProcessTransporting {
+        var started = false
+        var sentLines: [Data] = []
+        var stopGracefullyCount = 0
+        var terminateImmediatelyCount = 0
+        var startError: Error?
+        var sendSucceeds = true
+        var onOutput: (@MainActor (Data) -> Void)?
+        var onClosed: (@MainActor (Int32?) -> Void)?
+        var onSendFailed: (@MainActor () -> Void)?
+
+        func start(
+            onOutput: @escaping @MainActor (Data) -> Void,
+            onClosed: @escaping @MainActor (Int32?) -> Void,
+            onSendFailed: @escaping @MainActor () -> Void
+        ) throws {
+            if let startError { throw startError }
+            started = true
+            self.onOutput = onOutput
+            self.onClosed = onClosed
+            self.onSendFailed = onSendFailed
+        }
+
+        @discardableResult
+        func send(_ data: Data) -> Bool {
+            guard sendSucceeds else { return false }
+            sentLines.append(data)
+            return true
+        }
+
+        func stopGracefully() {
+            stopGracefullyCount += 1
+        }
+
+        func terminateImmediately() {
+            terminateImmediatelyCount += 1
+        }
+
+        func emitLine(_ json: String) {
+            onOutput?(Data((json + "\n").utf8))
+        }
+
+        func emitClosed(_ code: Int32?) {
+            onClosed?(code)
+        }
+
+        func emitSendFailure() {
+            onSendFailed?()
+        }
+    }
+
+    private final class FakeCapture: VoiceAudioCapturing {
+        private(set) var isCapturing = false
+        var startError: Error?
+        var pcmToReturn = Data([0x01, 0x00, 0xFF, 0x7F])
+        var startCount = 0
+        var stopTakeCount = 0
+        var stopDiscardCount = 0
+        var onLimitReached: (@MainActor () -> Void)?
+        var onStopTake: (() -> Void)?
+
+        func start(onLimitReached: @escaping @MainActor () -> Void) throws {
+            if let startError { throw startError }
+            startCount += 1
+            isCapturing = true
+            self.onLimitReached = onLimitReached
+        }
+
+        func stopAndTakePCM() -> Data {
+            stopTakeCount += 1
+            isCapturing = false
+            onStopTake?()
+            return pcmToReturn
+        }
+
+        func stopAndDiscard() {
+            stopDiscardCount += 1
+            isCapturing = false
+            onLimitReached = nil
+        }
+    }
+
+    // MARK: - Protocol, strict ready validation, and bounded NDJSON parser tests
+
+    func testVoiceCommandEncodesSingleLineJSONWithBase64PCM() throws {
+        let pcm = Data([0x34, 0x12, 0xFF, 0x7F])
+        let audioLine = try VoiceCommand.audio(pcmS16LE: pcm).encodedLine()
+        XCTAssertEqual(audioLine.last, 0x0A)
+        let body = Data(audioLine.dropLast())
+        XCTAssertFalse(body.contains(0x0A), "cmd=audio must be a single JSON line")
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: String])
+        XCTAssertEqual(obj["cmd"], "audio")
+        XCTAssertEqual(obj["pcm_s16le"], pcm.base64EncodedString())
+
+        let cancelObj = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(try VoiceCommand.cancel.encodedLine().dropLast())) as? [String: String]
+        )
+        XCTAssertEqual(cancelObj, ["cmd": "cancel"])
+
+        let stopObj = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(try VoiceCommand.stop.encodedLine().dropLast())) as? [String: String]
+        )
+        XCTAssertEqual(stopObj, ["cmd": "stop"])
+    }
+
+    func testThirtySecondAudioFitsThePythonReaderEvenWhenEveryBase64CharacterIsASlash() throws {
+        let pcm = Data(repeating: 0xff, count: VoicePCMBuffer.maxBytes)
+        let message = try VoiceCommand.audio(pcmS16LE: pcm).encodedLine()
+        XCTAssertLessThanOrEqual(message.count, 1_281_024)
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: message) as? [String: String])
+        XCTAssertEqual(Data(base64Encoded: try XCTUnwrap(payload["pcm_s16le"])), pcm)
+    }
+
+    func testReadyRejectsMissingOrNonBooleanMeetingActive() {
+        let badReadyLines = [
+            #"{"type":"ready","state":"idle"}"#,
+            #"{"type":"ready","state":"idle","meeting_active":"false"}"#,
+            #"{"type":"ready","state":"idle","meeting_active":0}"#,
+            #"{"type":"ready","state":"idle","meeting_active":1}"#,
+            #"{"type":"ready","state":"idle","meeting_active":null}"#,
+            #"{"type":"ready","state":"","meeting_active":false}"#,
+            #"{"type":"ready","state":"invalid","meeting_active":false}"#,
+        ]
+        for line in badReadyLines {
+            let parsed = VoiceEvent.parse(lineData: Data(line.utf8))
+            if case .error = parsed {
+                // expected fail-closed rejection
+            } else {
+                XCTFail("expected .error for \(line), got \(String(describing: parsed))")
+            }
+        }
+        XCTAssertEqual(
+            VoiceEvent.parse(lineData: Data(#"{"type":"ready","state":"idle","meeting_active":false}"#.utf8)),
+            .ready(state: "idle", meetingActive: false)
+        )
+        XCTAssertEqual(
+            VoiceEvent.parse(lineData: Data(#"{"type":"ready","state":"paused_meeting","meeting_active":true}"#.utf8)),
+            .ready(state: "paused_meeting", meetingActive: true)
+        )
+    }
+
+    func testVoiceErrorsAreActionableAndDoNotEchoProcessDetails() {
+        func parse(_ json: String) -> VoiceEvent? { VoiceEvent.parse(lineData: Data(json.utf8)) }
+        XCTAssertEqual(parse(#"{"type":"error","error":"meeting_active"}"#), .meetingPaused(reason: "meeting_active"))
+        guard case .error(let stt) = parse(#"{"type":"error","error":"stt_unavailable"}"#),
+              case .error(let unknown) = parse(#"{"type":"error","error":"private details"}"#),
+              case .turnDone(let reply) = parse(#"{"type":"turn_done","answer_text":"Example","error":"tts_unavailable"}"#)
+        else { return XCTFail("Expected recoverable errors") }
+        XCTAssertTrue(stt.contains("GigaAM"))
+        XCTAssertFalse(unknown.contains("private details"))
+        XCTAssertEqual(reply.answerText, "Example")
+        XCTAssertTrue(reply.error.contains("macOS"))
+    }
+
+    func testNDJSONParserHandlesSplitUTF8AndBoundsOversizedLines() {
+        let line1 = #"{"type":"ready","state":"idle","meeting_active":false}"# + "\r\n"
+        let line2 = #"{"type":"turn_done","user_text":"Привет","answer_text":"Ответ","error":"","interrupted":false,"paused_for_meeting":false}"# + "\n"
+        let combined = Data((line1 + line2).utf8)
+        // Exact byte boundary, split in the middle of the first Cyrillic scalar.
+        var parser = VoiceNDJSONParser(maxLineBytes: line2.utf8.count - 1)
+        let split = combined.firstIndex(of: 0xD0)! + 1
+        let events = parser.append(Data(combined[..<split])) + parser.append(Data(combined[split...])) + parser.flush()
+        XCTAssertEqual(events.count, 2)
+        XCTAssertEqual(events[0], .ready(state: "idle", meetingActive: false))
+        if case .turnDone(let entry) = events[1] {
+            XCTAssertEqual(entry.userText, "Привет")
+            XCTAssertEqual(entry.answerText, "Ответ")
+        } else {
+            XCTFail("expected turnDone")
+        }
+
+        // Oversized line split across chunks emits one error, drops remainder until '\n', then recovers.
+        var bounded = VoiceNDJSONParser(maxLineBytes: 64)
+        let giantPart1 = Data(String(repeating: "a", count: 80).utf8)
+        let giantPart2 = Data((String(repeating: "b", count: 80) + "\n").utf8)
+        let nextValid = Data((#"{"type":"meeting_paused","reason":"live"}"# + "\n").utf8)
+        let e1 = bounded.append(giantPart1)
+        let e2 = bounded.append(giantPart2)
+        let e3 = bounded.append(nextValid)
+        XCTAssertEqual(e1.count, 1)
+        if case .error = e1[0] {} else { XCTFail("expected oversized line error") }
+        XCTAssertTrue(e2.isEmpty, "tail of oversized line must be discarded silently until newline")
+        XCTAssertEqual(e3, [.meetingPaused(reason: "live")])
+    }
+
+    // MARK: - AVAudioConverter anti-aliasing & boundary tests
+
+    func testAVAudioConverterDownmixesResamplesFiltersAliasingAndCapsAt30s() throws {
+        // 1. 48 kHz stereo Float32 in-band 1 kHz sine -> 16 kHz mono s16le preserves signal.
+        let fmt48Stereo = try XCTUnwrap(
+            AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: false)
+        )
+        let frames48: AVAudioFrameCount = 4_800 // 100 ms
+        let inBandBuf = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: fmt48Stereo, frameCapacity: frames48))
+        inBandBuf.frameLength = frames48
+        let chIn = try XCTUnwrap(inBandBuf.floatChannelData)
+        for i in 0..<Int(frames48) {
+            let v = Float(sin(2.0 * Double.pi * 1_000.0 * Double(i) / 48_000.0)) * 0.8
+            chIn[0][i] = v
+            chIn[1][i] = v
+        }
+        let pcmIn = VoicePCMBuffer()
+        pcmIn.append(buffer: inBandBuf)
+        let inData = pcmIn.takeDataAndReset()
+        let inSamples = decodeLEInt16(inData)
+        XCTAssertEqual(inSamples.count, 1_600, accuracy: 32)
+        XCTAssertGreaterThan(rms(inSamples), 10_000.0, "1 kHz in-band tone must pass through AVAudioConverter")
+
+        // 2. 12 kHz above-Nyquist tone at 48 kHz MUST be strongly attenuated by anti-aliasing filter (Nyquist = 8 kHz).
+        let aliasBuf = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: fmt48Stereo, frameCapacity: frames48))
+        aliasBuf.frameLength = frames48
+        let chAlias = try XCTUnwrap(aliasBuf.floatChannelData)
+        for i in 0..<Int(frames48) {
+            let v = Float(sin(2.0 * Double.pi * 12_000.0 * Double(i) / 48_000.0)) * 0.8
+            chAlias[0][i] = v
+            chAlias[1][i] = v
+        }
+        let pcmAlias = VoicePCMBuffer()
+        pcmAlias.append(buffer: aliasBuf)
+        let aliasSamples = decodeLEInt16(pcmAlias.takeDataAndReset())
+        XCTAssertLessThan(rms(aliasSamples), 1_500.0, "12 kHz tone must be filtered out before 16 kHz decimation")
+
+        // 3. Non-integer ratio 44.1 kHz -> 16 kHz across multiple chunks + NaN/Inf sanitization.
+        let pcm441 = VoicePCMBuffer()
+        pcm441.appendMonoFloat([Float.nan, Float.infinity, -Float.infinity] + [Float](repeating: 0.25, count: 4_407), sampleRate: 44_100)
+        let samples441 = decodeLEInt16(pcm441.takeDataAndReset())
+        XCTAssertEqual(samples441.count, 1_600, accuracy: 32)
+        XCTAssertGreaterThan(rms(samples441), 3_000.0, "NaN/Inf prefix must not poison subsequent SRC output")
+
+        // 4. Strict sample cap fires callback once and never exceeds maxSamples.
+        let hits = SyncBox(0)
+        let capped = VoicePCMBuffer(maxSamples: 100) {
+            hits.mutate { $0 += 1 }
+        }
+        capped.appendMonoFloat([Float](repeating: 0.2, count: 200), sampleRate: 16_000)
+        capped.appendMonoFloat([Float](repeating: 0.2, count: 200), sampleRate: 16_000)
+        let out = capped.takeDataAndReset()
+        XCTAssertEqual(out.count, 100 * 2)
+        XCTAssertEqual(hits.get(), 1)
+        XCTAssertEqual(VoicePCMBuffer.maxSamples, 480_000)
+        XCTAssertEqual(VoicePCMBuffer.maxBytes, 960_000)
+    }
+
+    // MARK: - Non-blocking VoiceStdinWriter & safe VoiceProcessReaper tests
+
+    func testStdinWriterDoesNotBlockMainThreadOnFullPipeAndCancelsCleanly() throws {
+        let pipe = Pipe()
+        defer { try? pipe.fileHandleForReading.close() }
+        let writer = try VoiceStdinWriter(handle: pipe.fileHandleForWriting, maxQueueDepth: 2, maxPayloadBytes: 1_500_000)
+
+        // 1.28 MiB exceeds the 64 KiB pipe buffer with nobody reading -> enqueue & cancel MUST NOT block!
+        let largePayload = Data(repeating: 0x41, count: 1_280_000)
+        let t0 = Date()
+        let accepted = writer.enqueue(largePayload, timeout: 2.0) {}
+        XCTAssertTrue(accepted)
+        XCTAssertTrue(writer.enqueue(Data("second\n".utf8), timeout: 2.0) {})
+        XCTAssertFalse(writer.enqueue(Data("overflow\n".utf8), timeout: 2.0) {}, "queue depth cap must reject overflow")
+        XCTAssertFalse(writer.enqueue(Data(repeating: 0x42, count: 1_600_000), timeout: 2.0) {}, "oversized payload rejected")
+
+        writer.cancelAndCloseImmediately()
+        let elapsed = Date().timeIntervalSince(t0)
+        XCTAssertLessThan(elapsed, 0.2, "enqueue + cancelAndCloseImmediately must never block @MainActor")
+    }
+
+    func testProcessReaperGivesGraceForSayAndNeverSignalsAfterExit() async {
+        // Case A: child exits cleanly after SIGTERM -> SIGKILL MUST NOT fire.
+        let running = SyncBox(true)
+        let termCount = SyncBox(0)
+        let killedPids = SyncBox<[pid_t]>([])
+
+        let reaperClean = VoiceProcessReaper(
+            isRunning: { running.get() },
+            pid: { 4242 },
+            terminate: { termCount.mutate { $0 += 1 } },
+            signal: { pid, _ in killedPids.mutate { $0.append(pid) }; return 0 }
+        )
+        reaperClean.requestStop(termDelay: 0.0, killDelay: 0.06)
+        XCTAssertEqual(termCount.get(), 1)
+        XCTAssertTrue(killedPids.get().isEmpty)
+        // Process exits during grace window (e.g. after stopping `say`).
+        running.mutate { $0 = false }
+        reaperClean.markExited()
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertTrue(killedPids.get().isEmpty, "SIGKILL must never target an already-exited PID")
+
+        // Case B: hung child does not exit -> SIGKILL escalates only after grace, to its own PID.
+        let hungTerms = SyncBox(0)
+        let hungKills = SyncBox<[(pid_t, Int32)]>([])
+        let reaperHung = VoiceProcessReaper(
+            isRunning: { true },
+            pid: { 5151 },
+            terminate: { hungTerms.mutate { $0 += 1 } },
+            signal: { pid, sig in hungKills.mutate { $0.append((pid, sig)) }; return 0 }
+        )
+        reaperHung.requestStop(termDelay: 0.0, killDelay: 0.05)
+        XCTAssertEqual(hungTerms.get(), 1)
+        XCTAssertTrue(hungKills.get().isEmpty)
+        try? await Task.sleep(nanoseconds: 110_000_000)
+        let kills = hungKills.get()
+        XCTAssertEqual(kills.count, 1)
+        XCTAssertEqual(kills.first?.0, 5151)
+        XCTAssertEqual(kills.first?.1, SIGKILL)
+    }
+
+    func testPythonVoiceTransportUsesPreparePythonAndNullStderr() {
+        let root = URL(fileURLWithPath: "/tmp/charoite-voice-test-root")
+        let proc = PythonVoiceTransport.makeProcess(root: root)
+        XCTAssertEqual(proc.arguments, ["src/voice.py", "--mode", "ndjson", "--force"])
+        XCTAssertEqual(proc.executableURL, AppSettings.pythonExecutable(root: root))
+        XCTAssertEqual(
+            proc.currentDirectoryURL?.standardizedFileURL.path,
+            AppSettings.codeRoot(dataRoot: root).standardizedFileURL.path
+        )
+        XCTAssertEqual(proc.environment?["CHAROITE_ROOT"], root.path)
+        XCTAssertTrue((proc.standardError as? FileHandle) === FileHandle.nullDevice)
+    }
+
+    // MARK: - VoiceModeService lifecycle, cancel transport reset, 30s timer, send failure
+
+    func testHappyPathClosesMicBeforeSendingAudioAndDoesNotTouchChatHistory() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let chat = LocalChatService(historyURL: dir.appendingPathComponent("history.json"))
+        let initialMessages = chat.messages
+
+        let transport = FakeTransport()
+        let capture = FakeCapture()
+        var captureWasStoppedBeforeSend = false
+        capture.onStopTake = { captureWasStoppedBeforeSend = transport.sentLines.isEmpty }
+
+        let service = VoiceModeService(
+            makeTransport: { transport },
+            makeCapture: { capture },
+            requestMicPermission: { cb in cb(true) },
+            isMeetingActive: { false }
+        )
+
+        service.toggleRecordOrSend()
+        XCTAssertEqual(service.phase, .startingProcess)
+        XCTAssertEqual(capture.startCount, 0)
+
+        transport.emitLine(#"{"type":"ready","state":"idle","meeting_active":false}"#)
+        XCTAssertEqual(service.phase, .recording)
+        XCTAssertTrue(capture.isCapturing)
+
+        service.toggleRecordOrSend()
+        XCTAssertTrue(captureWasStoppedBeforeSend)
+        XCTAssertFalse(capture.isCapturing)
+        XCTAssertEqual(service.phase, .processing)
+
+        transport.emitLine(#"{"type":"turn_done","user_text":"Какие задачи?","answer_text":"Две задачи.","error":"","interrupted":false,"paused_for_meeting":false}"#)
+        XCTAssertEqual(service.phase, .ready)
+        XCTAssertEqual(service.currentTurn?.answerText, "Две задачи.")
+        XCTAssertEqual(chat.messages, initialMessages)
+
+        service.toggleRecordOrSend()
+        service.toggleRecordOrSend()
+        XCTAssertEqual(service.phase, .processing)
+        XCTAssertNil(service.currentTurn, "the previous answer cannot describe a new question")
+        service.closeSession()
+        XCTAssertEqual(service.phase, .idle)
+        XCTAssertNil(service.currentTurn)
+        XCTAssertEqual(transport.stopGracefullyCount, 1)
+    }
+
+    func testCancelDuringProcessingResetsEntireTransportAndBlocksStaleTurnDoneInNextTurn() {
+        var transports: [FakeTransport] = []
+        let capture = FakeCapture()
+        let service = VoiceModeService(
+            makeTransport: {
+                let t = FakeTransport()
+                transports.append(t)
+                return t
+            },
+            makeCapture: { capture },
+            requestMicPermission: { cb in cb(true) },
+            isMeetingActive: { false }
+        )
+
+        service.toggleRecordOrSend()
+        transports[0].emitLine(#"{"type":"ready","state":"idle","meeting_active":false}"#)
+        service.toggleRecordOrSend()
+        XCTAssertEqual(service.phase, .processing)
+
+        // Cancel during processing MUST reset the entire old transport!
+        service.cancelCurrent()
+        XCTAssertEqual(service.phase, .idle)
+        XCTAssertEqual(service.currentTurn?.interrupted, true)
+        XCTAssertEqual(transports[0].terminateImmediatelyCount, 1)
+
+        // Start a brand-new turn on transport[1]; late turn_done from transport[0] MUST be ignored even during .processing!
+        service.toggleRecordOrSend()
+        XCTAssertEqual(transports.count, 2)
+        transports[1].emitLine(#"{"type":"ready","state":"idle","meeting_active":false}"#)
+        service.toggleRecordOrSend()
+        XCTAssertEqual(service.phase, .processing)
+
+        transports[0].emitLine(#"{"type":"turn_done","user_text":"старый","answer_text":"чужой ответ","error":"","interrupted":false,"paused_for_meeting":false}"#)
+        XCTAssertEqual(service.phase, .processing, "late turn_done from cancelled transport must not complete new turn")
+        XCTAssertNotEqual(service.currentTurn?.answerText, "чужой ответ")
+
+        transports[1].emitLine(#"{"type":"turn_done","user_text":"новый","answer_text":"правильный ответ","error":"","interrupted":false,"paused_for_meeting":false}"#)
+        XCTAssertEqual(service.phase, .ready)
+        XCTAssertEqual(service.currentTurn?.answerText, "правильный ответ")
+    }
+
+    func testMissingMeetingActiveInReadyBlocksMicAndTerminatesSession() {
+        let transport = FakeTransport()
+        let capture = FakeCapture()
+        let service = VoiceModeService(
+            makeTransport: { transport },
+            makeCapture: { capture },
+            requestMicPermission: { cb in cb(true) },
+            isMeetingActive: { false }
+        )
+
+        service.toggleRecordOrSend()
+        transport.emitLine(#"{"type":"ready","state":"idle"}"#)
+        if case .error = service.phase {} else { XCTFail("expected error on missing meeting_active") }
+        XCTAssertEqual(capture.startCount, 0)
+        XCTAssertEqual(transport.terminateImmediatelyCount, 1)
+    }
+
+    func testWallClock30SecondTimerClosesMicEvenWithoutAudioSignal() async {
+        let transport = FakeTransport()
+        let capture = FakeCapture()
+        capture.pcmToReturn = Data() // simulate silence/no audio callbacks arriving
+
+        let service = VoiceModeService(
+            makeTransport: { transport },
+            makeCapture: { capture },
+            requestMicPermission: { cb in cb(true) },
+            isMeetingActive: { false },
+            maxRecordingDuration: 0.04
+        )
+
+        service.toggleRecordOrSend()
+        transport.emitLine(#"{"type":"ready","state":"idle","meeting_active":false}"#)
+        XCTAssertEqual(service.phase, .recording)
+        XCTAssertTrue(capture.isCapturing)
+
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertFalse(capture.isCapturing, "wall-clock timer must close mic even if audio callbacks stop")
+        XCTAssertEqual(capture.stopTakeCount, 1)
+        XCTAssertEqual(service.phase, .ready)
+        XCTAssertTrue(transport.sentLines.isEmpty)
+    }
+
+    func testAsyncSendFailureTerminatesCurrentSession() {
+        let transport = FakeTransport()
+        let capture = FakeCapture()
+        let service = VoiceModeService(
+            makeTransport: { transport },
+            makeCapture: { capture },
+            requestMicPermission: { cb in cb(true) },
+            isMeetingActive: { false }
+        )
+
+        service.toggleRecordOrSend()
+        transport.emitLine(#"{"type":"ready","state":"idle","meeting_active":false}"#)
+        service.toggleRecordOrSend()
+        XCTAssertEqual(service.phase, .processing)
+
+        transport.emitSendFailure()
+        if case .error = service.phase {} else { XCTFail("expected error after async send failure") }
+        XCTAssertEqual(transport.terminateImmediatelyCount, 1)
+    }
+
+    func testAECUnavailableMeetingPreemptionPermissionRaceAndTimeouts() async {
+        // AEC unavailable
+        let tAEC = FakeTransport()
+        let cAEC = FakeCapture()
+        cAEC.startError = VoiceAudioCaptureError.voiceProcessingUnavailable
+        let sAEC = VoiceModeService(makeTransport: { tAEC }, makeCapture: { cAEC }, requestMicPermission: { $0(true) }, isMeetingActive: { false })
+        sAEC.toggleRecordOrSend()
+        tAEC.emitLine(#"{"type":"ready","state":"idle","meeting_active":false}"#)
+        if case .error(let msg) = sAEC.phase { XCTAssertTrue(msg.contains("AEC")) } else { XCTFail("expected AEC error") }
+        XCTAssertEqual(tAEC.terminateImmediatelyCount, 1)
+
+        // Idle preemption on SuflerService.start keeps .idle; active preemption sets .pausedForMeeting
+        let tMeet = FakeTransport()
+        let cMeet = FakeCapture()
+        let sMeet = VoiceModeService(makeTransport: { tMeet }, makeCapture: { cMeet }, requestMicPermission: { $0(true) }, isMeetingActive: { false })
+        sMeet.stopImmediately(reason: .meetingStarted)
+        XCTAssertEqual(sMeet.phase, .idle)
+        sMeet.toggleRecordOrSend()
+        tMeet.emitLine(#"{"type":"ready","state":"idle","meeting_active":false}"#)
+        sMeet.stopImmediately(reason: .meetingStarted)
+        XCTAssertEqual(sMeet.phase, .pausedForMeeting)
+        XCTAssertFalse(cMeet.isCapturing)
+        XCTAssertEqual(tMeet.terminateImmediatelyCount, 1)
+
+        // Cancel during TCC permission request prevents mic open on late grant
+        let tTCC = FakeTransport()
+        let cTCC = FakeCapture()
+        var pendingGrant: (@MainActor (Bool) -> Void)?
+        let sTCC = VoiceModeService(makeTransport: { tTCC }, makeCapture: { cTCC }, requestMicPermission: { pendingGrant = $0 }, isMeetingActive: { false })
+        sTCC.toggleRecordOrSend()
+        tTCC.emitLine(#"{"type":"ready","state":"idle","meeting_active":false}"#)
+        sTCC.cancelCurrent()
+        pendingGrant?(true)
+        XCTAssertEqual(sTCC.phase, .idle)
+        XCTAssertEqual(cTCC.startCount, 0)
+
+        // Hung turn timeout
+        let tHang = FakeTransport()
+        let cHang = FakeCapture()
+        let sHang = VoiceModeService(makeTransport: { tHang }, makeCapture: { cHang }, requestMicPermission: { $0(true) }, isMeetingActive: { false }, readyTimeout: 1.0, turnTimeout: 0.03)
+        sHang.toggleRecordOrSend()
+        tHang.emitLine(#"{"type":"ready","state":"idle","meeting_active":false}"#)
+        sHang.toggleRecordOrSend()
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        if case .error = sHang.phase {} else { XCTFail("expected turn timeout error") }
+        XCTAssertEqual(tHang.terminateImmediatelyCount, 1)
+    }
+
+    // MARK: - Helpers
+
+    private func decodeLEInt16(_ data: Data) -> [Int16] {
+        let count = data.count / 2
+        var out: [Int16] = []
+        out.reserveCapacity(count)
+        data.withUnsafeBytes { raw in
+            for i in 0..<count {
+                out.append(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: i * 2, as: Int16.self)))
+            }
+        }
+        return out
+    }
+
+    private func rms(_ samples: [Int16]) -> Double {
+        guard !samples.isEmpty else { return 0 }
+        let sumSq = samples.reduce(0.0) { acc, s in acc + Double(s) * Double(s) }
+        return sqrt(sumSq / Double(samples.count))
+    }
+}
+
+#endif

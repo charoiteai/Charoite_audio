@@ -13,6 +13,9 @@ Eliminates TOCTOU races and lock-inversion stalls:
 from __future__ import annotations
 
 import dataclasses
+import datetime
+import math
+import re
 import subprocess
 import threading
 import time
@@ -23,6 +26,59 @@ import requests
 
 import privacy
 from charoite_voice.config import validate_loopback_url
+
+
+_MONTHS = (
+    "января", "февраля", "марта", "апреля", "мая", "июня",
+    "июля", "августа", "сентября", "октября", "ноября", "декабря",
+)
+_ISO_DAY = re.compile(r"(?<![\w/-])\d{4}-\d{2}-\d{2}(?![\w/-])")
+
+
+# Digits in dates are ambiguous for the local synthesizers. These are the
+# ordinals needed for a day of the month and the last two digits of a year.
+_ORDINAL = (
+    "", "первое", "второе", "третье", "четвёртое", "пятое", "шестое", "седьмое",
+    "восьмое", "девятое", "десятое", "одиннадцатое", "двенадцатое", "тринадцатое",
+    "четырнадцатое", "пятнадцатое", "шестнадцатое", "семнадцатое", "восемнадцатое", "девятнадцатое",
+)
+_TENS = ("", "", "двадцать", "тридцать", "сорок", "пятьдесят", "шестьдесят", "семьдесят", "восемьдесят", "девяносто")
+_ROUND = (
+    "", "", "двадцатое", "тридцатое", "сороковое", "пятидесятое",
+    "шестидесятое", "семидесятое", "восьмидесятое", "девяностое",
+)
+
+
+def _ordinal(value: int, suffix: str = "") -> str:
+    tens, units = divmod(value, 10)
+    word = _ORDINAL[value] if value < 20 else (
+        f"{_TENS[tens]} {_ORDINAL[units]}" if units else _ROUND[tens]
+    )
+    if not suffix:
+        return word
+    return (word if word.endswith("третье") else word[:-1]) + suffix
+
+
+def _spoken_date(match: re.Match[str]) -> str:
+    try:
+        date = datetime.date.fromisoformat(match[0])
+    except ValueError:
+        return match[0]
+    before = match.string[max(0, match.start() - 12):match.start()].lower().split()
+    prep = before[-1] if before else ""
+    suffix = "му" if prep in {"к", "ко"} else "го" if prep in {"от", "до", "с", "со", "после"} else ""
+    day = _ordinal(date.day, suffix)
+    year = str(date.year)
+    if date.year == 2000:
+        year = "двухтысячного"
+    elif 2000 < date.year < 2100:
+        year = "две тысячи " + _ordinal(date.year - 2000, "го")
+    return f"{day} {_MONTHS[date.month - 1]} {year} года"
+
+
+def pronunciation(text: str) -> str:
+    """Keep exact dates in the transcript, but give Russian voices an unambiguous reading."""
+    return _ISO_DAY.sub(_spoken_date, text.replace("«", "").replace("»", ""))
 
 
 class PlaybackHandle(Protocol):
@@ -75,7 +131,9 @@ class _MacOSSayHandle:
 
     def wait(self, timeout: float | None = None) -> bool:
         try:
-            self._proc.wait(timeout=timeout)
+            status = self._proc.wait(timeout=timeout)
+            if status and not self._stopped:
+                raise RuntimeError("speech process failed")
             return True
         except subprocess.TimeoutExpired:
             return False
@@ -114,15 +172,25 @@ class MacOSSayBackend:
     name = "macos_say"
 
     def __init__(self, *, voice: str = "Milena", rate: int = 195, output_aiff: str = "") -> None:
-        v = (voice or "").strip()
-        if not v or v.startswith("-"):
+        if not isinstance(voice, str):
             raise ValueError(f"invalid macOS say voice: {voice!r}")
+        v = voice.strip()
+        if not v or v.startswith("-") or any(c in v for c in ("\x00", "\r", "\n")):
+            raise ValueError(f"invalid macOS say voice: {voice!r}")
+        if isinstance(rate, bool) or not isinstance(rate, int) or rate < 80 or rate > 600:
+            raise ValueError(f"invalid macOS say rate: {rate!r}")
+        if not isinstance(output_aiff, str):
+            raise ValueError(f"invalid macOS say output_aiff: {output_aiff!r}")
+        aiff = output_aiff.strip()
+        if aiff and (aiff.startswith("-") or any(c in aiff for c in ("\x00", "\r", "\n"))):
+            raise ValueError(f"invalid macOS say output_aiff: {output_aiff!r}")
         self.voice = v
-        self.rate = int(rate)
-        self.output_aiff = output_aiff
+        self.rate = rate
+        self.output_aiff = aiff
 
-    def prepare(self, text: str, *, cancel_event: threading.Event | None = None) -> str:
-        _ = cancel_event
+    def prepare(self, text: str, *, cancel_event: threading.Event | None = None) -> str | None:
+        if cancel_event is not None and cancel_event.is_set():
+            return None
         return text
 
     def start_prepared(self, prepared: str, *, ducked: bool = False) -> PlaybackHandle:
@@ -134,6 +202,7 @@ class MacOSSayBackend:
         t0 = time.monotonic()
         proc = subprocess.Popen(
             cmd,
+            shell=False,
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -154,7 +223,6 @@ class _PCMPlaybackHandle:
         import numpy as np
         import sounddevice as sd
 
-        self._sd = sd
         self._started_ts = started_ts
         self._done = threading.Event()
         self._lock = threading.Lock()
@@ -171,7 +239,6 @@ class _PCMPlaybackHandle:
             with self._lock:
                 if self._stopped or self._pos >= len(self._samples):
                     outdata.fill(0)
-                    self._done.set()
                     raise sd.CallbackStop()
                 end = min(len(self._samples), self._pos + frames)
                 chunk = self._samples[self._pos:end]
@@ -181,7 +248,6 @@ class _PCMPlaybackHandle:
                     outdata[len(chunk):, 0] = 0
                 self._pos = end
                 if self._pos >= len(self._samples):
-                    self._done.set()
                     raise sd.CallbackStop()
 
         self._stream = sd.OutputStream(
@@ -189,8 +255,13 @@ class _PCMPlaybackHandle:
             channels=1,
             dtype="float32",
             callback=_cb,
+            finished_callback=self._done.set,
         )
-        self._stream.start()
+        try:
+            self._stream.start()
+        except Exception:
+            self._stream.close()
+            raise
 
     @property
     def started_ts(self) -> float:
@@ -248,46 +319,78 @@ class LocalHttpTTSBackend:
         session: requests.Session | None = None,
     ) -> None:
         self.base_url = validate_loopback_url(base_url, field_name="voice.tts_url")
-        self.model = model
-        self.voice = voice
-        self.samplerate = int(samplerate)
-        self.timeout_s = float(timeout_s)
+        if not isinstance(model, str) or not model.strip() or "\x00" in model:
+            raise ValueError(f"invalid local TTS model: {model!r}")
+        if not isinstance(voice, str) or not voice.strip() or "\x00" in voice:
+            raise ValueError(f"invalid local TTS voice: {voice!r}")
+        if isinstance(samplerate, bool) or not isinstance(samplerate, int) or samplerate <= 0:
+            raise ValueError(f"invalid local TTS samplerate: {samplerate!r}")
+        if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)):
+            raise ValueError(f"invalid local TTS timeout_s: {timeout_s!r}")
+        to = float(timeout_s)
+        if not math.isfinite(to) or to <= 0.0 or to > 120.0:
+            raise ValueError(f"invalid local TTS timeout_s: {timeout_s!r}")
+        self.model = model.strip()
+        self.voice = voice.strip()
+        self.samplerate = samplerate
+        self.timeout_s = to
         self._session = session
 
-    def synthesize_pcm(self, text: str) -> bytes:
+    def synthesize_pcm(self, text: str, *, cancel_event: threading.Event | None = None) -> bytes:
         """Fetch raw 16-bit mono PCM strictly from the loopback TTS endpoint."""
         safe_base = validate_loopback_url(self.base_url, field_name="voice.tts_url")
         url = f"{safe_base}/v1/audio/speech"
-        req_kwargs = privacy.proxies_for(url)
-        req_kwargs["allow_redirects"] = False
-        if "proxies" not in req_kwargs:
-            req_kwargs["proxies"] = {"http": None, "https": None, "all": None}
         payload = {
             "model": self.model,
             "voice": self.voice,
             "input": text,
             "response_format": "pcm",
         }
-        post_fn = self._session.post if self._session is not None else requests.post
-        resp = post_fn(
-            url,
-            json=payload,
-            timeout=(min(5.0, self.timeout_s), self.timeout_s),
-            **req_kwargs,
-        )
+        if self.model.lower().startswith("mlx-community/qwen3-tts-"):
+            payload["lang_code"] = "russian"
+            payload["temperature"] = 0.3
+        timeout = (min(5.0, self.timeout_s), self.timeout_s)
+        if self._session is not None:
+            resp = self._session.post(
+                url,
+                json=payload,
+                stream=True,
+                timeout=timeout,
+                **privacy.proxies_for(url),
+            )
+        else:
+            resp = requests.post(
+                url,
+                json=payload,
+                stream=True,
+                timeout=timeout,
+                **privacy.proxies_for(url),
+            )
         try:
             if 300 <= resp.status_code < 400:
                 raise RuntimeError(f"local TTS refused HTTP redirect ({resp.status_code})")
             if resp.status_code != 200:
-                raise RuntimeError(f"local TTS HTTP {resp.status_code}: {(resp.text or '')[:160]}")
-            return bytes(resp.content)
+                raise RuntimeError(f"local TTS HTTP {resp.status_code}")
+            pcm = bytearray()
+            for block in resp.iter_content(chunk_size=16384):
+                if cancel_event is not None and cancel_event.is_set():
+                    return b""
+                pcm.extend(block)
+                if len(pcm) > self.samplerate * 120:  # 60 s, mono 16-bit
+                    raise ValueError("PCM payload too large")
+            if not pcm or len(pcm) % 2 or pcm.startswith(b"RIFF"):
+                raise ValueError("expected raw 16-bit PCM")
+            return bytes(pcm)
         finally:
             resp.close()
 
     def prepare(self, text: str, *, cancel_event: threading.Event | None = None) -> bytes | None:
         if cancel_event is not None and cancel_event.is_set():
             return None
-        return self.synthesize_pcm(text)
+        pcm = self.synthesize_pcm(text, cancel_event=cancel_event)
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+        return pcm
 
     def start_prepared(self, prepared: bytes, *, ducked: bool = False) -> PlaybackHandle:
         t0 = time.monotonic()
@@ -524,13 +627,16 @@ class SpeechOutput:
         text: str,
         *,
         cancel_event: threading.Event | None = None,
+        meeting_probe: Callable[[], bool] | None = None,
     ) -> SpeakResult:
         """Synthesize outside locks, then atomically re-verify epoch and start playback."""
-        clean = (text or "").strip()
+        clean = pronunciation(text or "").strip()
         if not clean:
             return SpeakResult(False, False, "empty_text", epoch)
 
         # Fast pre-synthesis check.
+        if cancel_event is not None and cancel_event.is_set():
+            return SpeakResult(False, True, "cancelled_before_prepare", epoch)
         with self._state_lock:
             if self._paused_for_meeting:
                 return SpeakResult(False, False, "paused_for_meeting", epoch)
@@ -541,6 +647,9 @@ class SpeechOutput:
         prepared = self._backend.prepare(clean, cancel_event=cancel_event)
         if prepared is None or (cancel_event is not None and cancel_event.is_set()):
             return SpeakResult(False, True, "cancelled_during_prepare", epoch)
+
+        if meeting_probe is not None and meeting_probe():
+            return SpeakResult(False, False, "paused_for_meeting", epoch)
 
         # Phase 2: re-check epoch/pause and start playback atomically under _playback_lock.
         with self._playback_lock:
@@ -556,8 +665,10 @@ class SpeechOutput:
                 prev.stop_immediate()
             handle = self._backend.start_prepared(prepared, ducked=ducked)
             with self._state_lock:
-                # One last check in case interrupt() bumped epoch while start_prepared ran.
-                if self._paused_for_meeting or epoch != self._epoch:
+                # One last check in case interrupt() or cancel fired while start_prepared ran.
+                if self._paused_for_meeting or epoch != self._epoch or (
+                    cancel_event is not None and cancel_event.is_set()
+                ):
                     late_abort = True
                 else:
                     self._active_handle = handle
@@ -569,17 +680,18 @@ class SpeechOutput:
             if self._on_playback_state is not None:
                 self._on_playback_state(True, 0.03 if ducked else 0.12)
 
-        handle.wait()
+        try:
+            handle.wait()
+        finally:
+            with self._state_lock:
+                if self._active_handle is handle:
+                    self._active_handle = None
+                still_speaking = self._active_handle is not None
+            if not still_speaking and self._on_playback_state is not None:
+                self._on_playback_state(False, 0.0)
         finished_ts = self._clock()
         with self._state_lock:
             interrupted = self._epoch != epoch or self._paused_for_meeting
-            if self._active_handle is handle:
-                self._active_handle = None
-                still_speaking = False
-            else:
-                still_speaking = self._active_handle is not None
-        if not still_speaking and self._on_playback_state is not None:
-            self._on_playback_state(False, 0.0)
         return SpeakResult(
             spoken=True,
             interrupted=interrupted,

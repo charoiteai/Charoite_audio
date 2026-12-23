@@ -11,14 +11,16 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import os
 import pathlib
+import signal
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 import charoite_schema  # noqa: E402
 import graphs  # noqa: E402
-from charoite_paths import name_data_root_or_exit, resolve_root  # noqa: E402
+from charoite_paths import harden_umask, name_data_root_or_exit, resolve_root  # noqa: E402
 from charoite_voice.config import load_voice_config  # noqa: E402
 from charoite_voice.engine import VoiceEngine  # noqa: E402
 from charoite_voice.evidence import ReadOnlyMemoryBridge  # noqa: E402
@@ -61,12 +63,38 @@ def _resolve_graph_dir(cfg: dict, override: pathlib.Path | None) -> pathlib.Path
         return None
 
 
+def _local_transcriber(cfg: dict):
+    """Load recognition lazily on the single input worker. Keep PCM off disk."""
+    recognizer = None
+
+    def transcribe(pcm: bytes) -> str:
+        nonlocal recognizer
+        import numpy as np
+
+        if recognizer is None:
+            # Only the in-memory STT adapters are supported. Parakeet needs a WAV file.
+            if cfg.get("stt", {}).get("backend") not in {"gigaam", "sensevoice", "mlx_whisper", "whisper"}:
+                raise ValueError("in-memory STT backend required")
+            from stt import STT
+
+            recognizer = STT(cfg)
+        samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+        return recognizer.transcribe(samples, 16000)
+
+    return transcribe
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = _build_parser()
     args = ap.parse_args(argv)
 
     root = _root()
     raw_cfg = load_user_or_example(root) or {}
+    if args.tts is not None:
+        # Validate overrides together with the config, including the HTTP endpoint.
+        section = raw_cfg.get("voice")
+        if section is None or isinstance(section, dict):
+            raw_cfg = {**raw_cfg, "voice": {**(section or {}), "tts_backend": args.tts}}
     vcfg = load_voice_config(raw_cfg)
     if not vcfg.enabled and not args.force:
         print(
@@ -75,9 +103,6 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-    if args.tts is not None:
-        vcfg = dataclasses.replace(vcfg, tts_backend=args.tts)
-
     graph_dir = _resolve_graph_dir(raw_cfg, args.graph)
     cache_dir = root / "data" / "voice_cache"
     bridge = ReadOnlyMemoryBridge(
@@ -88,49 +113,48 @@ def main(argv: list[str] | None = None) -> int:
     )
     engine = VoiceEngine(vcfg, data_root=root, memory_bridge=bridge)
 
-    if args.ask:
-        engine.start()
-        try:
-            tel = engine.handle_utterance(args.ask)
-            if args.json:
-                print(json.dumps(dataclasses.asdict(tel), ensure_ascii=False))
-            else:
-                if tel.paused_for_meeting:
-                    print("Голосовой режим на паузе: идёт живая запись встречи.", file=sys.stderr)
-                    return 3
-                if tel.ack_text:
-                    print(f"[ack] {tel.ack_text}")
-                print(tel.answer_text)
-        finally:
-            engine.close()
-        return 0
-
-    if args.mode == "ndjson":
-        return engine.run_ndjson_stdio(sys.stdin, sys.stdout)
-
-    engine.start()
-    print("Charoite Voice готов (введите вопрос, «стоп» или Ctrl-D для выхода).", flush=True)
     try:
-        for line in sys.stdin:
+        if not args.ask and args.mode == "ndjson":
+            os.environ["HF_HUB_OFFLINE"] = "1"
+            os.environ["TRANSFORMERS_OFFLINE"] = "1"
+            return engine.run_ndjson_stdio(sys.stdin, sys.stdout, transcribe=_local_transcriber(raw_cfg))
+        engine.start()
+        if not args.ask:
+            print("Charoite Voice готов. Введите вопрос или «стоп» для выхода.", file=sys.stderr, flush=True)
+        for line in [args.ask] if args.ask else sys.stdin:
             text = line.strip()
             if not text:
                 continue
+            if text.casefold().strip(" .!?") in {"стоп", "выход", "stop", "exit"}:
+                break
             tel = engine.handle_utterance(text)
             if args.json:
                 print(json.dumps(dataclasses.asdict(tel), ensure_ascii=False), flush=True)
             elif tel.paused_for_meeting:
-                print("[пауза: активна живая запись встречи]", flush=True)
+                print("Голосовой режим на паузе до окончания записи.", file=sys.stderr, flush=True)
             else:
                 if tel.ack_text:
                     print(f"[ack] {tel.ack_text}", flush=True)
                 if tel.answer_text:
-                    print(f"→ {tel.answer_text}", flush=True)
+                    print(tel.answer_text, flush=True)
+                if tel.error:
+                    print(f"Ошибка голосового режима ({tel.error})", file=sys.stderr, flush=True)
+            if args.ask and (tel.paused_for_meeting or tel.error or tel.interrupted):
+                return 3 if tel.paused_for_meeting else 1
     finally:
         engine.close()
+        bridge.close()
     return 0
 
 
+def _terminate(_signum, _frame):
+    # Unwind the reader and run the engine's finally blocks before exiting.
+    raise SystemExit(0)
+
+
 if __name__ == "__main__":
+    harden_umask()
+    signal.signal(signal.SIGTERM, _terminate)
     if any(a in ("-h", "--help") for a in sys.argv[1:]):
         _build_parser().parse_args(sys.argv[1:])
     name_data_root_or_exit(__file__)

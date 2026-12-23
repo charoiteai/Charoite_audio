@@ -41,12 +41,18 @@ def validate_loopback_url(
     Refuses non-loopback hosts, embedded credentials, unknown schemes, and
     malformed URLs unconditionally (zero cloud/LAN egress for voice mode).
     """
-    if isinstance(raw, bool) or not isinstance(raw, str):
+    if not isinstance(raw, str):
         raise VoiceConfigError(f"{field_name} must be a non-empty URL string")
     url = raw.strip().rstrip("/")
     if not url:
         raise VoiceConfigError(f"{field_name} must be a non-empty URL string")
-    parsed = urllib.parse.urlsplit(url)
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        port = parsed.port
+    except ValueError as exc:
+        raise VoiceConfigError(f"{field_name} is malformed") from exc
+    if port == 0 or parsed.query or parsed.fragment:
+        raise VoiceConfigError(f"{field_name} is not a valid service base URL")
     scheme = parsed.scheme.lower()
     if scheme not in allowed_schemes:
         raise VoiceConfigError(
@@ -56,15 +62,9 @@ def validate_loopback_url(
         raise VoiceConfigError(f"{field_name} must not embed credentials")
     if not parsed.hostname:
         raise VoiceConfigError(f"{field_name} is missing a hostname")
-    if "%" in (parsed.netloc or ""):
+    if "%" in parsed.netloc:
         raise VoiceConfigError(f"{field_name} must not contain percent-encoded host/zone syntax")
-    # Check loopback via canonical privacy policy (http/https form for ws/wss too).
-    check_url = url
-    if scheme in ("ws", "wss"):
-        check_url = urllib.parse.urlunsplit(
-            ("http" if scheme == "ws" else "https", parsed.netloc, parsed.path, "", "")
-        )
-    if not privacy.is_loopback_url(check_url):
+    if not privacy.is_loopback_url(url):
         raise VoiceConfigError(
             f"{field_name} = {url!r} is refused: Charoite Voice permits loopback addresses only"
         )
@@ -73,7 +73,7 @@ def validate_loopback_url(
 
 def validate_local_model_tag(raw: object, *, field_name: str) -> str:
     """Validate that a voice model selector is strictly local (no :cloud/-cloud)."""
-    if isinstance(raw, bool) or not isinstance(raw, str) or not raw.strip():
+    if not isinstance(raw, str) or not raw.strip():
         raise VoiceConfigError(f"{field_name} must be a non-empty model tag string")
     try:
         return llm_mod.LLM.validate_local_model_tag(raw.strip())
@@ -94,7 +94,14 @@ def _non_neg_float(raw: object, default: float, *, field_name: str, max_val: flo
     return val
 
 
-def _pos_float(raw: object, default: float, *, field_name: str, min_val: float = 0.0) -> float:
+def _pos_float(
+    raw: object,
+    default: float,
+    *,
+    field_name: str,
+    min_val: float = 0.0,
+    max_val: float | None = None,
+) -> float:
     if raw is None:
         return default
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
@@ -102,16 +109,27 @@ def _pos_float(raw: object, default: float, *, field_name: str, min_val: float =
     val = float(raw)
     if not math.isfinite(val) or val <= min_val:
         raise VoiceConfigError(f"{field_name} must be > {min_val}")
+    if max_val is not None and val > max_val:
+        raise VoiceConfigError(f"{field_name} must be <= {max_val}")
     return val
 
 
-def _pos_int(raw: object, default: int, *, field_name: str, min_val: int = 1) -> int:
+def _pos_int(
+    raw: object,
+    default: int,
+    *,
+    field_name: str,
+    min_val: int = 1,
+    max_val: int | None = None,
+) -> int:
     if raw is None:
         return default
     if isinstance(raw, bool) or not isinstance(raw, int):
         raise VoiceConfigError(f"{field_name} must be an integer")
     if raw < min_val:
         raise VoiceConfigError(f"{field_name} must be >= {min_val}")
+    if max_val is not None and raw > max_val:
+        raise VoiceConfigError(f"{field_name} must be <= {max_val}")
     return raw
 
 
@@ -158,9 +176,13 @@ def load_voice_config(cfg: dict | None) -> VoiceConfig:
     enabled = raw_voice.get("enabled") is True
 
     llm_sec = root_cfg.get("llm") if isinstance(root_cfg.get("llm"), dict) else {}
-    raw_url = raw_voice["ollama_url"] if "ollama_url" in raw_voice and raw_voice["ollama_url"] is not None else (
-        llm_sec["base_url"] if "base_url" in llm_sec and llm_sec["base_url"] is not None else DEFAULT_OLLAMA_URL
-    )
+    if "ollama_url" in raw_voice and raw_voice["ollama_url"] is not None:
+        raw_url: object = raw_voice["ollama_url"]
+    else:
+        try:
+            raw_url = privacy.llm_base_url({"llm": llm_sec})
+        except privacy.PrivacyRefused as exc:
+            raise VoiceConfigError(f"voice.ollama_url: {exc}") from exc
     ollama_url = validate_loopback_url(raw_url, field_name="voice.ollama_url")
 
     raw_fast = raw_voice["fast_model"] if "fast_model" in raw_voice and raw_voice["fast_model"] is not None else (
@@ -233,13 +255,23 @@ def load_voice_config(cfg: dict | None) -> VoiceConfig:
         ),
         temperature=temp,
         llm_timeout_s=_pos_float(
-            raw_voice.get("llm_timeout_s"), 45.0, field_name="voice.llm_timeout_s", min_val=1.0
+            raw_voice.get("llm_timeout_s"),
+            45.0,
+            field_name="voice.llm_timeout_s",
+            min_val=1.0,
+            max_val=300.0,
         ),
         tts_backend=tts_backend,
         tts_url=tts_url,
         tts_voice=tts_voice,
         tts_model=tts_model_raw.strip(),
-        tts_rate=_pos_int(raw_voice.get("tts_rate"), DEFAULT_TTS_RATE, field_name="voice.tts_rate", min_val=80),
+        tts_rate=_pos_int(
+            raw_voice.get("tts_rate"),
+            DEFAULT_TTS_RATE,
+            field_name="voice.tts_rate",
+            min_val=80,
+            max_val=600,
+        ),
         aec_mode=aec_mode,
         vad_pause_s=_pos_float(raw_voice.get("vad_pause_s"), 0.42, field_name="voice.vad_pause_s", min_val=0.1),
         vad_continuation_pause_s=_pos_float(

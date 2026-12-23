@@ -1,10 +1,10 @@
-"""Charoite Voice — isolated local full-duplex Russian voice companion.
+"""Charoite Voice — local Russian voice companion.
 
 Runs strictly as a separate process/layer outside live meeting recording:
 - zero cloud egress (loopback-only LLM/TTS, local model tags only),
 - read-only access to the Charoite knowledge graph and dossiers,
 - single-owner atomic audio output to eliminate barge-in TOCTOU races,
-- continuous fail-closed live-meeting preemption via ``busy_signals``.
+- continuous fail-closed live-meeting preemption via the daemon lock.
 """
 from __future__ import annotations
 

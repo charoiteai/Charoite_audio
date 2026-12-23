@@ -299,6 +299,9 @@ final class SuflerService: ObservableObject {
     }
 
     func start(preserveUI: Bool = false) {
+        // Изолированный голосовой режим обязан освободить микрофон, процесс и
+        // озвучку синхронно ДО старта записи встречи.
+        VoiceModeService.shared.stopImmediately(reason: .meetingStarted)
         // Состояние меняется синхронно до первого permission/await. Поэтому
         // второй клик, URL command или notification не создаст второй capture.
         guard let token = lifecycleGate.beginStart() else { return }

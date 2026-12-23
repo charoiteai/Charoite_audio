@@ -203,6 +203,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                          askStay: { Self.askStayForRecording(sufler) })
         switch decision {
         case .now:
+            VoiceModeService.shared.stopImmediately(reason: .appClosing)
             return .terminateNow
         case .cancel:
             // Остаться: установка не отменяется, флаг выхода не стоит.
@@ -211,6 +212,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .alreadyInProgress:
             return .terminateLater
         case .later(let waits):
+            VoiceModeService.shared.stopImmediately(reason: .appClosing)
             nemotron.terminationInProgress = true
             if waits.contains(.install) {
                 nemotron.cancelForTermination { [weak self] in
@@ -280,6 +282,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        VoiceModeService.shared.stopImmediately(reason: .appClosing)
         if SuflerService.shared.hasActiveLifecycle { SuflerService.shared.stop() }
     }
 
