@@ -415,6 +415,32 @@ def test_release_slot_fractional_cancel_ms_and_active_generation_oneshot(monkeyp
     assert gen2.take_unclosed_response() is None
 
 
+def test_cancel_while_checking_ollama_version_skips_chat_and_releases_the_tier():
+    cancel = threading.Event()
+
+    class CancelDuringVersionCheck(_QueueSession):
+        def get(self, url, **kwargs):
+            response = super().get(url, **kwargs)
+            cancel.set()
+            return response
+
+    cfg = VoiceConfig(enabled=True)
+    frame = json.dumps({"message": {"content": "новый"}, "done": True}).encode()
+    session = CancelDuringVersionCheck([_FakeResp(lines=[frame])])
+    client = VoiceLLMClient(cfg, session=session)
+    metrics = StreamMetrics(model=cfg.deep_model, tier="deep", epoch=1)
+    try:
+        assert not list(client.stream_chat(
+            tier="deep", messages=[], epoch=1, cancel_event=cancel, metrics_out=metrics,
+        ))
+        assert len(session.get_calls) == 1 and not session.post_calls
+        assert metrics.cancelled is True and not metrics.error
+        assert list(client.stream_chat(tier="deep", messages=[], epoch=2)) == ["новый"]
+        assert len(session.post_calls) == 1 and client.evicted_count == 0
+    finally:
+        client.close()
+
+
 def test_pre_cancelled_generation_never_consumes_a_chat_slot_or_response():
     cfg = VoiceConfig(enabled=True)
     cancelled = threading.Event()
@@ -707,7 +733,8 @@ def test_daemon_still_recording_after_app_exit_rejects_late_reply(tmp_path, monk
     import sys
 
     import file_locks
-    from charoite_voice.engine import build_tts_backend, fail_closed_meeting_probe
+    from charoite_voice.engine import build_tts_backend
+    from charoite_voice.meeting import fail_closed_meeting_probe
 
     if os.name != "posix":
         pytest.skip("macOS playback uses POSIX file descriptors")
