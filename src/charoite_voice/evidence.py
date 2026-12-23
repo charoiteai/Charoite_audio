@@ -233,6 +233,20 @@ def _comparison_text(text: str) -> str:
     return clean_for_speech(text).replace("[", "").replace("]", "").casefold()
 
 
+def _distinct_excerpt(text: str, facts: set[str]) -> str:
+    """Drop only matching lines or complete sentences, keeping adjacent warnings."""
+    def repeated(fragment: str) -> bool:
+        body = re.sub(r"^[-+*]\s+(?:\[[ xX]\]\s+)?", "", fragment)
+        return _comparison_text(body) in facts
+
+    kept: list[str] = []
+    for raw in text.splitlines():
+        line = sanitize_untrusted_text(raw)
+        if not repeated(line):
+            kept.extend(part for part in _split_verification_sentences(line) if not repeated(part))
+    return " ".join(kept)
+
+
 class ReadOnlyMemoryBridge:
     """Read-only bridge into Charoite's Markdown graph via SQLite projection & dossier index.
 
@@ -345,15 +359,14 @@ class ReadOnlyMemoryBridge:
             sn = sanitize_untrusted_text(snippet)
             if not sn or "[filtered]" in sn.casefold():
                 return
-            # FTS5 surrounds hits with square brackets. Don't offer the model
-            # a second ID for a whole paragraph echoing an indexed fact.
+            # Filter the original excerpt before comparing its component lines.
+            # A matched decision must not swallow a different fact from the same note.
             if status == "excerpt":
-                excerpt = _comparison_text(sn)
-                for prior in items:
-                    if prior.source_rel != source_rel or prior.status == "excerpt":
-                        continue
-                    fact = _comparison_text(prior.snippet)
-                    if len(fact.split()) >= 3 and f" {fact} " in f" {excerpt} ":
+                facts = {_comparison_text(it.snippet) for it in items
+                         if it.source_rel == source_rel and it.status != "excerpt"}
+                if facts:
+                    sn = sanitize_untrusted_text(_distinct_excerpt(snippet, facts))
+                    if not sn or "[filtered]" in sn.casefold():
                         return
             key = (source_rel, sn.casefold())
             if key in seen_keys:
