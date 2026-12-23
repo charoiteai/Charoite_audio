@@ -15,19 +15,14 @@ from __future__ import annotations
 
 import base64
 import dataclasses
-import errno
 import json
 import math
-import os
 import pathlib
-import stat
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
 from typing import TextIO
 
-import file_locks
-import live_gate
 import threads
 from charoite_voice.config import VoiceConfig
 from charoite_voice.duplex import (
@@ -50,6 +45,7 @@ from charoite_voice.evidence import (
     verify_grounded_response,
 )
 from charoite_voice.llm_client import SentenceChunker, StreamMetrics, VoiceLLMClient
+from charoite_voice.meeting import fail_closed_meeting_probe
 from charoite_voice.tts import (
     LocalHttpTTSBackend,
     MacOSSayBackend,
@@ -89,36 +85,6 @@ def _ndjson_lines(stream: Iterable[str]) -> Iterator[str | None]:
             while line and not line.endswith("\n"):
                 line = read(65536)
         del line
-
-
-def fail_closed_meeting_probe(root: pathlib.Path) -> bool:
-    """Check whether a live meeting daemon holds ``logs/daemon.lock`` (fail-closed on I/O error).
-
-    - ``FileNotFoundError`` -> no lock file exists yet -> ``False`` (no live recording).
-    - ``BlockingIOError`` / ``EAGAIN`` / ``EWOULDBLOCK`` -> lock held -> ``True``.
-    - Any other ``OSError`` (permission denied, broken mount, unreadable directory)
-      is intentionally NOT swallowed so ``MeetingGuard`` fails closed.
-    """
-    lock_path = live_gate.lock_path(root)
-    if not root.is_dir() or lock_path.parent.is_symlink():
-        raise OSError("invalid meeting lock directory")
-    try:
-        fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return False
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise OSError("invalid meeting lock")
-        try:
-            file_locks.flock(fd, file_locks.LOCK_SH | file_locks.LOCK_NB)
-        except OSError as exc:
-            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
-                return True
-            raise
-        file_locks.flock(fd, file_locks.LOCK_UN)
-        return False
-    finally:
-        os.close(fd)
 
 
 class MeetingGuard:

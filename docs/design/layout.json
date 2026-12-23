@@ -136,6 +136,7 @@
       "charoite_voice.duplex",
       "charoite_voice.evidence",
       "charoite_voice.llm_client",
+      "charoite_voice.meeting",
       "charoite_voice.tts",
       "charoite_voice.engine"
     ]
@@ -729,7 +730,8 @@
     "grounded_feed.local_runner": "локальный раннер живой нити и ручного ответа: loopback-проверка и отказ от облачного шлюза — ошибка выпускает стенограмму встречи за машину",
     "charoite_voice.config::validate_loopback_url": "строгий loopback-гейт URL голосового контура: ошибка выпускает голосовые запросы и контекст графа за пределы машины",
     "charoite_voice.config::validate_local_model_tag": "запрет облачных и удалённых селекторов моделей в голосовом контуре",
-    "charoite_voice.engine::fail_closed_meeting_probe": "отказ от запуска голоса при занятом или недоступном сигнале записи",
+    "charoite_voice.meeting::_speech_lock": "блокировка обоих выходов до завершения звука и проверка незавершённой записи",
+    "charoite_voice.meeting::fail_closed_meeting_probe": "отказ от запуска голоса при занятом или недоступном сигнале записи",
     "charoite_voice.llm_client::VoiceLLMClient._require_local_ollama_model": "проверка локального селектора и версии сервера до отправки текста",
     "charoite_voice.llm_client::VoiceLLMClient.stream_chat": "транспорт голосового LLM строго на loopback без прокси и HTTP-редиректов",
     "charoite_voice.tts::LocalHttpTTSBackend.synthesize_pcm": "транспорт локального HTTP TTS строго на loopback без прокси и HTTP-редиректов"
