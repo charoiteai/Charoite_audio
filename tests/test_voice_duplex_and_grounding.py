@@ -191,14 +191,15 @@ def test_grounding_catches_fake_date_and_fake_citation_on_confident_evidence():
         "По встрече Синхронизация релиза от 12 декабря релиз Альфа перенесли на 18 декабря [E1].",
         ev,
     )
-    assert paraphrase.used_fallback and ev.items[0].snippet in paraphrase.spoken_text
+    assert paraphrase.used_fallback and ev.items[0].snippet not in paraphrase.spoken_text
 
     # Fabricated ISO date is caught even on CONFIDENT verdict!
     bad_iso = verify_grounded_response("Релиз Альфа перенесли на 2026-12-31.", ev)
     assert bad_iso.grounded is False
     assert bad_iso.used_fallback is True
     assert any("2026-12-31" in v for v in bad_iso.violations)
-    assert "2026-12-18" in bad_iso.spoken_text
+    assert "2026-12-18" not in bad_iso.spoken_text
+    assert "Не удалось подтвердить" in bad_iso.spoken_text
 
     # Fabricated Russian month date is caught!
     bad_ru = verify_grounded_response("Релиз назначили на 25 января.", ev)
@@ -448,14 +449,14 @@ def test_cache_redirect_and_dossier_links_are_refused(tmp_path):
     with pytest.raises(ValueError):
         bridge.query("релиз")
     assert not list(vault.iterdir())
-    from charoite_voice.evidence import _read_dossier_excerpt
+    from charoite_voice.evidence import _safe_source
 
     outside = tmp_path / "file.md"
     outside.write_text("external")
     (vault / "linked.md").symlink_to(outside)
     (vault / "alias").symlink_to(tmp_path, target_is_directory=True)
     for name in ("linked.md", "alias/file.md", "../file.md", str(outside)):
-        assert not _read_dossier_excerpt(vault, name)
+        assert not _safe_source(vault, name)
 
 
 def test_missing_topic_does_not_read_unrelated_open_tasks(tmp_path):
@@ -593,3 +594,88 @@ def test_cancel_mid_projection_rolls_back_and_next_turn_retries(tmp_path, monkey
     assert proj.search_fts("Альфа") and not proj.search_fts("Сапфир")
     assert bridge.query("релиз Сапфир").items
     assert not proj.search_fts("Альфа")
+
+
+def test_dossier_index_cannot_resurrect_rejected_decision(tmp_path):
+    import json
+
+    vault, note, bridge = _revision_fixture(tmp_path)
+    dossiers = vault / "Досье"
+    dossiers.mkdir()
+    note.rename(dossiers / "Альфа.md")
+    (dossiers / "_index.json").write_text(json.dumps({"версия": 1, "досье": [{
+        "тема": "Альфа", "файл": "Досье/Альфа.md", "ключи": ["альфа", "релиз"],
+        "собрано": "2026-12-15", "источников": 1, "отпечаток": "abc",
+    }]}), encoding="utf-8")
+    question = "Что решили по релизу Альфа?"
+    result = bridge.query(question)
+    assert any(item.kind == "dossier" and "2026-12-18" in item.snippet for item in result.items)
+    projection = bridge._ensure_projection()
+    fact = next(row for row in projection.decisions() if "2026-12-18" in row["text"])
+    owner_ledger.append_owner_act(vault, owner_ledger.OwnerAct(
+        acted_at="2026-12-19T09:10:00Z", action="reject", target_fact_id=fact["fact_id"], reason="Отмена",
+    ))
+    assert not bridge.query(question).items
+    assert not projection.current_dossier_excerpt("Досье/Альфа.md")
+
+
+def test_temporary_ledger_error_recovers_without_a_file_change(tmp_path, monkeypatch):
+    _vault, _, bridge = _revision_fixture(tmp_path)
+    with monkeypatch.context() as patch:
+        def unreadable(*args, **kwargs):
+            raise PermissionError("temporarily inaccessible")
+
+        patch.setattr(owner_ledger, "read_owner_ledger", unreadable)
+        assert bridge.query("релиз Альфа").verdict == EvidenceVerdict.UNAVAILABLE
+    assert bridge.query("релиз Альфа").items
+
+
+def test_cancel_while_waiting_for_projection_writer(tmp_path, monkeypatch):
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+
+    _, _, bridge = _revision_fixture(tmp_path)
+    projection = bridge._ensure_projection()
+    waiting = threading.Event()
+    cancel = threading.Event()
+    connect = sqlite3.connect
+
+    def watch_begin(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        db.set_trace_callback(lambda stmt: waiting.set() if stmt == "BEGIN IMMEDIATE" else None)
+        return db
+
+    lock = connect(projection.db_path)
+    monkeypatch.setattr(sqlite3, "connect", watch_begin)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            lock.execute("BEGIN IMMEDIATE")
+            pending = pool.submit(bridge.query, "релиз Альфа", cancel_event=cancel)
+            assert waiting.wait(2)
+            cancel.set()
+            result = pending.result(timeout=2)
+            assert not result.items and "отменён" in result.scope_note
+        finally:
+            lock.close()
+    assert bridge.query("релиз Альфа").items
+
+
+def test_voice_never_returns_hardlinked_source_or_unselected_excerpt(tmp_path):
+    vault, note, bridge = _revision_fixture(tmp_path)
+    original = bridge.query("релиз Альфа")
+    assert original.items
+    for candidate in ("", "[E99]", "любой текст"):
+        result = verify_grounded_response(candidate, original)
+        assert not result.grounded and not result.selected_ids
+        assert "Альфа" not in result.spoken_text and "2026-12-18" not in result.spoken_text
+    (vault.parent / "another.md").hardlink_to(note)
+    assert not bridge.query("релиз Альфа").items
+
+
+def test_full_typed_results_skip_full_text_work(tmp_path, monkeypatch):
+    vault, _, _ = _revision_fixture(tmp_path)
+    bridge = ReadOnlyMemoryBridge(graph_dir=vault, cache_dir=tmp_path / "cache", max_items=1)
+    proj = bridge._ensure_projection()
+    monkeypatch.setattr(proj, "search_fts", lambda *a, **kw: pytest.fail("result is already full"))
+    answer = bridge.query("Что решили по релизу Альфа?")
+    assert len(answer.items) == 1 and answer.items[0].kind == "decision"

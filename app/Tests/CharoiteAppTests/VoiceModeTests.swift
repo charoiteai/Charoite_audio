@@ -289,7 +289,7 @@ final class VoiceModeTests: XCTestCase {
         XCTAssertEqual(VoicePCMBuffer.maxBytes, 960_000)
     }
 
-    // MARK: - Non-blocking VoiceStdinWriter & safe VoiceProcessReaper tests
+    // MARK: - Non-blocking VoiceStdinWriter and isolated worker shutdown
 
     func testStdinWriterDoesNotBlockMainThreadOnFullPipeAndCancelsCleanly() throws {
         let pipe = Pipe()
@@ -310,58 +310,62 @@ final class VoiceModeTests: XCTestCase {
         XCTAssertLessThan(elapsed, 0.2, "enqueue + cancelAndCloseImmediately must never block @MainActor")
     }
 
-    func testProcessReaperGivesGraceForSayAndNeverSignalsAfterExit() async {
-        // Case A: child exits cleanly after SIGTERM -> SIGKILL MUST NOT fire.
-        let running = SyncBox(true)
-        let termCount = SyncBox(0)
-        let killedPids = SyncBox<[pid_t]>([])
-
-        let reaperClean = VoiceProcessReaper(
-            isRunning: { running.get() },
-            pid: { 4242 },
-            terminate: { termCount.mutate { $0 += 1 } },
-            signal: { pid, _ in killedPids.mutate { $0.append(pid) }; return 0 }
+    func testShutdownNeverSignalsOrWaitsForAReusedGroup() async throws {
+        var running = true
+        var signalTargets: [pid_t] = []
+        let barrier = VoiceOutputBarrier(
+            groupExists: { _ in true }, groupOf: { $0 },
+            signalGroup: { signalTargets.append($0); return true }
         )
-        reaperClean.requestStop(termDelay: 0.0, killDelay: 0.06)
-        XCTAssertEqual(termCount.get(), 1)
-        XCTAssertTrue(killedPids.get().isEmpty)
-        // Process exits during grace window (e.g. after stopping `say`).
-        running.mutate { $0 = false }
-        reaperClean.markExited()
-        try? await Task.sleep(nanoseconds: 100_000_000)
-        XCTAssertTrue(killedPids.get().isEmpty, "SIGKILL must never target an already-exited PID")
+        let pid: pid_t = 400001
+        try barrier.register(pid: pid) { running }
+        barrier.interruptAfterGrace(pid, delay: .milliseconds(50))
+        running = false
+        barrier.interrupt(pid)
+        var silent = false
+        barrier.whenSilent { silent = $0 }
+        XCTAssertTrue(silent, "a recycled PID does not block a meeting")
+        try barrier.register(pid: pid) { true }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(signalTargets.isEmpty, "a previous close cannot signal a new process")
+        barrier.interruptAll()
+        barrier.interruptAll()
+        XCTAssertEqual(signalTargets, [pid])
+    }
 
-        // Case B: hung child does not exit -> SIGKILL escalates only after grace, to its own PID.
-        let hungTerms = SyncBox(0)
-        let hungKills = SyncBox<[(pid_t, Int32)]>([])
-        let reaperHung = VoiceProcessReaper(
-            isRunning: { true },
-            pid: { 5151 },
-            terminate: { hungTerms.mutate { $0 += 1 } },
-            signal: { pid, sig in hungKills.mutate { $0.append((pid, sig)) }; return 0 }
+    func testShutdownEscalatesAfterGraceWhileOwnedLeaderIsAlive() async throws {
+        var targets: [pid_t] = []
+        let barrier = VoiceOutputBarrier(
+            groupExists: { _ in true }, groupOf: { $0 },
+            signalGroup: { targets.append($0); return true }
         )
-        reaperHung.requestStop(termDelay: 0.0, killDelay: 0.05)
-        XCTAssertEqual(hungTerms.get(), 1)
-        XCTAssertTrue(hungKills.get().isEmpty)
-        try? await Task.sleep(nanoseconds: 110_000_000)
-        let kills = hungKills.get()
-        XCTAssertEqual(kills.count, 1)
-        XCTAssertEqual(kills.first?.0, 5151)
-        XCTAssertEqual(kills.first?.1, SIGKILL)
+        try barrier.register(pid: 400002) { true }
+        barrier.interruptAfterGrace(400002, delay: .milliseconds(50))
+        XCTAssertTrue(targets.isEmpty)
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(targets, [400002])
     }
 
     func testMeetingWaitsForAlreadyDetachedWorkersAndFailsClosedOnTimeout() async throws {
         var alive: Set<pid_t> = [400001, 400002]
-        let barrier = VoiceOutputBarrier(groupExists: { alive.contains($0) })
-        XCTAssertThrowsError(try barrier.register(pid: 1, group: 1))
-        XCTAssertThrowsError(try barrier.register(pid: 400001, group: 400000))
-        XCTAssertThrowsError(try barrier.register(pid: getpgrp(), group: getpgrp()))
+        var leaders = alive
+        var interrupted: Set<pid_t> = []
+        let barrier = VoiceOutputBarrier(
+            groupExists: { alive.contains($0) },
+            groupOf: { leaders.contains($0) || $0 == getpgrp() ? $0 : -1 },
+            signalGroup: { interrupted.insert($0); return true }
+        )
+        XCTAssertThrowsError(try barrier.register(pid: 1) { true })
+        XCTAssertThrowsError(try barrier.register(pid: 400003) { true })
+        XCTAssertThrowsError(try barrier.register(pid: getpgrp()) { true })
         for group in alive {
-            try barrier.register(pid: group, group: group)
+            try barrier.register(pid: group) { leaders.contains(group) }
         }
+        leaders.remove(400002)
         var result: Bool?
         barrier.whenSilent(timeout: .milliseconds(750)) { result = $0 }
         XCTAssertNil(result)
+        XCTAssertEqual(interrupted, [400001], "never target a group with no live leader")
         alive.remove(400001)
         try await Task.sleep(for: .milliseconds(40))
         XCTAssertNil(result, "a previous speech child still owns its group")
@@ -378,27 +382,22 @@ final class VoiceModeTests: XCTestCase {
     }
 
     func testMeetingWaitsForTerminationOfStuckWorkerAndItsAudioChild() async throws {
-        // This private process group simulates a native call and a speech child
-        // that both ignore TERM. No microphone, speakers, or models are involved.
+        // The leader would exit on TERM, leaving the speech child behind.
+        // Interrupt must silence both while ownership can still be verified.
         let worker = Process()
         let pipe = Pipe()
         worker.executableURL = URL(fileURLWithPath: "/bin/sh")
-        worker.arguments = ["-c", "trap '' TERM; /bin/sleep 4 & echo $!; wait"]
+        worker.arguments = ["-c", "trap '' TERM; /bin/sleep 4 & child=$!; trap - TERM; echo $child; wait"]
         worker.standardOutput = pipe
         worker.standardError = FileHandle.nullDevice
-        let reaper = VoiceProcessReaper(process: worker)
-        worker.terminationHandler = { process in
-            reaper.markExited()
-            process.terminationHandler = nil
-        }
         try worker.run()
         let pid = worker.processIdentifier
         let childLine = pipe.fileHandleForReading.availableData
         let child = try XCTUnwrap(pid_t(String(decoding: childLine, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)))
         let barrier = VoiceOutputBarrier()
-        try barrier.register(pid: pid, group: getpgid(pid))
+        try barrier.register(pid: pid) { worker.isRunning }
         XCTAssertEqual(getpgid(child), pid)
-        reaper.requestStop(termDelay: 0, killDelay: 0.1)
+        barrier.interrupt(pid)
         let silent: Bool = await withCheckedContinuation { done in
             barrier.whenSilent(timeout: .seconds(2)) { done.resume(returning: $0) }
         }

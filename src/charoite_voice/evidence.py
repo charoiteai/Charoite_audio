@@ -9,18 +9,15 @@ Core safety invariants:
 3. Untrusted evidence isolation: retrieved snippets and metadata attributes are
    sanitized against multiline prompt-injection markers BEFORE collapsing
    whitespace and escaped via ``html.escape(..., quote=True)``.
-4. Post-generation verification (even on ``CONFIDENT`` verdict): verifies every
-   sentence's dates, numeric figures, named entities, and citations against
-   individual evidence items so fabricated claims or cross-fragment date/entity
-   splices fall back to a safe deterministic summary built strictly from
-   verified evidence items.
+4. After retrieval the model may select one or two known IDs, return [NONE],
+   or reproduce an exact quote. On a broken stream or invalid selection,
+   abstain instead of reading unselected excerpts.
 """
 from __future__ import annotations
 
 import dataclasses
 import enum
 import html
-import os
 import pathlib
 import stat
 import re
@@ -217,32 +214,18 @@ def _extract_query_terms(query: str) -> list[str]:
     return [w for w in tokenize_words(query) if len(w) >= 3 and w not in _STOPWORDS]
 
 
-def _read_dossier_excerpt(graph_dir: pathlib.Path, rel_file: str, *, max_chars: int = 320) -> str:
-    """Safely read a short excerpt of a dossier markdown file without following symlinks."""
-    if not rel_file:
-        return ""
+def _safe_source(graph_dir: pathlib.Path, rel_file: str) -> bool:
+    """Require a single regular source under the graph for speech and links."""
+    rel = pathlib.Path(rel_file)
+    if not rel_file or rel.is_absolute() or ".." in rel.parts:
+        return False
     try:
-        g_res = graph_dir.resolve()
-        cand = graph_dir / rel_file
-        if cand.is_symlink() or not cand.is_relative_to(graph_dir) or ".." in cand.parts:
-            return ""
-        c_res = cand.resolve()
-        if g_res not in c_res.parents or c_res != g_res / cand.relative_to(graph_dir):
-            return ""
-        with os.fdopen(os.open(c_res, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
-            info = os.fstat(f.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                return ""
-            text = f.read(65536).decode("utf-8", errors="replace")
-    except OSError:
-        return ""
-    # Skip YAML frontmatter if present.
-    if text.startswith("---"):
-        parts = text.split("---", 2)
-        if len(parts) == 3:
-            text = parts[2]
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
-    return "\n".join(lines)[:max_chars]
+        candidate = graph_dir / rel
+        info = candidate.lstat()
+        return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                and candidate.resolve(strict=True) == graph_dir.resolve(strict=True) / rel)
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 
 class ReadOnlyMemoryBridge:
@@ -352,7 +335,7 @@ class ReadOnlyMemoryBridge:
         include_archive = intent is IntentKind.DEEP_ANALYSIS or bool(words & {"архив", "архиве", "хронология", "раньше", "история"})
 
         def _add(source_rel: str, title: str, kind: str, valid_from: str, status: str, snippet: str) -> None:
-            if len(items) >= self._max_items:
+            if len(items) >= self._max_items or not _safe_source(proj.graph, source_rel):
                 return
             sn = sanitize_untrusted_text(snippet)
             if not sn or "[filtered]" in sn.casefold():
@@ -386,11 +369,11 @@ class ReadOnlyMemoryBridge:
                     rel_file = str(h.get("файл") or "")
                     theme = str(h.get("тема") or rel_file)
                     assembled = str(h.get("собрано") or "")
-                    excerpt = _read_dossier_excerpt(self._graph_dir, rel_file)
-                    if not excerpt:
-                        cnt = h.get("источников", 0)
-                        excerpt = f"Досье по теме {theme} (источников: {cnt})."
-                    _add(rel_file or f"{self._schema.dossier_dir}/{theme}.md", theme, "dossier", assembled, "active", excerpt)
+                    body = proj.current_dossier_excerpt(rel_file, include_archive=include_archive)
+                    lines = (ln.strip() for ln in body.splitlines() if ln.strip() and not ln.strip().startswith("#"))
+                    excerpt = "\n".join(lines)[:320]
+                    if excerpt:
+                        _add(rel_file, theme, "dossier", assembled, "excerpt", excerpt)
             except Exception as exc:  # noqa: BLE001 — optional dossier index
                 scope_notes.append(f"индекс досье не прочитан ({type(exc).__name__})")
 
@@ -444,6 +427,8 @@ class ReadOnlyMemoryBridge:
                 fts_queries.append(tok)
         fts_rows: list[dict] = []
         for fq in fts_queries:
+            if len(items) >= self._max_items:
+                break
             if cancel_event is not None and cancel_event.is_set():
                 return MemoryEvidence(query=text, verdict=EvidenceVerdict.EMPTY, items=(), scope_note="поиск отменён")
             fts_rows = proj.search_fts(fq, limit=self._max_items, include_archive=include_archive, exclude_revised=True)
@@ -773,6 +758,6 @@ def verify_grounded_response(candidate: str, evidence: MemoryEvidence) -> Ground
         violations.append("injection_marker_leaked")
 
     return GroundingResult(
-        grounded=False, spoken_text=_render_sources(evidence, evidence.items[:2]),
+        grounded=False, spoken_text="Не удалось подтвердить ответ по источникам. Попробуйте уточнить вопрос.",
         violations=tuple(dict.fromkeys(violations)), used_fallback=True,
     )
