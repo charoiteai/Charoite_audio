@@ -235,11 +235,17 @@ def _sentence_key(fragment: str) -> str:
 
 
 def _distinct_excerpt(text: str, facts: list[str]) -> str:
-    """Remove complete facts, preserving adjacent warnings and partial matches."""
+    """Keep complete sentences, removing only entire matches with structured facts."""
     sequences = [tuple(map(_sentence_key, _split_verification_sentences(fact))) for fact in facts]
     kept: list[str] = []
-    for raw in text.splitlines():
+    lines = text.strip().splitlines()
+    for i, raw in enumerate(lines):
         parts = _split_verification_sentences(sanitize_untrusted_text(raw))
+        # FTS5 cuts at a token boundary. Either edge can omit a negation or qualifier.
+        if i == 0 and raw.startswith("..."):
+            parts = parts[1:]
+        if i == len(lines) - 1 and raw.endswith("..."):
+            parts = parts[:-1]
         keys = tuple(map(_sentence_key, parts))
         covered = 0
         for index, part in enumerate(parts):
@@ -362,14 +368,14 @@ class ReadOnlyMemoryBridge:
             if len(items) >= self._max_items or not _safe_source(proj.graph, source_rel):
                 return
             sn = sanitize_untrusted_text(snippet)
-            if not sn or "[filtered]" in sn.casefold():
+            if not sn or sn.endswith("…") or "[filtered]" in sn.casefold():
                 return
             # Filter the original excerpt before comparing its component lines.
             # A matched decision must not swallow a different fact from the same note.
             if status == "excerpt":
                 facts = [it.snippet for it in items
                          if it.source_rel == source_rel and it.status != "excerpt"]
-                if facts:
+                if facts or sn.startswith("...") or sn.endswith("..."):
                     sn = sanitize_untrusted_text(_distinct_excerpt(snippet, facts))
                     if not sn or "[filtered]" in sn.casefold():
                         return

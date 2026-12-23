@@ -613,6 +613,33 @@ def test_voice_keeps_a_warning_next_to_a_repeated_decision(tmp_path, monkeypatch
         bridge.close()
 
 
+@pytest.mark.parametrize("excerpt,expected", [
+    ("[Релиз] отменён...", ""),
+    ("...отменён только для тестовой группы.", ""),
+    ("...прошлый срок. [Релиз] после аудита. Запуск согласован...", "[Релиз] после аудита."),
+    ("[Релиз] только после аудита. Дата...", "[Релиз] только после аудита."),
+    ("...старый срок.\n[Релиз] отложен.", "[Релиз] отложен."),
+    ("[Релиз] отменён только для тестовой группы.", "[Релиз] отменён только для тестовой группы."),
+    ("[Релиз] отменён. " + "Проверить " * 36 + "только для тестовой группы.", ""),
+    ("...план.\n[Релиз] только после проверки.\nСогласовано...", "[Релиз] только после проверки."),
+])
+def test_voice_does_not_turn_clipped_excerpts_into_claims(tmp_path, monkeypatch, excerpt, expected):
+    vault, note, bridge = _revision_fixture(tmp_path)
+    row = {"rel": note.relative_to(vault).as_posix(), "snippet": excerpt}
+    try:
+        monkeypatch.setattr(bridge._ensure_projection(), "search_fts", lambda *args, **kwargs: [row])
+        evidence = bridge.query("Релиз")
+        answer = verify_grounded_response("[E1]", evidence)
+        if expected:
+            assert [item.snippet for item in evidence.items] == [expected]
+            assert answer.selected_ids == ("E1",) and expected in answer.spoken_text
+        else:
+            assert not evidence.items and not answer.selected_ids
+            assert "не нашёл подтверждений" in answer.spoken_text
+    finally:
+        bridge.close()
+
+
 def test_voice_preserves_distinct_facts_and_independent_excerpts(tmp_path, monkeypatch):
     vault, note, bridge = _revision_fixture(tmp_path)
     other = note.with_name("2026-12-14 Сроки.md")
