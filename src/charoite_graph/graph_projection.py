@@ -25,6 +25,7 @@ import pathlib
 import re
 import sqlite3
 import stat
+import threading
 import time
 
 from charoite_graph import frontmatter, owner_ledger
@@ -625,7 +626,13 @@ class GraphProjection:
         folded_dir = fold(rel_dir)
         return any(folded_dir == ex or folded_dir.startswith(ex + "/") for ex in exclude_folded)
 
-    def _walk_markdown(self) -> tuple[dict[str, tuple[pathlib.Path, int, int, bool]], int]:
+    @staticmethod
+    def _check_cancelled(cancel_event: threading.Event | None) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            # Unwind the transaction. A partial walk must never be treated as a complete inventory.
+            raise InterruptedError("projection sync cancelled")
+
+    def _walk_markdown(self, cancel_event: threading.Event | None = None) -> tuple[dict[str, tuple[pathlib.Path, int, int, bool]], int]:
         found: dict[str, tuple[pathlib.Path, int, int, bool]] = {}
         walk_errors = 0
         if not self.graph.is_dir():
@@ -640,6 +647,7 @@ class GraphProjection:
             walk_errors += 1
 
         for dirpath, dirnames, filenames in os.walk(root_str, onerror=_on_walk_error):
+            self._check_cancelled(cancel_event)
             rel_dir = os.path.relpath(dirpath, root_str).replace("\\", "/")
             if rel_dir == ".":
                 rel_dir = ""
@@ -658,6 +666,7 @@ class GraphProjection:
             dirnames[:] = kept_dirs
             in_archive = self._is_excluded_dir(rel_dir, exclude_folded)
             for fname in sorted(filenames):
+                self._check_cancelled(cancel_event)
                 if not fname.lower().endswith(".md") or fname.startswith("."):
                     continue
                 if self.schema.is_service_name(fname):
@@ -681,7 +690,7 @@ class GraphProjection:
                 found[rel] = (full, st.st_mtime_ns, st.st_size, in_archive)
         return found, walk_errors
 
-    def sync(self, *, min_interval_s: float = 0.0) -> SyncStats:
+    def sync(self, *, min_interval_s: float = 0.0, cancel_event: threading.Event | None = None) -> SyncStats:
         """Incrementally synchronize the SQLite projection with Markdown files on disk.
 
         Runs the disk walk under `BEGIN IMMEDIATE` so concurrent writers never apply
@@ -689,6 +698,7 @@ class GraphProjection:
         deletions so transient filesystem/iCloud errors never wipe live index rows.
         """
         t0 = time.monotonic()
+        self._check_cancelled(cancel_event)
         if min_interval_s > 0.0:
             with self._connect(write=False) as conn:
                 row = conn.execute("SELECT value FROM meta WHERE key = 'last_sync_ts'").fetchone()
@@ -703,7 +713,8 @@ class GraphProjection:
                                          walk_errors=0, skipped_ttl=True)
         added = updated = removed = unchanged = 0
         with self._connect(write=True) as conn:
-            disk, walk_errors = self._walk_markdown()
+            disk, walk_errors = self._walk_markdown() if cancel_event is None else self._walk_markdown(cancel_event)
+            self._check_cancelled(cancel_event)
             root_resolved = self.graph.resolve() if self.graph.is_dir() else self.graph
             existing = {
                 row["rel"]: (row["rowid"], row["mtime_ns"], row["size"])
@@ -713,6 +724,7 @@ class GraphProjection:
             if walk_errors == 0:
                 gone = [rel for rel in existing if rel not in disk]
                 for rel in gone:
+                    self._check_cancelled(cancel_event)
                     old_rowid = existing[rel][0]
                     conn.execute("DELETE FROM files WHERE rel = ?", (rel,))
                     conn.execute("DELETE FROM edges WHERE src_rel = ?", (rel,))
@@ -722,6 +734,7 @@ class GraphProjection:
                     removed += 1
 
             for rel, (full, mtime_ns, size, in_archive) in disk.items():
+                self._check_cancelled(cancel_event)
                 prev = existing.get(rel)
                 if prev is not None and (prev[1], prev[2]) == (mtime_ns, size):
                     unchanged += 1
@@ -798,9 +811,11 @@ class GraphProjection:
                     "INSERT INTO docs_fts (rowid, rel, title, body) VALUES (?, ?, ?, ?)",
                     (doc_rowid, rel, title, body_only),
                 )
+            self._check_cancelled(cancel_event)
             ledger_errors = self._sync_owner_ledger(
                 conn, facts_changed=(added > 0 or updated > 0 or removed > 0),
             )
+            self._check_cancelled(cancel_event)
             if walk_errors == 0:
                 conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('last_sync_ts', ?)",
                              (f"{time.time():.6f}",))
@@ -1044,8 +1059,13 @@ class GraphProjection:
             (esc, esc, include_archive),
         ).fetchone()
 
-    def search_fts(self, query: str, *, limit: int = 10, include_archive: bool = False) -> list[dict]:
-        """Full-text BM25 search over the SQLite FTS5 index."""
+    def search_fts(self, query: str, *, limit: int = 10, include_archive: bool = False,
+                   exclude_revised: bool = False) -> list[dict]:
+        """BM25 search. Raw snippets cannot distinguish a retired fact from adjacent prose.
+
+        Readers presenting an answer can omit these documents and rely on the
+        typed decision and loop APIs, which include the effective owner status.
+        """
         ftsq = _fts_query(query)
         if not ftsq or limit <= 0:
             return []
@@ -1055,8 +1075,10 @@ class GraphProjection:
                 "snippet(docs_fts, 2, '[', ']', '...', 24) AS snippet, bm25(docs_fts) AS rank "
                 "FROM docs_fts JOIN files f ON f.rel = docs_fts.rel "
                 "WHERE docs_fts MATCH ? AND f.stub_to = '' AND (? OR f.in_archive = 0) "
+                "AND (NOT ? OR NOT EXISTS (SELECT 1 FROM facts x WHERE x.rel = f.rel "
+                "AND x.effective_status NOT IN ('open', 'active'))) "
                 "ORDER BY rank ASC LIMIT ?",
-                (ftsq, include_archive, limit),
+                (ftsq, include_archive, exclude_revised, limit),
             ).fetchall()
             return [dict(r) for r in rows]
 

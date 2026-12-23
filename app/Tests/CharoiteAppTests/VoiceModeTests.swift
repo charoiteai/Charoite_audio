@@ -350,6 +350,64 @@ final class VoiceModeTests: XCTestCase {
         XCTAssertEqual(kills.first?.1, SIGKILL)
     }
 
+    func testMeetingWaitsForAlreadyDetachedWorkersAndFailsClosedOnTimeout() async throws {
+        var alive: Set<pid_t> = [400001, 400002]
+        let barrier = VoiceOutputBarrier(groupExists: { alive.contains($0) })
+        XCTAssertThrowsError(try barrier.register(pid: 1, group: 1))
+        XCTAssertThrowsError(try barrier.register(pid: 400001, group: 400000))
+        XCTAssertThrowsError(try barrier.register(pid: getpgrp(), group: getpgrp()))
+        for group in alive {
+            try barrier.register(pid: group, group: group)
+        }
+        var result: Bool?
+        barrier.whenSilent(timeout: .milliseconds(750)) { result = $0 }
+        XCTAssertNil(result)
+        alive.remove(400001)
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertNil(result, "a previous speech child still owns its group")
+        let timedOut: Bool = await withCheckedContinuation { done in
+            barrier.whenSilent(timeout: .zero) { done.resume(returning: $0) }
+        }
+        XCTAssertFalse(timedOut)
+        alive.removeAll()
+        try await Task.sleep(for: .milliseconds(75))
+        XCTAssertEqual(result, true)
+        result = nil
+        barrier.whenSilent { result = $0 }
+        XCTAssertEqual(result, true, "no delay when voice is inactive")
+    }
+
+    func testMeetingWaitsForTerminationOfStuckWorkerAndItsAudioChild() async throws {
+        // This private process group simulates a native call and a speech child
+        // that both ignore TERM. No microphone, speakers, or models are involved.
+        let worker = Process()
+        let pipe = Pipe()
+        worker.executableURL = URL(fileURLWithPath: "/bin/sh")
+        worker.arguments = ["-c", "trap '' TERM; /bin/sleep 4 & echo $!; wait"]
+        worker.standardOutput = pipe
+        worker.standardError = FileHandle.nullDevice
+        let reaper = VoiceProcessReaper(process: worker)
+        worker.terminationHandler = { process in
+            reaper.markExited()
+            process.terminationHandler = nil
+        }
+        try worker.run()
+        let pid = worker.processIdentifier
+        let childLine = pipe.fileHandleForReading.availableData
+        let child = try XCTUnwrap(pid_t(String(decoding: childLine, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)))
+        let barrier = VoiceOutputBarrier()
+        try barrier.register(pid: pid, group: getpgid(pid))
+        XCTAssertEqual(getpgid(child), pid)
+        reaper.requestStop(termDelay: 0, killDelay: 0.1)
+        let silent: Bool = await withCheckedContinuation { done in
+            barrier.whenSilent(timeout: .seconds(2)) { done.resume(returning: $0) }
+        }
+        XCTAssertTrue(silent)
+        XCTAssertFalse(worker.isRunning)
+        XCTAssertEqual(Darwin.kill(child, 0), -1)
+        XCTAssertEqual(errno, ESRCH)
+    }
+
     func testPythonVoiceTransportUsesPreparePythonAndNullStderr() {
         let root = URL(fileURLWithPath: "/tmp/charoite-voice-test-root")
         let proc = PythonVoiceTransport.makeProcess(root: root)
@@ -468,6 +526,65 @@ final class VoiceModeTests: XCTestCase {
         if case .error = service.phase {} else { XCTFail("expected error on missing meeting_active") }
         XCTAssertEqual(capture.startCount, 0)
         XCTAssertEqual(transport.terminateImmediatelyCount, 1)
+    }
+
+    func testAnswerIsReadableBeforeSpeechEndsAndSourceLinksCannotEscapeGraph() async throws {
+        let transport = FakeTransport()
+        let service = VoiceModeService(
+            makeTransport: { transport }, makeCapture: { FakeCapture() },
+            requestMicPermission: { $0(true) }, isMeetingActive: { false }, turnTimeout: 0.03
+        )
+        service.toggleRecordOrSend()
+        transport.emitLine(#"{"type":"ready","state":"idle","meeting_active":false}"#)
+        service.toggleRecordOrSend()
+        transport.emitLine(#"{"type":"answer_ready","answer_text":"Example","source_rels":["Docs/Test.md","Docs/../../outside.md"]}"#)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(service.phase, .processing)
+        XCTAssertEqual(service.currentTurn?.answerText, "Example")
+        XCTAssertEqual(service.currentTurn?.sources.map(\.rel), ["Docs/Test.md"])
+        transport.emitLine(#"{"type":"turn_done","answer_text":"Example","source_rels":["Docs/Test.md"]}"#)
+        XCTAssertEqual(service.phase, .ready)
+        XCTAssertEqual(service.currentTurn?.sources.map(\.rel), ["Docs/Test.md"])
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let docs = root.appendingPathComponent("Docs")
+        try FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = docs.appendingPathComponent("Test.md")
+        try Data("example".utf8).write(to: file)
+        XCTAssertEqual(SourceChipsRow.documentURL(graph: root, rel: "Docs/Test.md")?.path, file.resolvingSymlinksInPath().path)
+        XCTAssertNil(SourceChipsRow.documentURL(graph: root, rel: "Docs/../Docs/Test.md"))
+        try FileManager.default.createSymbolicLink(at: docs.appendingPathComponent("Alias.md"), withDestinationURL: file)
+        XCTAssertNil(SourceChipsRow.documentURL(graph: root, rel: "Docs/Alias.md"))
+        service.closeSession()
+    }
+
+    func testCorruptReplyTerminatesTransportBeforeNextQuestion() {
+        let first = FakeTransport()
+        let second = FakeTransport()
+        var remaining = [first, second]
+        let service = VoiceModeService(
+            makeTransport: { remaining.removeFirst() },
+            makeCapture: { FakeCapture() },
+            requestMicPermission: { $0(true) },
+            isMeetingActive: { false }
+        )
+        for transport in [first, second] {
+            service.toggleRecordOrSend()
+            transport.emitLine(#"{"type":"ready","state":"idle","meeting_active":false}"#)
+            service.toggleRecordOrSend()
+            XCTAssertEqual(service.phase, .processing)
+            if transport === first {
+                first.emitLine("{")
+                guard case .error = service.phase else { return XCTFail("expected fatal framing error") }
+                XCTAssertEqual(first.terminateImmediatelyCount, 1)
+            }
+        }
+        first.emitLine(#"{"type":"turn_done","answer_text":"stale"}"#)
+        XCTAssertNil(service.currentTurn)
+        XCTAssertEqual(service.phase, .processing)
+        second.emitLine(#"{"type":"turn_done","answer_text":"current"}"#)
+        XCTAssertEqual(service.currentTurn?.answerText, "current")
+        service.closeSession()
     }
 
     func testWallClock30SecondTimerClosesMicEvenWithoutAudioSignal() async {

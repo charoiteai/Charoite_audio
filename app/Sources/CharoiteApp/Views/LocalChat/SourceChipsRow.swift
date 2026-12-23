@@ -55,9 +55,23 @@ struct SourceChipsRow: View {
                 return
             }
         }
-        if let graph = AppSettings.graphDir {
-            NSWorkspace.shared.open(graph.appendingPathComponent(source.rel))
+        if let graph = AppSettings.graphDir, let file = Self.documentURL(graph: graph, rel: source.rel) {
+            NSWorkspace.shared.open(file)
         }
+    }
+
+    /// Validate at click time. A graph entry may have changed since the answer arrived.
+    static func documentURL(graph: URL, rel: String) -> URL? {
+        let parts = rel.components(separatedBy: "/")
+        guard rel.hasSuffix(".md"), !rel.contains("\\"),
+              !parts.contains(where: { $0.isEmpty || $0.hasPrefix(".") }) else { return nil }
+        let root = graph.standardizedFileURL.resolvingSymlinksInPath()
+        let candidate = root.appendingPathComponent(rel)
+        guard candidate.resolvingSymlinksInPath().path == candidate.path,
+              let attrs = try? FileManager.default.attributesOfItem(atPath: candidate.path),
+              attrs[.type] as? FileAttributeType == .typeRegular,
+              attrs[.referenceCount] as? Int == 1 else { return nil }
+        return candidate
     }
 }
 

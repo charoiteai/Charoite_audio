@@ -33,6 +33,7 @@ struct VoiceTurnEntry: Identifiable, Equatable {
     let id: UUID
     var userText: String
     var answerText: String
+    var sources: [MemoryScreenPolicy.Source]
     var error: String
     var interrupted: Bool
     var pausedForMeeting: Bool
@@ -41,6 +42,7 @@ struct VoiceTurnEntry: Identifiable, Equatable {
         id: UUID = UUID(),
         userText: String = "",
         answerText: String = "",
+        sources: [MemoryScreenPolicy.Source] = [],
         error: String = "",
         interrupted: Bool = false,
         pausedForMeeting: Bool = false
@@ -48,6 +50,7 @@ struct VoiceTurnEntry: Identifiable, Equatable {
         self.id = id
         self.userText = userText
         self.answerText = answerText
+        self.sources = sources
         self.error = error
         self.interrupted = interrupted
         self.pausedForMeeting = pausedForMeeting
@@ -57,6 +60,7 @@ struct VoiceTurnEntry: Identifiable, Equatable {
 /// Events emitted by `src/voice.py --mode ndjson --force` on stdout.
 enum VoiceEvent: Equatable {
     case ready(state: String, meetingActive: Bool)
+    case answerReady(VoiceTurnEntry)
     case turnDone(VoiceTurnEntry)
     case error(String)
     case meetingPaused(reason: String)
@@ -117,15 +121,25 @@ enum VoiceEvent: Equatable {
                 ))
             }
             return .ready(state: state, meetingActive: meetingActive)
-        case "turn_done":
+        case "answer_ready", "turn_done":
+            let paths = (obj["source_rels"] as? [String]) ?? []
+            let sources = paths.prefix(2).compactMap { rel -> MemoryScreenPolicy.Source? in
+                let parts = rel.components(separatedBy: "/")
+                guard parts.count >= 2, GraphFolders.all.contains(parts[0]), rel.hasSuffix(".md"),
+                      !parts.contains(where: { $0.isEmpty || $0.hasPrefix(".") }),
+                      !rel.contains("\\"), rel.rangeOfCharacter(from: .controlCharacters) == nil,
+                      !GraphFolders.isChatExcluded(rel) else { return nil }
+                return MemoryScreenPolicy.Source(rel: rel, kind: MemoryScreenPolicy.kind(of: rel))
+            }
             let entry = VoiceTurnEntry(
                 userText: (obj["user_text"] as? String) ?? "",
                 answerText: (obj["answer_text"] as? String) ?? "",
+                sources: sources,
                 error: explain((obj["error"] as? String) ?? ""),
                 interrupted: strictBool(obj["interrupted"]) ?? false,
                 pausedForMeeting: strictBool(obj["paused_for_meeting"]) ?? false
             )
-            return .turnDone(entry)
+            return type == "answer_ready" ? .answerReady(entry) : .turnDone(entry)
         case "error":
             let code = (obj["error"] as? String) ?? "unknown"
             if code == "meeting_active" { return .meetingPaused(reason: code) }

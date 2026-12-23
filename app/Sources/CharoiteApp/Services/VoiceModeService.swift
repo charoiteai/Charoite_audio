@@ -79,7 +79,7 @@ final class VoiceModeService: ObservableObject {
         requestMicPermission: @escaping @MainActor (@escaping @MainActor (Bool) -> Void) -> Void = VoiceModeService.defaultMicPermission,
         isMeetingActive: @escaping @MainActor () -> Bool = { SuflerService.shared.hasActiveLifecycle },
         readyTimeout: TimeInterval = 12.0,
-        turnTimeout: TimeInterval = 60.0,
+        turnTimeout: TimeInterval = 100.0,
         maxRecordingDuration: TimeInterval = VoicePCMBuffer.maxDurationSeconds
     ) {
         self.makeTransport = makeTransport
@@ -358,6 +358,12 @@ final class VoiceModeService: ObservableObject {
         case .meetingPaused:
             stopImmediately(reason: .meetingPausedEvent)
 
+        case .answerReady(let entry):
+            guard phase == .processing, currentTurn == nil, !entry.answerText.isEmpty else { return }
+            currentTurn = entry
+            statusText = L.t("Озвучиваю ответ…", "Reading the answer…", "正在朗读回答…")
+            armTimeout(180, for: .processing)
+
         case .turnDone(let entry):
             guard phase == .processing else { return }
             cancelTimeout()
@@ -376,16 +382,9 @@ final class VoiceModeService: ObservableObject {
             }
 
         case .error(let message):
-            if phase == .startingProcess {
-                failAndTerminate(message)
-            } else {
-                cancelTimeout()
-                if phase == .recording {
-                    stopAndDiscardCapture()
-                }
-                phase = transport != nil ? .ready : .error(message)
-                statusText = message
-            }
+            // A corrupted line loses turn boundaries. Never associate a late
+            // reply with the next recording, even for recoverable STT errors.
+            failAndTerminate(message)
 
         case .ignored:
             break

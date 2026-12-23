@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import dataclasses
 import pathlib
+import threading
 
 import pytest
 
 import charoite_schema
+from charoite_graph import graph_projection, owner_ledger
 from charoite_voice.duplex import (
     BargeInAction,
     DuplexStateMachine,
@@ -519,3 +521,75 @@ def test_smart_turn_does_not_load_weights_for_button_driven_input(tmp_path, monk
     for _ in range(2):
         detector.check(silence_s=0.8, audio_16k=np.zeros(1600))
     assert attempts == [path]
+
+
+def _revision_fixture(tmp_path):
+    vault = tmp_path / "vault"
+    (vault / "Встречи").mkdir(parents=True)
+    note = vault / "Встречи" / "2026-12-12 Релиз.md"
+    note.write_text(
+        "---\ndate: 2026-12-12\ntype: meeting\n---\n# Релиз\n\n"
+        "## Решения\n- Решили перенести релиз Альфа на 2026-12-18.\n\n"
+        "## Открытые вопросы\n- [ ] Проверить миграцию Бета.\n", encoding="utf-8",
+    )
+    return vault, note, ReadOnlyMemoryBridge(graph_dir=vault, cache_dir=tmp_path / "cache")
+
+
+@pytest.mark.parametrize("action,question,needle", [
+    ("reject", "Что решили по релизу Альфа?", "2026-12-18"),
+    ("close_loop", "Какие открытые задачи по миграции Бета?", "миграцию Бета"),
+])
+def test_owner_action_cannot_be_undone_by_raw_fts(tmp_path, action, question, needle):
+    vault, note, bridge = _revision_fixture(tmp_path)
+    original = note.read_bytes()
+    before = bridge.query(question)
+    assert any(needle in item.snippet for item in before.items)
+    proj = bridge._ensure_projection()
+    facts = proj.decisions() if action == "reject" else proj.open_loops()
+    fact = next(row for row in facts if needle in row["text"])
+    owner_ledger.append_owner_act(vault, owner_ledger.OwnerAct(
+        acted_at="2026-12-19T09:10:00Z", action=action, target_fact_id=fact["fact_id"], reason="Уточнение",
+    ))
+    after = bridge.query(question)
+    assert after.verdict == EvidenceVerdict.EMPTY
+    assert not after.items
+    term = "Альфа" if action == "reject" else "Бета"
+    assert proj.search_fts(term)
+    assert not proj.search_fts(term, exclude_revised=True)
+    assert note.read_bytes() == original
+
+
+@pytest.mark.parametrize("warm", [True, False])
+def test_broken_owner_ledger_never_returns_unchecked_snippets(tmp_path, warm):
+    vault, _, bridge = _revision_fixture(tmp_path)
+    if warm:
+        assert bridge.query("релиз Альфа").items
+    ledger = owner_ledger.ledger_path(vault)
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    ledger.write_bytes(b"\xff\xfe")
+    for _ in range(2):
+        result = bridge.query("Что решили по релизу Альфа?")
+        assert result.verdict == EvidenceVerdict.UNAVAILABLE
+        assert not result.items and not result.graph_available
+
+
+def test_cancel_mid_projection_rolls_back_and_next_turn_retries(tmp_path, monkeypatch):
+    _, note, bridge = _revision_fixture(tmp_path)
+    assert bridge.query("релиз Альфа").items
+    proj = bridge._ensure_projection()
+    note.write_text(note.read_text(encoding="utf-8").replace("Альфа", "Сапфир"), encoding="utf-8")
+    event = threading.Event()
+    read_file = graph_projection._read_no_follow
+
+    def cancel_during_read(*args):
+        data = read_file(*args)
+        event.set()
+        return data
+
+    with monkeypatch.context() as patch:
+        patch.setattr(graph_projection, "_read_no_follow", cancel_during_read)
+        result = bridge.query("релиз Сапфир", cancel_event=event)
+    assert not result.items and event.is_set()
+    assert proj.search_fts("Альфа") and not proj.search_fts("Сапфир")
+    assert bridge.query("релиз Сапфир").items
+    assert not proj.search_fts("Альфа")

@@ -230,6 +230,7 @@ class TurnTelemetry:
     used_fallback: bool = False
     violations: tuple[str, ...] = ()
     selected_ids: tuple[str, ...] = ()
+    source_rels: tuple[str, ...] = ()
     eot_to_ack_ms: float | None = None
     eot_to_first_audio_ms: float | None = None
     total_turn_ms: float = 0.0
@@ -651,6 +652,7 @@ class VoiceEngine:
             tel.grounded = verified.grounded
             tel.used_fallback = verified.used_fallback
             tel.answer_text = verified.spoken_text
+            self._emit_answer(tel, cancel_ev)
             self._speak_checked(epoch, verified.spoken_text, t_eot, tel, cancel_ev=cancel_ev)
             return
 
@@ -699,6 +701,11 @@ class VoiceEngine:
         tel.violations = verified.violations
         tel.selected_ids = verified.selected_ids
         tel.answer_text = verified.spoken_text
+        # Only verified cards actually read out, never paths from the model.
+        by_id = {item.evidence_id: item for item in ev.items}
+        sources = ev.items[:2] if verified.used_fallback else tuple(by_id[i] for i in verified.selected_ids)
+        tel.source_rels = tuple(dict.fromkeys(item.source_rel for item in sources if item.source_rel))
+        self._emit_answer(tel, cancel_ev)
 
         chunker = SentenceChunker()
         for sent in chunker.feed(verified.spoken_text):
@@ -707,6 +714,13 @@ class VoiceEngine:
         tail = chunker.flush()
         if tail:
             self._speak_checked(epoch, tail, t_eot, tel, cancel_ev=cancel_ev)
+
+    def _emit_answer(self, tel: TurnTelemetry, cancel_ev: threading.Event) -> None:
+        """Let the user verify a completed answer while speech is playing."""
+        if not self._is_stale(tel.epoch, cancel_ev):
+            self._emit({"type": "answer_ready", "user_text": tel.user_text,
+                        "answer_text": tel.answer_text, "source_rels": tel.source_rels,
+                        "turn_id": tel.turn_id, "epoch": tel.epoch})
 
     def _speak_checked(
         self,

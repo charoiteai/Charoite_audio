@@ -299,13 +299,13 @@ final class SuflerService: ObservableObject {
     }
 
     func start(preserveUI: Bool = false) {
-        // Изолированный голосовой режим обязан освободить микрофон, процесс и
-        // озвучку синхронно ДО старта записи встречи.
-        VoiceModeService.shared.stopImmediately(reason: .meetingStarted)
         // Состояние меняется синхронно до первого permission/await. Поэтому
         // второй клик, URL command или notification не создаст второй capture.
         guard let token = lifecycleGate.beginStart() else { return }
         publishLifecycle()
+        // Микрофон закрывается сразу. До захвата ждём также завершения
+        // голосового процесса и озвучки, в том числе от уже закрытой панели.
+        VoiceModeService.shared.stopImmediately(reason: .meetingStarted)
         userStopped = false
         autostopReason = nil
         pipelineHealth = PipelineHealthMonitor()
@@ -329,7 +329,17 @@ final class SuflerService: ObservableObject {
                 self.beginFailedStartCleanup(token: token)
                 return
             }
-            self.continueStart(token: token, preserveUI: preserveUI)
+            VoiceOutputBarrier.shared.whenSilent { [weak self] silent in
+                guard let self, self.lifecycleGate.owns(token, in: .starting) else { return }
+                guard silent else {
+                    self.fail(L.t("Озвучка ещё завершается. Повторите запуск записи",
+                                  "Speech is still stopping. Try starting the recording again",
+                                  "语音播放正在停止，请重试开始录音"))
+                    self.beginFailedStartCleanup(token: token)
+                    return
+                }
+                self.continueStart(token: token, preserveUI: preserveUI)
+            }
         }
     }
 

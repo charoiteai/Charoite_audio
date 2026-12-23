@@ -331,8 +331,11 @@ class ReadOnlyMemoryBridge:
 
         scope_notes: list[str] = []
         try:
-            if proj.sync(min_interval_s=0.0).walk_errors:
+            stats = proj.sync(cancel_event=cancel_event)
+            if stats.walk_errors or stats.ledger_errors:
                 raise OSError("incomplete graph scan")
+        except InterruptedError:
+            return MemoryEvidence(query=text, verdict=EvidenceVerdict.EMPTY, items=(), scope_note="поиск отменён")
         except (OSError, ValueError):
             return MemoryEvidence(
                 query=text, verdict=EvidenceVerdict.UNAVAILABLE, items=(),
@@ -441,12 +444,16 @@ class ReadOnlyMemoryBridge:
                 fts_queries.append(tok)
         fts_rows: list[dict] = []
         for fq in fts_queries:
-            fts_rows = proj.search_fts(fq, limit=self._max_items, include_archive=include_archive)
+            if cancel_event is not None and cancel_event.is_set():
+                return MemoryEvidence(query=text, verdict=EvidenceVerdict.EMPTY, items=(), scope_note="поиск отменён")
+            fts_rows = proj.search_fts(fq, limit=self._max_items, include_archive=include_archive, exclude_revised=True)
             if fts_rows:
                 break
         if not items and not fts_rows and not include_archive:
             for fq in fts_queries:
-                fts_rows = proj.search_fts(fq, limit=self._max_items, include_archive=True)
+                if cancel_event is not None and cancel_event.is_set():
+                    return MemoryEvidence(query=text, verdict=EvidenceVerdict.EMPTY, items=(), scope_note="поиск отменён")
+                fts_rows = proj.search_fts(fq, limit=self._max_items, include_archive=True, exclude_revised=True)
                 if fts_rows:
                     include_archive = True
                     break
@@ -456,7 +463,7 @@ class ReadOnlyMemoryBridge:
                 row.get("title", ""),
                 "archive" if row.get("in_archive") else row.get("role", "note"),
                 row.get("doc_date", ""),
-                "active",
+                "excerpt",
                 row.get("snippet", ""),
             )
 
