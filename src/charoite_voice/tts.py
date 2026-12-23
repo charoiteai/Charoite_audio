@@ -15,22 +15,20 @@ from __future__ import annotations
 import dataclasses
 import datetime
 import math
-import os
 import pathlib
 import re
-import stat
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from collections.abc import Callable
+from contextlib import ExitStack
 from typing import Any, Protocol
 
 import requests
 
-import file_locks
 import privacy
 from charoite_voice.config import validate_loopback_url
+from charoite_voice.meeting import _speech_lock
 
 
 _MONTHS = (
@@ -167,32 +165,6 @@ class _MacOSSayHandle:
             pass
 
 
-@contextmanager
-def _speech_lock(root: pathlib.Path | None) -> Iterator[tuple[int, ...]]:
-    """Exclude meeting capture through PCM drain or the last inherited say descriptor."""
-    if root is None or os.name != "posix":
-        yield ()
-        return
-    logs = root / "logs"
-    logs.mkdir(mode=0o700, exist_ok=True)
-    directory = os.open(logs, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        fd = os.open("voice-output.lock", os.O_RDONLY | os.O_CREAT | os.O_NONBLOCK | os.O_NOFOLLOW,
-                     0o600, dir_fd=directory)
-    finally:
-        os.close(directory)
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise OSError("invalid speech lock")
-        file_locks.flock(fd, file_locks.LOCK_SH | file_locks.LOCK_NB)
-        yield (fd,)
-    finally:
-        # Never LOCK_UN here. The shared open file description belongs to the
-        # playback child until its last descriptor is closed.
-        os.close(fd)
-
-
 class MacOSSayBackend:
     """Zero-dependency built-in Russian TTS on macOS (e.g., ``Milena``).
 
@@ -254,12 +226,19 @@ class MacOSSayBackend:
 class _PCMPlaybackHandle:
     """PCM audio playback handle backed by ``sounddevice`` with immediate abort."""
 
+    # If PortAudio can confirm neither abort nor close, keep the stream, its
+    # callback and its shared lock alive until the voice process exits. A second
+    # stream cannot safely be started on a device in this state.
+    _unconfirmed: _PCMPlaybackHandle | None = None
+
     def __init__(
         self, pcm_bytes: bytes, samplerate: int, *, started_ts: float, data_root: pathlib.Path | None = None,
     ) -> None:
         import numpy as np
         import sounddevice as sd
 
+        if _PCMPlaybackHandle._unconfirmed is not None:
+            raise RuntimeError("audio device shutdown not confirmed")
         self._started_ts = started_ts
         self._done = threading.Event()
         self._lock = threading.Lock()
@@ -298,12 +277,12 @@ class _PCMPlaybackHandle:
                 callback=_cb,
                 finished_callback=self._done.set,
             )
-            try:
-                self._stream.start()
-            except Exception:
-                self._stream.close()
-                raise
             self._lease = lease.pop_all()
+        try:
+            self._stream.start()
+        except Exception:
+            self._close_stream()
+            raise
 
     @property
     def started_ts(self) -> float:
@@ -320,27 +299,31 @@ class _PCMPlaybackHandle:
             self._ducked = bool(ducked)
 
     def stop_immediate(self) -> None:
-        with self._lock:
-            self._stopped = True
-        self._done.set()
         self._close_stream()
+        self._done.set()
 
     def _close_stream(self) -> None:
         with self._lock:
             if self._closed:
                 return
             self._closed = True
+            self._stopped = True
             stream = self._stream
+        # sounddevice ignores PortAudio errors by default. Either successful
+        # operation confirms silence, as does a normal finished_callback.
         try:
-            stream.abort()
-        except Exception:  # noqa: BLE001 — audio device cleanup
-            pass
+            stream.abort(ignore_errors=False)
+        except Exception:  # noqa: BLE001 — still try close on a failed abort
+            aborted = False
+        else:
+            aborted = True
         try:
-            stream.close()
-        except Exception:  # noqa: BLE001 — audio device cleanup
-            pass
-        finally:
-            self._lease.close()
+            stream.close(ignore_errors=False)
+        except Exception:  # noqa: BLE001 — retain ownership if output may still be live
+            if not aborted and not self._done.is_set():
+                _PCMPlaybackHandle._unconfirmed = self
+                return
+        self._lease.close()
 
 
 class LocalHttpTTSBackend:

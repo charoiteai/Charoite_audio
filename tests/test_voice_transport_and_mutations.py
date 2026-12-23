@@ -614,10 +614,12 @@ def test_pcm_waits_for_device_to_drain_before_closing(monkeypatch):
         def start(self):
             pass
 
-        def abort(self):
+        def abort(self, *, ignore_errors):
+            assert not ignore_errors
             seen.append("abort")
 
-        def close(self):
+        def close(self, *, ignore_errors):
+            assert not ignore_errors
             seen.append("close")
 
     monkeypatch.setitem(sys.modules, "sounddevice", SimpleNamespace(OutputStream=Output, CallbackStop=Stop))
@@ -665,10 +667,12 @@ def test_recording_excludes_prepared_neural_speech_until_device_is_closed(tmp_pa
             if end == "error":
                 raise OSError("device unavailable")
 
-        def abort(self):
+        def abort(self, *, ignore_errors):
+            assert not ignore_errors
             pass
 
-        def close(self):
+        def close(self, *, ignore_errors):
+            assert not ignore_errors
             assert_busy()
             opened.append("closed")
 
@@ -695,6 +699,95 @@ def test_recording_excludes_prepared_neural_speech_until_device_is_closed(tmp_pa
     with marker.open("rb") as after:
         file_locks.flock(after.fileno(), file_locks.LOCK_EX | file_locks.LOCK_NB)
     assert marker.stat().st_size == 0
+
+
+@pytest.mark.parametrize("kind", ["macos_say", "local_http"])
+def test_daemon_still_recording_after_app_exit_rejects_late_reply(tmp_path, monkeypatch, kind):
+    import os
+    import sys
+
+    import file_locks
+    from charoite_voice.engine import build_tts_backend, fail_closed_meeting_probe
+
+    if os.name != "posix":
+        pytest.skip("macOS playback uses POSIX file descriptors")
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    daemon = logs / "daemon.lock"
+    daemon.touch()
+    cfg = VoiceConfig(tts_backend=kind, tts_url="http://127.0.0.1:8880")
+    backend = build_tts_backend(cfg, data_root=tmp_path)
+    assert not fail_closed_meeting_probe(tmp_path)
+    opened = []
+
+    def forbidden(*args, **kwargs):
+        opened.append(True)
+        raise AssertionError("late playback")
+
+    monkeypatch.setattr("charoite_voice.tts.subprocess.Popen", forbidden)
+    monkeypatch.setitem(sys.modules, "sounddevice", SimpleNamespace(OutputStream=forbidden))
+    # A meeting started after the first probe. The app's exclusive lock
+    # disappeared in a crash, but the daemon still owns the microphone.
+    with daemon.open("rb") as owner:
+        file_locks.flock(owner.fileno(), file_locks.LOCK_EX | file_locks.LOCK_NB)
+        with pytest.raises(BlockingIOError, match="recording daemon"):
+            backend.start_prepared("Вопрос" if kind == "macos_say" else bytes(16))
+        assert not opened
+        with (logs / "voice-output.lock").open("rb") as other:
+            file_locks.flock(other.fileno(), file_locks.LOCK_EX | file_locks.LOCK_NB)
+    assert not fail_closed_meeting_probe(tmp_path)
+
+
+@pytest.mark.parametrize("failed", [{"abort"}, {"close"}, {"abort", "close"}])
+def test_only_confirmed_pcm_shutdown_releases_the_output_lock(tmp_path, monkeypatch, failed):
+    import os
+    import sys
+
+    import file_locks
+    from charoite_voice.tts import _PCMPlaybackHandle
+
+    if os.name != "posix":
+        pytest.skip("macOS playback uses POSIX file descriptors")
+    attempts = []
+
+    class Output:
+        def __init__(self, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+        def abort(self, ignore_errors=True):
+            attempts.append(("abort", ignore_errors))
+            if not ignore_errors and "abort" in failed:
+                raise OSError("abort")
+
+        def close(self, ignore_errors=True):
+            attempts.append(("close", ignore_errors))
+            if not ignore_errors and "close" in failed:
+                raise OSError("close")
+
+    monkeypatch.setitem(sys.modules, "sounddevice", SimpleNamespace(OutputStream=Output))
+    monkeypatch.setattr(_PCMPlaybackHandle, "_unconfirmed", None, raising=False)
+    handle = _PCMPlaybackHandle(bytes(16), 24000, started_ts=0, data_root=tmp_path)
+    handle.stop_immediate()
+    try:
+        assert attempts == [("abort", False), ("close", False)]
+        assert handle.wait(timeout=0)
+        with (tmp_path / "logs" / "voice-output.lock").open("rb") as check:
+            if len(failed) == 2:
+                assert _PCMPlaybackHandle._unconfirmed is handle
+                with pytest.raises(BlockingIOError):
+                    file_locks.flock(check.fileno(), file_locks.LOCK_EX | file_locks.LOCK_NB)
+                with pytest.raises(RuntimeError, match="shutdown not confirmed"):
+                    _PCMPlaybackHandle(bytes(16), 24000, started_ts=0, data_root=tmp_path)
+            else:
+                assert _PCMPlaybackHandle._unconfirmed is None
+                file_locks.flock(check.fileno(), file_locks.LOCK_EX | file_locks.LOCK_NB)
+    finally:
+        # Release only this synthetic stand-in for worker exit.
+        if _PCMPlaybackHandle._unconfirmed is handle:
+            handle._lease.close()
 
 
 def test_bad_terminal_frames_never_look_complete():
@@ -768,6 +861,7 @@ def test_speaker_inherits_content_free_lock_until_exit(tmp_path, monkeypatch):
     backend.start_prepared("Проверка")
     marker = tmp_path / "logs" / "voice-output.lock"
     try:
+        assert marker.parent.stat().st_mode & 0o777 == 0o700
         assert marker.stat().st_size == 0 and marker.stat().st_mode & 0o777 == 0o600
         with marker.open("rb") as check, pytest.raises(BlockingIOError):
             file_locks.flock(check.fileno(), file_locks.LOCK_EX | file_locks.LOCK_NB)

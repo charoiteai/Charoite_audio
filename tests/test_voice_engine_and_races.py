@@ -379,7 +379,7 @@ def test_fail_closed_meeting_probe_detects_flock_and_raises_on_io_error(tmp_path
         fail_closed_meeting_probe(tmp_path)
 
     # PermissionError / unreadable lock -> raises (so MeetingGuard fails closed!).
-    monkeypatch.setattr("charoite_voice.engine.os.open", lambda *_a, **_k: (_ for _ in ()).throw(PermissionError("denied")))
+    monkeypatch.setattr("charoite_voice.meeting.os.open", lambda *_a, **_k: (_ for _ in ()).throw(PermissionError("denied")))
     try:
         fail_closed_meeting_probe(tmp_path)
         assert False, "expected PermissionError"
