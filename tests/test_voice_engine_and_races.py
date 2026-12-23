@@ -753,6 +753,18 @@ def test_benchmark_counts_verified_model_selection_separately_from_safe_fallback
     assert ok["fallback_turns"] == ok["failed_rounds"] == 0
     assert ok["adversarial_hallucinations_caught"] and ok["tts_backend"] == "simulated"
 
+    handle = VoiceEngine.handle_utterance
+
+    def repeat_answer(self, *args, **kwargs):
+        turn = handle(self, *args, **kwargs)
+        turn.answer_text += " " + turn.answer_text
+        return turn
+
+    with monkeypatch.context() as patch:
+        patch.setattr(VoiceEngine, "handle_utterance", repeat_answer)
+        repeated = voice_bench.run_benchmark(**args)
+        assert repeated["grounded_model_turns"] == repeated["grounded_turns_safe"] == "0/1"
+
     def hallucinate(self, *, tier, **kwargs):
         yield "[E99]" if tier == "deep" else "Привет!"
 

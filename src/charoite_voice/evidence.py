@@ -228,6 +228,11 @@ def _safe_source(graph_dir: pathlib.Path, rel_file: str) -> bool:
         return False
 
 
+def _comparison_text(text: str) -> str:
+    """Ignore FTS5 highlights and Markdown only when comparing snippets."""
+    return clean_for_speech(text).replace("[", "").replace("]", "").casefold()
+
+
 class ReadOnlyMemoryBridge:
     """Read-only bridge into Charoite's Markdown graph via SQLite projection & dossier index.
 
@@ -340,7 +345,17 @@ class ReadOnlyMemoryBridge:
             sn = sanitize_untrusted_text(snippet)
             if not sn or "[filtered]" in sn.casefold():
                 return
-            key = (source_rel, sn[:80].lower())
+            # FTS5 surrounds hits with square brackets. Don't offer the model
+            # a second ID for a whole paragraph echoing an indexed fact.
+            if status == "excerpt":
+                excerpt = _comparison_text(sn)
+                for prior in items:
+                    if prior.source_rel != source_rel or prior.status == "excerpt":
+                        continue
+                    fact = _comparison_text(prior.snippet)
+                    if len(fact.split()) >= 3 and f" {fact} " in f" {excerpt} ":
+                        return
+            key = (source_rel, sn.casefold())
             if key in seen_keys:
                 return
             seen_keys.add(key)
