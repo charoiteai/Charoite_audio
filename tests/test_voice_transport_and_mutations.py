@@ -632,6 +632,71 @@ def test_pcm_waits_for_device_to_drain_before_closing(monkeypatch):
     assert seen[1:] == ["abort", "close"]
 
 
+@pytest.mark.parametrize("end", ["drain", "stop", "error"])
+def test_recording_excludes_prepared_neural_speech_until_device_is_closed(tmp_path, monkeypatch, end):
+    import os
+    import sys
+
+    import file_locks
+    from charoite_voice.engine import build_tts_backend
+
+    if os.name != "posix":
+        pytest.skip("macOS speaker ownership uses POSIX file descriptors")
+    backend = build_tts_backend(
+        VoiceConfig(tts_backend="local_http", tts_url="http://127.0.0.1:8880"), data_root=tmp_path,
+    )
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    marker = logs / "voice-output.lock"
+    marker.touch(mode=0o600)
+    opened = []
+
+    def assert_busy():
+        with marker.open("rb") as check, pytest.raises(BlockingIOError):
+            file_locks.flock(check.fileno(), file_locks.LOCK_EX | file_locks.LOCK_NB)
+
+    class Output:
+        def __init__(self, **kwargs):
+            assert_busy()
+            self.finished = kwargs["finished_callback"]
+            opened.append(self)
+
+        def start(self):
+            if end == "error":
+                raise OSError("device unavailable")
+
+        def abort(self):
+            pass
+
+        def close(self):
+            assert_busy()
+            opened.append("closed")
+
+    monkeypatch.setitem(sys.modules, "sounddevice", SimpleNamespace(OutputStream=Output))
+    pcm = bytes(16)
+    with marker.open("rb") as meeting:
+        file_locks.flock(meeting.fileno(), file_locks.LOCK_EX | file_locks.LOCK_NB)
+        with pytest.raises(BlockingIOError):
+            backend.start_prepared(pcm)
+        assert not opened
+    if end == "error":
+        with pytest.raises(OSError, match="device unavailable"):
+            backend.start_prepared(pcm)
+    else:
+        handle = backend.start_prepared(pcm)
+        assert_busy()
+        if end == "stop":
+            handle.stop_immediate()
+        else:
+            opened[0].finished()
+            assert_busy()
+        assert handle.wait(timeout=0)
+    assert len(opened) == 2 and opened[1] == "closed"
+    with marker.open("rb") as after:
+        file_locks.flock(after.fileno(), file_locks.LOCK_EX | file_locks.LOCK_NB)
+    assert marker.stat().st_size == 0
+
+
 def test_bad_terminal_frames_never_look_complete():
     for terminal in ({"done": "true"}, {"done": True, "done_reason": "length"}):
         response = _FakeResp(200, lines=[json.dumps(terminal).encode()])

@@ -3,6 +3,19 @@ import Foundation
 /// Статусные флаги и подсказки — вынесены из `SuflerService.swift`: файл упёрся в
 /// потолок SwiftLint (1000 строк), а эти методы не трогают приватного состояния.
 extension SuflerService {
+    /// A cancelled start must never surface a stale warning or keep the output lock.
+    func acceptVoiceReservation(_ lock: FileHandle?, token: UUID) -> FileHandle? {
+        guard gateOwns(token, in: .starting) else { return nil }
+        guard let lock else {
+            fail(L.t("Не удалось убедиться, что озвучка остановлена. Повторите запуск записи",
+                     "Could not confirm that speech has stopped. Try starting the recording again",
+                     "无法确认语音播放已停止，请重试开始录音"))
+            beginFailedStartCleanup(token: token)
+            return nil
+        }
+        return lock
+    }
+
     func fail(_ text: String) {
         status = text
         statusIsError = true
