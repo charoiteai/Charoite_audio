@@ -379,7 +379,7 @@ class VoiceLLMClient:
         limit = num_predict if num_predict is not None else (
             self.fast_num_predict if tier == "fast" else self.deep_num_predict
         )
-        payload = {
+        payload: dict[str, str | bool | list[dict[str, str]] | dict[str, int | float]] = {
             "model": safe_model,
             "messages": messages,
             "stream": True,

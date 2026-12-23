@@ -369,7 +369,7 @@ class LocalHttpTTSBackend:
         """Fetch raw 16-bit mono PCM strictly from the loopback TTS endpoint."""
         safe_base = validate_loopback_url(self.base_url, field_name="voice.tts_url")
         url = f"{safe_base}/v1/audio/speech"
-        payload = {
+        payload: dict[str, str | float] = {
             "model": self.model,
             "voice": self.voice,
             "input": text,
