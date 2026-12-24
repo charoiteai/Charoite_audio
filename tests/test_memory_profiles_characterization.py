@@ -26,6 +26,7 @@ import json
 import pathlib
 import sys
 import textwrap
+import threading
 import types
 
 import pytest
@@ -272,12 +273,13 @@ class Harness:
             expand_lock=Lock(),
             system_base="БАЗА РОЛИ",
             voice_names={"S1": "Анна"},
+            voice_names_lock=threading.Lock(),
             emit=lambda obj: log.add("emit", obj),
             emit_error=lambda text, reason="": log.add("emit_error", text, reason),
             append_hint=lambda path, header, body: log.add("append_hint", header, body),
             dt=FixedDT,
         )
-        for name in ("gen_answer", "expand_topic", "live_context_loop"):
+        for name in ("_voice_names_snapshot", "gen_answer", "expand_topic", "live_context_loop"):
             exec(compile(_closure_source(name), f"<daemon.{name}>", "exec"), ns)  # noqa: S102
         self.ns = ns
 

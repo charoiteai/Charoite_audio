@@ -55,7 +55,9 @@ def test_any_judge_error_keeps_the_thesis_and_says_why(monkeypatch, capsys):
     is_dup, recent = _is_dup_thesis(fake, monkeypatch)
     recent.append("бюджет проекта согласован на два миллиона")
     assert is_dup("бюджет проекта согласован на два миллиона рублей") is False
-    assert "судья отказал (RuntimeError: ORT: invalid input) — тезис оставлен" in capsys.readouterr().out
+    cap = capsys.readouterr()
+    assert cap.out == ""
+    assert "судья отказал (RuntimeError: ORT: invalid input) — тезис оставлен" in cap.err
 
 
 @pytest.fixture
@@ -81,7 +83,9 @@ def test_switched_off_dedup_names_its_reason_once(real_nli, monkeypatch, capsys,
     recent.append("бюджет проекта согласован на два миллиона")
     for _ in range(3):
         assert is_dup("бюджет проекта согласован на два миллиона рублей") is False
-    lines = [ln for ln in capsys.readouterr().out.splitlines() if "тезис-дедуп выключен" in ln]
+    cap = capsys.readouterr()
+    assert cap.out == ""
+    lines = [ln for ln in cap.err.splitlines() if "тезис-дедуп выключен" in ln]
     assert len(lines) == 1 and reason in lines[0]
 
 

@@ -37,6 +37,7 @@ from __future__ import annotations
 import os
 import pathlib
 import platform
+import re
 import shutil
 import signal
 import subprocess
@@ -180,11 +181,14 @@ def probe(cfg: dict, timeout: float = PROBE_TIMEOUT) -> bool | str:
                 **privacy.proxies_for(url),
             )
         else:
+            from llm import LLM
             url = privacy.llm_base_url(cfg) + "/api/generate"
+            model_tag = cfg["llm"]["model"]
+            LLM.validate_local_model_tag(model_tag)
             r = requests.post(
                 url,
                 json={
-                    "model": cfg["llm"]["model"],
+                    "model": model_tag,
                     "prompt": "ok",
                     "stream": False,
                     "think": False,
@@ -195,6 +199,8 @@ def probe(cfg: dict, timeout: float = PROBE_TIMEOUT) -> bool | str:
                 timeout=timeout,
                 **privacy.proxies_for(url),
             )
+    except privacy.PrivacyRefused:
+        raise
     except requests.ReadTimeout:
         return SLOW
     except (requests.RequestException, RuntimeError, KeyError):
@@ -219,7 +225,8 @@ def strict_json(base: str, model: str, *, timeout: float = 90) -> tuple[str, str
     внутри функции: модуль зовут и там, где `llm` ещё не импортирован (как в
     облачной ветке `probe`).
     """
-    from llm import STRICT_UNKNOWN, strict_json_probe_body, strict_json_verdict
+    from llm import LLM, STRICT_UNKNOWN, strict_json_probe_body, strict_json_verdict
+    LLM.validate_local_model_tag(model)
     try:
         url = base + "/api/chat"
         body = strict_json_probe_body(model, chat_keep_alive(named_root(), base))
@@ -284,6 +291,7 @@ def _gui_restart() -> list[list[str]]:
 
 
 _sensor_reported = False
+_sensor_broken = False
 _sensor_worked = False        # хоть раз прочитали каталог аренд: с этого момента его отказ — не «никого»
 
 
@@ -302,10 +310,11 @@ def busy_with_ours(cfg: dict, *, now: float | None = None,
     и работал, а потом перестал (каталог снесён, права сменились) — тогда
     перезапуск держится до ручного `--restart-llm`: иначе каждый цикл SLOW
     кончался бы перезапуском под живую работу (круг 2 GLM, критика 1)."""
-    global _sensor_reported, _sensor_worked
+    global _sensor_reported, _sensor_broken, _sensor_worked
     try:
         leases = model_lease.live(_root(), server=_base_url(cfg), now=now)
     except Exception as exc:  # noqa: BLE001 — мусор в служебной папке не роняет решение о перезапуске
+        _sensor_broken = True
         if log is not None and not _sensor_reported:
             _sensor_reported = True
             log(f"LLM: аренды модели не прочитались ({model_lease.lease_dir(_root())}: "
@@ -314,12 +323,14 @@ def busy_with_ours(cfg: dict, *, now: float | None = None,
                    if _sensor_worked else "перезапуск решается как прежде, без них"))
         return None
     _sensor_worked = True
+    _sensor_broken = False
+    _sensor_reported = False
     return [x for x in leases if not x.get("stalled")]
 
 
 def sensor_broke() -> bool:
     """Сенсор аренд работал в этом процессе и перестал — kill без него не наш ход."""
-    return _sensor_worked and _sensor_reported
+    return _sensor_worked and _sensor_broken
 
 
 def _spare(cfg: dict, log: Callable[[str], None], *, force: bool) -> bool:
@@ -403,11 +414,99 @@ def _mlx_listener_pid(url: str) -> int | None:
         return None
 
 
+_PYTHON_BIN_RE = re.compile(r"^python(\d+(\.\d+)*)?(\.exe)?$")
+
+
+def _is_mlx_server_command(command: str) -> bool:
+    """Проверяет по разобранной командной строке, что запускается именно сервер mlx_lm.
+
+    Сопоставляет только команду запуска сервера (прямой бинарь, python `-m`,
+    либо python со скриптом `mlx_lm.server`/`mlx_lm server`), а не произвольную
+    подстроку в аргументах вроде `python -m http.server --directory mlx_lm.server`.
+    """
+    tokens = command.strip().split()
+    if not tokens:
+        return False
+
+    def _base(tok: str) -> str:
+        return tok.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
+
+    def _matches_module(mod: str, next_idx: int) -> bool:
+        if mod == "mlx_lm.server":
+            return True
+        return mod == "mlx_lm" and next_idx < len(tokens) and tokens[next_idx].lower() == "server"
+
+    head = _base(tokens[0])
+    if head in ("mlx_lm.server", "mlx-lm.server"):
+        return True
+    if head in ("mlx_lm", "mlx-lm"):
+        return len(tokens) >= 2 and tokens[1].lower() == "server"
+    if not _PYTHON_BIN_RE.match(head):
+        return False
+
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("-", "--"):
+            return False
+        if tok == "-c" or tok.startswith("-c"):
+            return False
+        if tok == "-m":
+            if i + 1 >= len(tokens):
+                return False
+            return _matches_module(tokens[i + 1].lower(), i + 2)
+        if tok.startswith("-m") and len(tok) > 2:
+            return _matches_module(tok[2:].lower(), i + 1)
+        if tok in ("-W", "-X", "--check-hash-based-pycs"):
+            i += 2
+            continue
+        if tok.startswith("-"):
+            if not tok.startswith("--"):
+                flags = tok[1:]
+                for pos, ch in enumerate(flags):
+                    if ch == "c":
+                        return False
+                    if ch == "m":
+                        rest = flags[pos + 1:]
+                        if rest:
+                            return _matches_module(rest.lower(), i + 1)
+                        if i + 1 >= len(tokens):
+                            return False
+                        return _matches_module(tokens[i + 1].lower(), i + 2)
+                    if ch in ("W", "X"):
+                        if pos + 1 == len(flags):
+                            i += 1
+                        break
+            i += 1
+            continue
+        script = _base(tok)
+        if script in ("mlx_lm.server", "mlx-lm.server"):
+            return True
+        if script in ("mlx_lm", "mlx-lm"):
+            return i + 1 < len(tokens) and tokens[i + 1].lower() == "server"
+        return False
+    return False
+
+
+def _is_mlx_server_pid(pid: int) -> bool:
+    """Проверяет по командной строке, что PID принадлежит mlx_lm.server, а не чужому сервису."""
+    try:
+        out = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "command="],
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if out.returncode != 0:
+        return False
+    return _is_mlx_server_command(out.stdout)
+
+
 def _restart_mlx(cfg: dict, log: Callable[[str], None], *, force: bool = False) -> bool:
     """Перезапуск mlx_lm.server: снять владельца порта, поднять свой процесс.
 
-    Убиваем ТОЛЬКО владельца порта из loopback-адреса конфига — это либо наш
-    прежний сервер, либо то, что мешает его поднять; SIGTERM, пауза, SIGKILL.
+    Убиваем ТОЛЬКО подтверждённый процесс `mlx_lm` на loopback-порту из конфига;
+    чужой процесс на порту не трогаем. SIGTERM, пауза, повторная сверка PID, SIGKILL.
     Новый сервер — отдельная сессия (переживает смерть демона), лог в
     logs/mlx_server.log: молча умерший сервер без лога — это снова «молчание
     вместо результата».
@@ -418,11 +517,17 @@ def _restart_mlx(cfg: dict, log: Callable[[str], None], *, force: bool = False) 
     url = privacy.mlx_base_url(cfg)
     pid = _mlx_listener_pid(url)
     if pid is not None:
+        if not _is_mlx_server_pid(pid):
+            log(f"mlx-server: порт занят чужим процессом (pid {pid}) — не убиваю")
+            return False
         log(f"mlx-server: снимаю владельца порта (pid {pid})")
         try:
             os.kill(pid, signal.SIGTERM)
             time.sleep(3)
             os.kill(pid, 0)          # ещё жив?
+            if not _is_mlx_server_pid(pid):
+                log(f"mlx-server: pid {pid} после ожидания больше не mlx_lm.server — SIGKILL отменён")
+                return False
             os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
         except (OSError, ProcessLookupError):
             pass                     # умер сам — то, чего и добивались

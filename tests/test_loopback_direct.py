@@ -58,11 +58,11 @@ def test_proxies_for_only_switches_the_proxy_off_for_loopback():
     assert privacy.proxies_for("http://127.0.0.1:11434/api/chat") == {
         "proxies": {"http": None, "https": None, "all": None}, "allow_redirects": False}
     assert privacy.proxies_for("http://[::1]:8100/x")["allow_redirects"] is False
-    assert privacy.proxies_for("https://api.example.com/v1") == {}
+    assert privacy.proxies_for("https://api.example.com/v1") == {"allow_redirects": False}
     # открытый http в свою сеть — тоже напрямую: политика пустила его, потому что он не уходит наружу (№522)
     assert privacy.proxies_for("http://192.168.0.7:11434")["proxies"]["all"] is None
-    assert privacy.proxies_for("https://192.168.0.7:11434") == {}
-    assert privacy.proxies_for("http://8.8.8.8:11434") == {}
+    assert privacy.proxies_for("https://192.168.0.7:11434") == {"allow_redirects": False}
+    assert privacy.proxies_for("http://8.8.8.8:11434") == {"allow_redirects": False}
 
 
 # --- слой 2: опыт с прокси и сервером ---------------------------------------
@@ -532,7 +532,7 @@ def test_an_ambiguous_authority_is_neither_loopback_nor_allowed(url):
     with pytest.raises(net.AmbiguousAddress):
         net.url_host(url)
     assert net.loopback_url(url) is False
-    assert privacy.proxies_for(url) == {}
+    assert privacy.proxies_for(url) == {"allow_redirects": False}
     for cfg_extra in ({}, {"allow_remote": True}):
         for env in ({}, {"CHAROITE_NO_CLOUD": "1"}):
             with pytest.raises(privacy.PrivacyRefused):

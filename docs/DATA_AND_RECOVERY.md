@@ -13,7 +13,7 @@ the only input for a retry.
 | Location | Contents | Lifetime | Purpose |
 |---|---|---|---|
 | `recordings/` | Separate microphone and system-audio PCM/WAV channels | `record_keep_days`, 2 days by default | Safety source for an accurate rebuild |
-| `data/sck/` | Raw capture streams the app writes during a session | Removed at a normal stop; leftovers of a crash — after `record_keep_days` | How live audio gets from the app to the daemon |
+| `data/sck/`, `data/audio_sessions/` | Raw capture streams the app writes during a session (macOS `.raw`, Windows `.pcm`) | Removed at a normal stop; leftovers of a crash — after `record_keep_days` | How live audio gets from the app to the daemon |
 | `transcripts/` | Live and final transcripts, minutes, hints and debrief | Until explicitly removed | Pipeline input and manual retry source |
 | `<graph_dir>/Встречи/` | Episode note with links and facts | Persistent | Canonical meeting memory in the graph |
 | `<graph_dir>/Встречи-архив/` | Readable meeting folder with summary, minutes, transcript and other layers | Persistent | Finder, Obsidian and sync result |
@@ -61,7 +61,7 @@ Automatic cleanup is limited to data documented as temporary:
 
 - PCM/WAV files in `recordings/` older than `audio.record_keep_days`,
   including `*.wav.part*` conversion temporaries;
-- raw capture streams a crash left in `data/sck/`, on the same window (the
+- raw capture streams a crash left in `data/sck/` (macOS) and `data/audio_sessions/` (Windows), on the same window (the
   live session's own folder is never touched);
 - `logs/graph_*.log`, `logs/cloud_review_*.log`, `logs/retry_*.log`, `logs/recover_*.log` and the live Nemotron shadow's `logs/nemotron_live_*` diagnostic logs, the shared graph-decision log `logs/graph_unlinked.log` with its rotated `logs/graph_unlinked.old` (removed once nothing has been written to it for the retention window; it is not cleaned line by line), and the import-cleanup output `logs/import_prune-*.log` on the same retention window (the rebuild lock files `logs/rebuild-*.pid` are left alone);
 - copies of imported recordings — the file in the import folder's `done/` and
