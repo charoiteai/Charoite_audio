@@ -103,11 +103,11 @@ Settings → Secrets and variables → Actions → New repository secret。证�
 
 ## 分支保护：什么会阻止合并，以及为什么
 
-`main` 上的必需检查是 **`lint`** 和 **`pytest (src/)`**。布局门禁（`scripts/layout_map.py --check`）是 `pytest (src/)` 的一个步骤，因此它同样阻止合并；即使 pytest 为红它也会运行，以免测试收集失败掩盖它的结论。其余检查只报告、不阻止：`pytest macOS (src/)`（同一套测试在产品平台 macOS 上运行，是必需检查的候选；在此之前，它的红色结果须在合并前阅读）、`analyze`、`mutation (changed lines)`、文档守卫、PR 标题检查、供应链 job、Swift 与 iOS 构建以及 Android job。这个简短的列表背后有两个有意的决定。
+`main` 上的必需检查是 **`lint`**、**`pytest (src/)`** 和 **`pytest macOS (src/)`**。布局门禁（`scripts/layout_map.py --check`）是 `pytest (src/)` 的一个步骤，因此它同样阻止合并；即使 pytest 为红它也会运行，以免测试收集失败掩盖它的结论。其余检查只报告、不阻止：`analyze`、文档守卫、PR 标题检查、供应链 job、Swift 与 iOS 构建以及 Android job。变异测试改在 `nightly.yml` 中按夜间和手动触发异步运行，不阻塞 PR 交付。这个简短的列表背后有两个有意的决定。
 
 **测试现在会阻止合并。** 此前并不会：必需检查是 `lint` 和 `analyze`，因此失败的 `pytest` 也能顺利合并。全部 123 个测试都只是参考性的，包括守护隐私承诺的那些哨兵。
 
-**`analyze`（CodeQL）是参考性的，而非必需。** 它由 `pull_request` 事件触发；而对于与 `main` 冲突的 PR，GitHub 不会创建 merge ref，因此根本不会启动任何 `pull_request` 工作流。必需的检查上下文永远不会到达，PR 会永远卡在 “Expected — Waiting for status to be reported”，而且无从重跑。这正是过去那些“幽灵检查”的全部原因——只能靠从 `main` 重建分支来解决。`lint` 和 `pytest` 也会在 `push` 时运行，所以即使 PR 存在冲突，它们的上下文依然存在。所有只在 `pull_request` 上运行的 job ——`mutation (changed lines)`、文档守卫、PR 标题检查、dependency review——同理，因此也保持参考性；红了仍要在合并前读一遍。
+**`analyze`（CodeQL）是参考性的，而非必需。** 它由 `pull_request` 事件触发；而对于与 `main` 冲突的 PR，GitHub 不会创建 merge ref，因此根本不会启动任何 `pull_request` 工作流。必需的检查上下文永远不会到达，PR 会永远卡在 “Expected — Waiting for status to be reported”，而且无从重跑。这正是过去那些“幽灵检查”的全部原因——只能靠从 `main` 重建分支来解决。`lint` 和 `pytest` 也会在 `push` 时运行，所以即使 PR 存在冲突，它们的上下文依然存在。所有只在 `pull_request` 上运行的 job ——文档守卫、PR 标题检查、dependency review——同理，因此也保持参考性；红了仍要在合并前读一遍。
 
 **`strict`（要求分支为最新）已关闭。** 在一天发布四次的节奏下，每次合入 `main` 都会把所有开启的 PR 推入 BEHIND，而 `required_linear_history` 使修复方式变成 rebase——新的 SHA、全部检查重跑、又一次冲突的机会。它换来的是对语义冲突的防护，而这里本就没有任何机制实现这种防护。
 

@@ -397,12 +397,9 @@ def test_release_app_can_be_pointed_at_a_tag_by_hand():
 
 
 #: Jobs, у которых потолок job — сумма потолков шагов, а повторы PortAudio — свой
-#: худший случай. `tests` и `mutation` гоняют один и тот же цикл apt: правило,
-#: применённое к одной копии цикла, другую оставляло обрываться посреди второй
-#: попытки (DeepSeek по PR #637). `mutation-verdict` цикла не имеет, но его потолок —
-#: тоже сумма шагов: без неё обрыв job прятал бы вердикт шардов (№441).
+#: худший случай. `tests` и `nightly-mutation` гоняют один и тот же цикл apt.
 #: `tests-macos` — тот же полный набор на macOS со своим циклом brew (№832).
-CEILED_JOBS = ("tests", "tests-macos", "tests-windows", "mutation", "mutation-verdict")
+CEILED_JOBS = ("tests", "tests-macos", "tests-windows")
 
 
 def _retry_worst_s(run: str) -> int:
@@ -450,83 +447,26 @@ def test_ceiled_jobs_fit_their_step_ceilings():
                     f"худшего случая цикла повторов {_retry_worst_s(run)} с")
 
 
-def test_mutation_step_budget_fits_its_ceiling_and_the_report_reaches_the_summary():
-    """Бюджет мутатора плюс предел перебега (`overrun_s` — `WORST_RUN_FACTOR` ×
-    `--timeout`; допуск `admits` не пускает прогон, чей потолок выйдет за остаток
-    бюджета больше чем на него) — не больше потолка его шага: бюджет проверяется
-    ДО прогона набора, и последний допущенный набор ещё должен успеть (№661). Отчёт, который пишет мутатор (`--report`), читает шаг сводки — по тому
-    же имени: разошедшиеся литералы вернули бы «отчёт не доехал» зелёным (Important
-    DeepSeek по PR #637). Множитель закреплён значением: его снижение делает часть
-    наборов «убитыми» по потолку подпроцесса, а сторож читал бы его как вход."""
-    import sys
-    sys.path.insert(0, str(WF.parent.parent / "scripts"))
+def test_mutation_runs_nightly_and_does_not_block_pull_requests(monkeypatch):
+    """Мутационное тестирование живёт в ночном и ручном контуре `nightly.yml`,
+    не блокируя и не затягивая PR-поставку в `ci.yml`."""
+    ci_jobs = _load("ci.yml")["jobs"]
+    assert "mutation" not in ci_jobs and "mutation-verdict" not in ci_jobs, (
+        "PR-мутации не должны запускаться в ci.yml — они перенесены в nightly.yml")
+    for name, ci_job in ci_jobs.items():
+        for step in ci_job.get("steps", []):
+            assert "mutate_check.py" not in step.get("run", ""), name
+    nightly = _load("nightly.yml")
+    on = _on(nightly)
+    assert set(on) == {"schedule", "workflow_dispatch"} and on["schedule"], (
+        "nightly.yml обязан запускаться и по расписанию, и вручную")
+    job = nightly["jobs"]["mutation"]
+    assert job["runs-on"] == "ubuntu-24.04", (
+        "nightly mutation must use the explicit ubuntu-24.04 runner")
+    monkeypatch.syspath_prepend(str(REPO / "scripts"))
     import mutate_check
-
     assert mutate_check.WORST_RUN_FACTOR == 4, (
         "множитель худшего прогона меняется вместе с замером наборов и потолком шага")
-    job = _load("ci.yml")["jobs"]["mutation"]
-    step = next(s for s in job["steps"] if "mutate_check.py" in str(s.get("run", "")))
-    run = str(step["run"])
-    budget = re.search(r"--budget-s\s+(\d+(?:\.\d+)?)", run)
-    timeout = re.search(r"--timeout\s+(\d+)", run)
-    report = re.search(r"--report\s+(\S+)", run)
-    assert budget and timeout and report, "шаг мутатора обязан назвать --budget-s, --timeout и --report"
-    worst = mutate_check.overrun_s(int(timeout.group(1)))
-    assert float(budget.group(1)) + worst <= step["timeout-minutes"] * 60, (
-        "бюджет плюс худший прогон набора не укладываются в потолок шага мутатора")
-    summary = [s for s in job["steps"] if s.get("if") == "always()" and "GITHUB_STEP_SUMMARY" in str(s.get("run", ""))]
-    assert len(summary) == 1, "у job mutation один шаг сводки с if: always()"
-    assert str(summary[0]["run"]).count(report.group(1)) >= 2, (
-        f"шаг сводки не читает {report.group(1)} — отчёт мутатора не доедет до сводки")
-
-
-
-def test_mutation_runs_the_critical_plan_in_shards_and_one_job_judges_them():
-    """Выборка шардами (№441, №469): число шардов матрицы равно N в `--shard …/N`,
-    `--max` — выборка мутатора, до отбора критичных, артефакт шарда уезжает и при оборванном шаге (`if:
-    always()`), а вердикт — один job после всех шардов, тоже при их провале, и
-    судит его `mutate_check --merge-shards`, а не разбор текста в yaml. Разошедшееся
-    N дало бы «все отчёты зелёные» при непокрытой части плана."""
-    jobs = _load("ci.yml")["jobs"]
-    job = jobs["mutation"]
-    shards = job["strategy"]["matrix"]["shard"]
-    assert job["strategy"].get("fail-fast") is False, "упавший шард не должен отменять соседей"
-    step = next(s for s in job["steps"] if "mutate_check.py" in str(s.get("run", "")))
-    run = str(step["run"])
-    command, = (line for line in run.splitlines() if "python scripts/mutate_check.py" in line)
-    assert "--only-critical" in command.split()
-    n = re.search(r'--shard\s+"?\$SHARD/(\d+)"?', run)
-    assert n, "шаг мутатора обязан называть --shard $SHARD/N"
-    assert int(n.group(1)) == len(shards) and sorted(shards) == list(range(1, len(shards) + 1)), (
-        f"шардов в матрице {shards}, а мутатор делит на {n.group(1)}")
-    assert step.get("env", {}).get("SHARD") == "${{ matrix.shard }}", "номер шарда — из матрицы, через env"
-    # Выборка — это план (№469): каждый шард строит ту же выборку и берёт свои
-    # индексы; её размер — умолчание мутатора, одно число на CI и локальный прогон
-    import mutate_check as mc
-    m = re.search(r"--max\s+(\S+)", run)
-    assert m and m.group(1) == str(mc.SAMPLE_MAX), (
-        f"шаг мутатора обязан судить выборку --max {mc.SAMPLE_MAX}, а не {m and m.group(1)}")
-    # Параллельность CI — шарды на отдельных раннерах. `--jobs` внутри шарда дал бы
-    # долю доли, которую `--shard K/N` не выражает, и мутатор отказал бы разбором
-    # (№444 B; больше шардов — №452).
-    assert not any("--jobs" in str(s.get("run", "")) for s in job["steps"]), (
-        "--jobs в шаге мутаций CI: доли — это шарды матрицы")
-    uploads = [s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/upload-artifact")]
-    assert len(uploads) == 1 and uploads[0].get("if") == "always()", (
-        "артефакт шарда обязан уехать и после оборванного шага: иначе вердикт видит «нет отчёта»")
-    assert "${{ matrix.shard }}" in str(uploads[0]["with"]["name"]), "одинаковые имена в матрице затирают друг друга"
-    verdict = jobs["mutation-verdict"]
-    assert verdict["needs"] == "mutation"
-    assert "always()" in verdict["if"] and "pull_request" in verdict["if"], (
-        "вердикт обязан идти и при провале шардов, и только на PR, как сами шарды")
-    judge = [s for s in verdict["steps"] if "--merge-shards" in str(s.get("run", ""))]
-    assert len(judge) == 1, "судья шардов — один шаг `mutate_check.py --merge-shards`"
-    # имя отчёта вердикта — одно на job: судья пишет, сводка читает (выходной круг 3 по №441, DS M2)
-    assert verdict.get("env", {}).get("VERDICT"), "имя отчёта вердикта — env.VERDICT job"
-    assert re.search(r'--report\s+"\$VERDICT"', str(judge[0]["run"])), "судья пишет отчёт в env.VERDICT"
-    summary = [s for s in verdict["steps"] if "GITHUB_STEP_SUMMARY" in str(s.get("run", ""))]
-    assert len(summary) == 1 and str(summary[0]["run"]).count('"$VERDICT"') >= 2, (
-        "сводка вердикта читает env.VERDICT")
 
 
 @pytest.mark.parametrize("ages,base_index", [
@@ -590,45 +530,6 @@ def test_every_artifact_upload_overwrites():
                         f"{wf.name}: job {name}, шаг {s.get('name')!r} — upload-artifact без overwrite: true")
     assert found, "ни одного upload-artifact — сторож смотрит не туда"
 
-
-def test_mutation_verdict_is_an_artifact():
-    """Вердикт мутаций выкладывается артефактом `mutation-verdict` и при красном
-    судье: его читает ds_ci_status.sh исполнителя DeepSeek (№683)."""
-    verdict = _load("ci.yml")["jobs"]["mutation-verdict"]
-    ups = [s for s in verdict["steps"] if str(s.get("uses", "")).startswith("actions/upload-artifact")]
-    assert len(ups) == 1, "вердикт выкладывается одним шагом"
-    assert ups[0].get("if") == "always()", "красный вердикт тоже выкладывается"
-    assert ups[0]["with"]["name"] == "mutation-verdict"
-    assert ups[0]["with"]["path"] == "${{ env.VERDICT }}", "выкладывается файл, который пишет судья"
-
-
-def test_mutation_artifact_carries_the_line_the_verdict_reads():
-    """Имя отчёта шарда объявлено один раз — `env.REPORT` job: мутатор пишет в
-    него (`--report "$REPORT"`), сводка читает его, артефакт забирает
-    `${{ env.REPORT }}*`. Машинная строка обязана лечь под этот глоб: в том же
-    каталоге и с именем-продолжением отчёта (`shard_line_path`), без `/` в
-    хвосте — глоб выгрузки через `/` не ходит. Прежний сторож сверял базовые
-    имена через `fnmatch` и пропускал отчёт в подкаталоге (выходной круг 2 по
-    №441, DS M1); до него переименование суффикса красило вердикт на каждом PR
-    (круг 1, DS I3)."""
-    import sys
-    sys.path.insert(0, str(WF.parent.parent / "scripts"))
-    import mutate_check
-
-    job = _load("ci.yml")["jobs"]["mutation"]
-    report = str(job.get("env", {}).get("REPORT", ""))
-    assert "${{ matrix.shard }}" in report, "имя отчёта — одно на job, с номером шарда"
-    step = next(s for s in job["steps"] if "mutate_check.py" in str(s.get("run", "")))
-    assert re.search(r'--report\s+"\$REPORT"', str(step["run"])), "мутатор пишет отчёт в env.REPORT"
-    summary = [s for s in job["steps"] if "GITHUB_STEP_SUMMARY" in str(s.get("run", ""))]
-    assert summary and all('"$REPORT"' in str(s["run"]) for s in summary), "сводка читает env.REPORT"
-    upload = next(s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/upload-artifact"))
-    assert upload["with"]["path"] == "${{ env.REPORT }}*", "артефакт забирает отчёт и его машинную строку"
-    for shard in job["strategy"]["matrix"]["shard"]:
-        имя = report.replace("${{ matrix.shard }}", str(shard))
-        строка = str(mutate_check.shard_line_path(pathlib.PurePosixPath(имя)))
-        assert строка.startswith(имя) and "/" not in строка[len(имя):], (
-            f"машинная строка {строка!r} не ложится под глоб {имя + '*'!r}")
 
 # ── Набор правил ruff: одно место, три потребителя (№405) ──────────────────────
 #
@@ -704,18 +605,6 @@ def test_nightly_installs_by_the_ci_pins():
     assert {k: night[k] for k in used} == {k: ci.get(k) for k in used}
 
 
-def test_mutation_range_starts_at_the_current_base_branch():
-    """База диапазона мутаций — голова ветки назначения (`origin/<base_ref>`), а не
-    `pull_request.base.sha`: тот — голова на момент открытия PR, и против
-    merge-коммита он тянул в план правки, влитые в main позже (#649: 357 мутантов
-    вместо 96). Сторож держит источник базы в шаге мутаций."""
-    job = _load("ci.yml")["jobs"]["mutation"]
-    step = next(s for s in job["steps"] if "mutate_check.py" in str(s.get("run", "")) and "--shard" in str(s.get("run", "")))
-    assert step.get("env", {}).get("BASE_REF") == "${{ github.base_ref }}", step.get("env")
-    assert '--range "origin/$BASE_REF...HEAD"' in step["run"], step["run"]
-    assert "base.sha" not in str(job)
-
-
 #: Кто гоняет весь набор `tests/` в workflow и сколькими процессами (№453). Реестр
 #: сверяется с тем, что написано в `run:`, в обе стороны: новый job с полным
 #: прогоном без записи здесь краснеет, а не остаётся тихо последовательным.
@@ -764,12 +653,6 @@ def test_linux_pytest_uses_explicit_runner_and_complete_command():
     assert len(steps) == 1, "Linux pytest must have exactly one pytest step"
     assert steps[0]["run"] == "python -m pytest tests/ -q -n 4 --dist loadgroup", (
         "Linux pytest must run the complete unchanged command")
-
-
-def test_linux_mutation_uses_explicit_runner():
-    """Шарды мутаций ставят libportaudio2 и гоняют native-audio подмножества pytest (№974, №1016)."""
-    job = _load("ci.yml")["jobs"]["mutation"]
-    assert job["runs-on"] == "ubuntu-24.04", "Linux mutation shards must use the explicit ubuntu-24.04 runner"
 
 
 def test_full_suite_runs_in_parallel_by_the_registry():
