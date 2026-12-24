@@ -259,79 +259,86 @@ class TapStreamCapture:
         path = pathlib.Path(self._m["path"])
         src_sr = int(float(self._m["samplerate"]))
         stream = path.open("rb")
-        size = max(path.stat().st_size, _stream_end(stream))
-        if self._pos is not None and self._pos <= size:
-            stream.seek(self._pos)          # рестарт: продолжаем, где остановились
-        else:
-            # Первый старт. Приложение с #564 пишет в манифест «<key>_start» — с
-            # какого байта читать: каталог сессии уникален, в файле только эта
-            # встреча, и 0 означает «с первого кадра». Раньше прыгали в хвост, и
-            # всё, что приёмник записал до старта демона (1,2 с ожидания кадров,
-            # до 10 с ожидания микрофона, загрузка python), в стенограмму не
-            # попадало (круг-1 по #564, DS Critical / GLM I1). Без поля — старое
-            # приложение: хвост, как прежде.
-            start = self._m.get(f"{self.key}_start")
-            if (isinstance(start, (int, float)) and not isinstance(start, bool)
-                    and 0 <= int(start) <= size and int(start) % 2 == 0):   # граница сэмпла s16 (GLM M1 r2)
-                stream.seek(int(start))
+        started = False
+        try:
+            size = max(path.stat().st_size, _stream_end(stream))
+            if self._pos is not None and self._pos <= size:
+                stream.seek(self._pos)          # рестарт: продолжаем, где остановились
             else:
-                stream.seek(0, 2)           # хвост прошлой встречи не нужен
-        # Первые байты обязаны прийти быстро: приложение выписывает манифест
-        # только после реальных кадров. Нет роста — канала нет, и честнее
-        # упасть здесь (поканальный старт скажет об этом вслух), чем писать
-        # пустоту до конца встречи.
-        # Рост считаем сверх размера на момент манифеста (`<key>_bytes`), а не
-        # сверх позиции чтения: при чтении с нуля по непустому файлу проверка
-        # иначе проходила сразу, и мёртвый приёмник ловил только сторож тишины
-        # (критика GLM r2 по #564). Без поля — старое приложение, прежняя проверка.
-        floor = self._m.get(f"{self.key}_bytes")
-        floor = int(floor) if isinstance(floor, (int, float)) and not isinstance(floor, bool) else stream.tell()
-        deadline = time.time() + 3.0
-        while max(path.stat().st_size, _stream_end(stream)) <= max(floor, stream.tell()):
-            if time.time() > deadline:
+                # Первый старт. Приложение с #564 пишет в манифест «<key>_start» — с
+                # какого байта читать: каталог сессии уникален, в файле только эта
+                # встреча, и 0 означает «с первого кадра». Раньше прыгали в хвост, и
+                # всё, что приёмник записал до старта демона (1,2 с ожидания кадров,
+                # до 10 с ожидания микрофона, загрузка python), в стенограмму не
+                # попадало (круг-1 по #564, DS Critical / GLM I1). Без поля — старое
+                # приложение: хвост, как прежде.
+                start = self._m.get(f"{self.key}_start")
+                if (isinstance(start, (int, float)) and not isinstance(start, bool)
+                        and 0 <= int(start) <= size and int(start) % 2 == 0):   # граница сэмпла s16 (GLM M1 r2)
+                    stream.seek(int(start))
+                else:
+                    stream.seek(0, 2)           # хвост прошлой встречи не нужен
+            # Первые байты обязаны прийти быстро: приложение выписывает манифест
+            # только после реальных кадров. Нет роста — канала нет, и честнее
+            # упасть здесь (поканальный старт скажет об этом вслух), чем писать
+            # пустоту до конца встречи.
+            # Рост считаем сверх размера на момент манифеста (`<key>_bytes`), а не
+            # сверх позиции чтения: при чтении с нуля по непустому файлу проверка
+            # иначе проходила сразу, и мёртвый приёмник ловил только сторож тишины
+            # (критика GLM r2 по #564). Без поля — старое приложение, прежняя проверка.
+            floor = self._m.get(f"{self.key}_bytes")
+            floor = int(floor) if isinstance(floor, (int, float)) and not isinstance(floor, bool) else stream.tell()
+            deadline = time.time() + 3.0
+            while max(path.stat().st_size, _stream_end(stream)) <= max(floor, stream.tell()):
+                if time.time() > deadline:
+                    raise RuntimeError("поток приложения не растёт — приложение кадров не пишет")
+                time.sleep(0.1)
+            down = (_Downsampler(src_sr, self.samplerate)
+                    if src_sr != self.samplerate else None)
+            self._stop_flag.clear()
+            self._thread = threads.spawn(
+                self._pump_file, args=(stream, down), name=f"appstream-{self.label}",
+                role="audio", start=False)
+            self._thread.start()
+            started = True
+        finally:
+            if not started:
                 stream.close()
-                raise RuntimeError("поток приложения не растёт — приложение кадров не пишет")
-            time.sleep(0.1)
-        down = (_Downsampler(src_sr, self.samplerate)
-                if src_sr != self.samplerate else None)
-        self._stop_flag.clear()
-        self._thread = threads.spawn(
-            self._pump_file, args=(stream, down), name=f"appstream-{self.label}",
-            role="audio", start=False)
-        self._thread.start()
 
     def _pump_file(self, stream, down):
         # 0.1 с исходного потока за чтение: тот же темп, что блоки PortAudio.
         chunk_bytes = max(2, int(float(self._m["samplerate"]) * 0.1)) * 2
         carry = b""   # нечётный хвост чтения: пол-сэмпла до дозаписи писателем
-        while not self._stop_flag.is_set():
-            data = stream.read(chunk_bytes)
-            here = stream.tell()
-            if data and carry:
-                data = carry + data
-                carry = b""
-            if len(data) % 2:
-                # Чтение застало запись посередине сэмпла. Без переноса
-                # np.frombuffer падает ValueError, нить умирает молча — и
-                # канал глохнет до вмешательства сторожа.
-                carry = data[-1:]
-                data = data[:-1]
-            # Позиция для рестарта — граница ЦЕЛОГО сэмпла, а не место, где
-            # остановилось чтение. `carry` живёт в этой нити и после stop()
-            # гибнет вместе с ней; запомнив нечётную позицию, сторожевой
-            # рестарт сделал бы seek на середину сэмпла, и дальше каждая пара
-            # байт собиралась бы из половинок соседних — канал до конца
-            # встречи превратился бы в шум (аудит 0.46.0).
-            self._pos = here - len(carry)
-            if not data:
-                time.sleep(0.05)
-                continue
-            block = np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768.0
-            if down is not None:
-                block = down.process(block)
-            if len(block):
-                self.q.put(block)
-        stream.close()
+        try:
+            while not self._stop_flag.is_set():
+                data = stream.read(chunk_bytes)
+                here = stream.tell()
+                if data and carry:
+                    data = carry + data
+                    carry = b""
+                if len(data) % 2:
+                    # Чтение застало запись посередине сэмпла. Без переноса
+                    # np.frombuffer падает ValueError, нить умирает молча — и
+                    # канал глохнет до вмешательства сторожа.
+                    carry = data[-1:]
+                    data = data[:-1]
+                # Позиция для рестарта — граница ЦЕЛОГО сэмпла, а не место, где
+                # остановилось чтение. `carry` живёт в этой нити и после stop()
+                # гибнет вместе с ней; запомнив нечётную позицию, сторожевой
+                # рестарт сделал бы seek на середину сэмпла, и дальше каждая пара
+                # байт собиралась бы из половинок соседних — канал до конца
+                # встречи превратился бы в шум (аудит 0.46.0).
+                self._pos = here - len(carry)
+                if not data:
+                    time.sleep(0.05)
+                    continue
+                block = np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768.0
+                if down is not None:
+                    block = down.process(block)
+                if len(block):
+                    self.q.put(block)
+        finally:
+            stream.close()
 
     def stop(self):
         self._stop_flag.set()
@@ -782,7 +789,7 @@ class AudioHub:
         self._drops: dict[str, list[float]] = {}
         self._sys_speech_until = 0.0   # окно эха: до этого момента динамики недавно звучали
         self.chunk_no: dict[str, int] = {}   # канал → номер последнего физического чанка
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()  # RLock: межпоточная защита без самоблокировки при реентрантном вызове на одном потоке
         self._running = False
         self._closing = False          # stop() финализирует файлы: блоки в них больше не пишем
         self._pump_thread: threading.Thread | None = None
@@ -792,6 +799,7 @@ class AudioHub:
         # последний раз (троттлинг репортёра, см. _tick)
         self._guard_said: dict[str, float] = {}
         self._pump_failures = 0        # проходов потребителя, упавших подряд (единица — проход, не блок)
+        self._last_consume_wrote = False
         # Метка канала осталась «blackhole» намеренно: по ней названы файлы
         # записей (`..._blackhole.wav`), её знают rebuild_transcript и
         # meeting_stamp. Переименование метки сломало бы пересборку старых
@@ -1063,40 +1071,48 @@ class AudioHub:
         # finally сторожа и убил бы объявление вместе с потоком-потребителем
         # (Important DS входного круга по №311) — считаем «жил и пропал», если
         # так у любой из потерь, и оставляем след
-        if self._channel_closed:
-            return                             # запись остановлена — потерь больше не объявляем
-        phases = {v.died for v in losses.values()}
-        if len(phases) > 1:
-            _safe_stderr("потери одного объявления пришли разных фаз: " + ", ".join(sorted(losses)))
         now = time.time()
-        # событие — не «метка появилась», а «значение изменилось»: канал,
-        # который пробовали перезапустить (звук «не прерывайте»), а потом
-        # бросили, обязан прозвучать снова — совет стал требовать действия
-        # (Important DS и GLM круга 2). Момент постановки при смене фазы
-        # сохраняется: «без канала было N с» — от начала эпизода (M3 DS)
-        fresh = []
-        for lbl, loss in losses.items():
-            prev = self._lost.get(lbl)
-            if prev is None:
-                # кадр ПОСЛЕ этого момента — канал ожил (Important GLM круга 1)
-                loss.since = max(now, self._last_frame.get(lbl, 0.0))
-                # граница дыры — последний кадр, не момент крика; канала без
-                # кадров (не захвачен с начала) — начало записи неизвестно: None
-                loss.stopped_at = self._real_frame.get(lbl) or None
-                if not loss.cause:
-                    loss.cause = (("restart_failed" if loss.retriable else "hung")
-                                  if loss.died else "start_error")
-                # смена фазы того же эпизода (повторы → брошен) — не новое событие:
-                # эпизод один, след встречи считает по парам, не по крикам (I4 GLM)
-                self._channel_event(CH_LOST, lbl, now, loss.stopped_at, None, loss)
-            else:
-                loss.since = prev.since
-                loss.stopped_at = prev.stopped_at
-                if not loss.cause:
-                    loss.cause = prev.cause
-            if lbl not in self._warned or (prev is not None and prev.phase() != loss.phase()):
-                fresh.append(lbl)
-        self._lost.update(losses)
+        new_events: list[tuple[str, float, float | None, Loss]] = []
+        with self._lock:
+            if self._channel_closed:
+                return                             # запись остановлена — потерь больше не объявляем
+            phases = {v.died for v in losses.values()}
+            if len(phases) > 1:
+                _safe_stderr("потери одного объявления пришли разных фаз: " + ", ".join(sorted(losses)))
+            # событие — не «метка появилась», а «значение изменилось»: канал,
+            # который пробовали перезапустить (звук «не прерывайте»), а потом
+            # бросили, обязан прозвучать снова — совет стал требовать действия
+            # (Important DS и GLM круга 2). Момент постановки при смене фазы
+            # сохраняется: «без канала было N с» — от начала эпизода (M3 DS)
+            fresh = []
+            for lbl, loss in losses.items():
+                prev = self._lost.get(lbl)
+                if prev is None:
+                    # кадр ПОСЛЕ этого момента — канал ожил (Important GLM круга 1)
+                    loss.since = max(now, self._last_frame.get(lbl, 0.0))
+                    # граница дыры — последний кадр, не момент крика; канала без
+                    # кадров (не захвачен с начала) — начало записи неизвестно: None
+                    loss.stopped_at = self._real_frame.get(lbl) or None
+                    if not loss.cause:
+                        loss.cause = (("restart_failed" if loss.retriable else "hung")
+                                      if loss.died else "start_error")
+                    # смена фазы того же эпизода (повторы → брошен) — не новое событие:
+                    # эпизод один, след встречи считает по парам, не по крикам (I4 GLM)
+                    new_events.append((lbl, now, loss.stopped_at, loss))
+                else:
+                    loss.since = prev.since
+                    loss.stopped_at = prev.stopped_at
+                    if not loss.cause:
+                        loss.cause = prev.cause
+                if lbl not in self._warned or (prev is not None and prev.phase() != loss.phase()):
+                    fresh.append(lbl)
+            self._lost.update(losses)
+            loud = bool(fresh) and self._scream_count < self.LOUD_SCREAMS
+            if fresh:
+                self._scream_count += 1
+                self._warned.update(fresh)
+        for lbl, ev_now, stopped_at, loss in new_events:
+            self._channel_event(CH_LOST, lbl, ev_now, stopped_at, None, loss)
         died = any(v.died for v in losses.values())   # смешанная фаза → «жил и пропал» (DS I3 по №311)
         mark, what, banner_what = self._carrier(died=died)
         names = {"blackhole": "системный звук", "mic": "ваш микрофон"}
@@ -1108,29 +1124,22 @@ class AudioHub:
         # липкость — намерение писателя, не подстрока у читателя (№310)
         self._say(stt_runtime.Status(f"⚠️ {mark}: {lost}{what}. {reason}",
                                      sticky=True, topic=stt_runtime.TOPIC_CHANNEL))
-        # звук — на новую потерю канала и не чаще LOUD_SCREAMS за встречу:
-        # флапающий поток иначе звенел бы каждые полторы минуты (GLM r2 по #541)
-        loud = bool(fresh) and self._scream_count < self.LOUD_SCREAMS
-        if fresh:
-            self._scream_count += 1
-            self._warned.update(fresh)
-        try:
-            # Popen, а не run: это вызывается на пути старта записи, и
-            # залипший osascript (занятый центр уведомлений, первый показ под
-            # TCC) отодвигал бы открытие каналов на весь таймаут — первые
-            # секунды разговора не попали бы в файл. Уведомление со звуком:
-            # беззвучный баннер за развёрнутым окном встречи не замечают.
-            body = f"{lost[0].upper()}{lost[1:]} — {banner_what}"
-            if not loud:
-                raise RuntimeError("потолок уведомлений со звуком за встречу")   # строка и лог остаются
-            subprocess.Popen(
-                ["osascript", "-e",
-                 f'display notification "{body} {self._advice(losses)}" '
-                 'with title "Чароит: запись неполная" sound name "Glass"'],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                start_new_session=True)       # как у остальных fire-and-forget Popen (DS r2 по #531)
-        except Exception:                       # noqa: BLE001 — уведомление не должно ронять запись
-            pass
+        if loud:
+            try:
+                # Popen, а не run: это вызывается на пути старта записи, и
+                # залипший osascript (занятый центр уведомлений, первый показ под
+                # TCC) отодвигал бы открытие каналов на весь таймаут — первые
+                # секунды разговора не попали бы в файл. Уведомление со звуком:
+                # беззвучный баннер за развёрнутым окном встречи не замечают.
+                body = f"{lost[0].upper()}{lost[1:]} — {banner_what}"
+                subprocess.Popen(
+                    ["osascript", "-e",
+                     f'display notification "{body} {self._advice(losses)}" '
+                     'with title "Чароит: запись неполная" sound name "Glass"'],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    start_new_session=True)       # как у остальных fire-and-forget Popen (DS r2 по #531)
+            except Exception:                       # noqa: BLE001 — уведомление не должно ронять запись
+                pass
         for label, loss in losses.items():
             log_mark = MIC_ONLY_LOG_MARK if label == "blackhole" else MIC_LOST_LOG_MARK
             try:
@@ -1151,14 +1160,16 @@ class AudioHub:
         он один на все каналы. Канал возвращается и сторожу: из `_hung`
         снимается, иначе следующая смерть не получила бы ни рестарта, ни
         крика (Important GLM выходного круга)."""
-        if self._channel_closed:
-            # запись остановлена: «снова пишется» после «не вернулся до конца» —
-            # фантом и для статуса, не только для следа (Important DS круга 2)
-            return None
-        loss = self._lost.pop(label, None)
-        self._warned.discard(label)          # следующая потеря этого канала кричит заново
-        self._fail_streak.pop(label, None)
-        self._hung.discard(label)
+        with self._lock:
+            if self._channel_closed:
+                # запись остановлена: «снова пишется» после «не вернулся до конца» —
+                # фантом и для статуса, не только для следа (Important DS круга 2)
+                return None
+            loss = self._lost.pop(label, None)
+            self._warned.discard(label)          # следующая потеря этого канала кричит заново
+            self._fail_streak.pop(label, None)
+            self._hung.discard(label)
+            still_keys = list(self._lost)
         if loss is not None:
             now = time.time()
             # длительность — от последнего кадра, не от крика: крик опаздывает на
@@ -1166,7 +1177,7 @@ class AudioHub:
             true_silent = now - loss.stopped_at if loss.stopped_at else silent
             self._channel_event(CH_BACK, label, now, loss.stopped_at, true_silent, loss)
         name = "канал собеседников" if label == "blackhole" else "ваш микрофон"
-        if not self._lost:
+        if not still_keys:
             back = stt_runtime.MIC_BACK_NOTICE if label == "blackhole" else stt_runtime.OWNER_MIC_BACK
             # «снова пишется», не «запись снова полная»: остальные каналы могли
             # не открыться с начала (Important DS r2). Отбой слоя — явным
@@ -1176,7 +1187,7 @@ class AudioHub:
                 f"без {'собеседников' if label == 'blackhole' else 'вашего микрофона'} было около {int(silent)}с",
                 sticky=False, topic=stt_runtime.TOPIC_CHANNEL)
         mark, what, _banner = self._carrier()
-        still = ", ".join(self._NAMES_GEN.get(k, k) for k in self._lost)
+        still = ", ".join(self._NAMES_GEN.get(k, k) for k in still_keys)
         return stt_runtime.Status(f"⚠️ {mark}: {name} снова пишется, но в записи по-прежнему нет: {still}{what}",
                                   sticky=True, topic=stt_runtime.TOPIC_CHANNEL)
 
@@ -1224,6 +1235,19 @@ class AudioHub:
                 self._say(f"🎙 канал {c.label}: обычная конфигурация не принята, "
                           f"открыт через «{c.opened_as}»")
         if len(failed) == len(self.captures):
+            self._running = False
+            with self._lock:
+                sinks = list(self._sinks.values())
+                self._sinks.clear()
+            for fh in sinks:
+                try:
+                    fh.close()
+                except Exception:  # noqa: BLE001 — откат старта при отказе всех каналов
+                    pass
+                try:
+                    pathlib.Path(fh.name).unlink(missing_ok=True)
+                except Exception:  # noqa: BLE001 — откат старта при отказе всех каналов
+                    pass
             raise RuntimeError("ни один аудиоканал не открылся: "
                                + "; ".join(f"{lbl} → {err}" for lbl, err in failed))
         # Канал собеседников нашёлся в конструкторе, но открыть его не удалось
@@ -1576,12 +1600,14 @@ class AudioHub:
             except OSError:
                 return False
 
-        sck = data_dir / "sck"
-        if sck.is_dir():
-            for session in sck.iterdir():
+        for stream_root, pattern in ((data_dir / "sck", "*.raw"),
+                                     (data_dir / "audio_sessions", "*.pcm")):
+            if not stream_root.is_dir():
+                continue
+            for session in stream_root.iterdir():
                 if not session.is_dir():
                     continue
-                files = list(session.glob("*.raw"))
+                files = list(session.glob(pattern))
                 if any(str(f.resolve()) in alive for f in files):
                     continue  # идёт прямо сейчас
                 # Пустой каталог — не «мусор»: приложение только что создало
@@ -1754,24 +1780,36 @@ class AudioHub:
         отменяет сторож. Сбой не тихий: репортёр (stderr + статус владельцу,
         окно по типу) и счётчик `pump_failures` в снапшоте здоровья."""
         failed = False
+        got_any = False
+        # Неблокирующий дренаж всех готовых блоков каждого канала: при мёртвом
+        # соседе блокирующий `get(timeout=0.15)` на каждом тике ограничивал живой
+        # канал до 6.67 блоков/с (при 10–93 блоках/с) и растил его очередь без
+        # границ (нарушение I-2). Лимит 32 блока/канал на тик сохраняет частый
+        # запуск `_watch_streams()`.
         for c in self.captures:
-            try:
-                part = c.q.get(timeout=0.15)
-            except queue.Empty:
-                continue
-            try:
-                self._consume(c, part)
-            except Exception as e:  # noqa: BLE001 — потребитель обязан жить, пока _running
-                failed = True
-                self._report_pump_failure(e)
-                # сбой обработки — видимая потеря живого звука, не тихая: кадр
-                # пришёл (свежесть канала штампуется первой строкой _consume), но
-                # до ленты не дошёл; иначе снаружи канал выглядел бы здоровым
-                # (круг 2 DS I5)
+            for _ in range(32):
                 try:
-                    self._note_drop(c.label, len(part) / float(self.sr), written=c.label in self._sinks)
-                except Exception:  # noqa: BLE001 — отчёт о потере не важнее прохода
-                    pass
+                    part = c.q.get_nowait()
+                except queue.Empty:
+                    break
+                got_any = True
+                self._last_consume_wrote = False
+                try:
+                    self._consume(c, part)
+                except Exception as e:  # noqa: BLE001 — потребитель обязан жить, пока _running
+                    failed = True
+                    self._report_pump_failure(e)
+                    # сбой обработки — видимая потеря живого звука, не тихая:
+                    # `written` берём по факту успешной записи в sink, а не по
+                    # наличию ключа в `_sinks`, иначе падение в `pcm16`/`has_sound`
+                    # ложно обещало «Запись на диск не пострадала».
+                    try:
+                        self._note_drop(c.label, len(part) / float(self.sr),
+                                        written=self._last_consume_wrote)
+                    except Exception:  # noqa: BLE001 — отчёт о потере не важнее прохода
+                        pass
+        if not got_any and self._running:
+            time.sleep(0.02)
         try:
             self._watch_streams()
         except Exception as e:  # noqa: BLE001 — сторож — вспомогательный контур, не цена записи
@@ -1832,6 +1870,7 @@ class AudioHub:
                 # где исключение глотается, — и мы бы уже пообещали
                 # полную стенограмму (ревью 20.08, круг 4, DeepSeek).
                 sink.flush()
+                self._last_consume_wrote = True
             except Exception as e:  # noqa: BLE001 — диск кончился: живём без записи
                 # pop — под локом: health_snapshot из STT-потока в это
                 # же время итерирует _sinks, и смена размера словаря на
@@ -2036,13 +2075,19 @@ class AudioHub:
         now = time.time()
         # содержимое вернулось после последнего прохода сторожа — серия закрывается
         # до закрытия следа: в сайдкаре и строках следа пара `silent`/`audible` (DS I4 out1)
-        for label in list(self._silent_open):
+        with self._lock:
+            silent_labels = list(self._silent_open)
+        for label in silent_labels:
             self._close_silence(label, now)
-        self._channel_closed = True
-        for label, loss in list(self._lost.items()):
-            if label in self._ended:
-                continue
-            self._ended.add(label)
+        with self._lock:
+            self._channel_closed = True
+            to_end: list[tuple[str, Loss]] = []
+            for label, loss in self._lost.items():
+                if label in self._ended:
+                    continue
+                self._ended.add(label)
+                to_end.append((label, loss))
+        for label, loss in to_end:
             silent = now - loss.stopped_at if loss.stopped_at else None
             self._channel_event(CH_END, label, now, loss.stopped_at, silent,
                                 Loss(loss.reason, retriable=False, died=loss.died, cause="stop"))
@@ -2057,10 +2102,10 @@ class AudioHub:
         «нет → есть» — одно событие `silent`, возврат содержимого — `audible`.
         Канал в реестре потерь — главнее кадровая потеря: открытый `silent`
         закрывается молча, новый не открывается (две тревоги о том же — DS in1)."""
-        if self._channel_closed:
-            return
         step = speech_gate.step_seconds(self.chunk_s, self.overlap_s)
         with self._lock:
+            if self._channel_closed:
+                return
             ts = self._content_ts.get(label)
             while self._mic_speech:
                 head = self._mic_speech[0]
@@ -2070,13 +2115,13 @@ class AudioHub:
                 else:
                     break
             mic_s = sum(item[1] if isinstance(item, tuple) else step for item in self._mic_speech)
-        opened = self._silent_open.get(label)
-        if label in self._lost:
-            # потеря забирает интервал себе (одна тревога о канале): защёлка
-            # снимается молча, отсчёт — заново после возврата
-            self._silent_open.pop(label, None)
-            self._content_floor[label] = now
-            return
+            opened = self._silent_open.get(label)
+            if label in self._lost:
+                # потеря забирает интервал себе (одна тревога о канале): защёлка
+                # снимается молча, отсчёт — заново после возврата
+                self._silent_open.pop(label, None)
+                self._content_floor[label] = now
+                return
         if opened is not None:
             self._close_silence(label, now)
             return
@@ -2084,16 +2129,21 @@ class AudioHub:
             return
         # граница серии — та же, что у возраста: после потери отсчёт и граница
         # начинаются с её конца, а не с часов до неё (Important Opus)
-        since = max(ts, self._content_floor.get(label, ts))
-        if now - since < CONTENT_SILENT_S:
-            return
-        if mic_s / CONTENT_SILENT_S < CONTENT_MIC_SHARE:
-            return                    # микрофон тоже молчит — звонок кончился, а не канал умер
-        self._silent_open[label] = since  # защёлка до события: следующий проход не повторит
+        with self._lock:
+            if self._channel_closed or label in self._lost or label in self._silent_open:
+                return
+            since = max(ts, self._content_floor.get(label, ts))
+            if now - since < CONTENT_SILENT_S:
+                return
+            if mic_s / CONTENT_SILENT_S < CONTENT_MIC_SHARE:
+                return                    # микрофон тоже молчит — звонок кончился, а не канал умер
+            self._silent_open[label] = since  # защёлка до события: следующий проход не повторит
         self._channel_event(CH_SILENT, label, now, since, now - since,
                             Loss("звонок идёт, а содержимого нет", retriable=False, died=True,
                                  cause="silent_content"))
-        if self._channel_closed:
+        with self._lock:
+            closed = self._channel_closed
+        if closed:
             return                    # след закрыт посреди прохода — статус молчит с ним (Minor Haiku out2)
         # только факт о канале: «собеседники через микрофон» ложно, если звонок кончился,
         # а встреча идёт очно — сигнала конца звонка у хаба нет (Important Sonnet out4)

@@ -1280,6 +1280,7 @@ def main():
         cfg, mic_raw=hub.SPEAKER["mic"], other=hub.SPEAKER["blackhole"])   # из факта захвата — без расхождений
     spk_tracker = None
     voice_names: dict[int, str] = {}
+    voice_names_lock = threading.Lock()
     # Голоса трекера, чья речь дошла до стенограммы, — счёт `speakers` сайдкара. Отдельно от
     # `voice_names`: в режиме `on` (№478 B) имена получают метки потока, а подсказка числа
     # голосов пересборке — по-прежнему счёт трекера.
@@ -1337,11 +1338,16 @@ def main():
 
     def _voice_name(n: int) -> str:
         """Имя нейтрального голоса по номеру трекера или метке потока (с заведением нового)."""
-        name = voice_names.get(n)
-        if name is None:
-            name = f"Собеседник {len(voice_names) + 1}"
-            voice_names[n] = name
-        return name
+        with voice_names_lock:
+            name = voice_names.get(n)
+            if name is None:
+                name = f"Собеседник {len(voice_names) + 1}"
+                voice_names[n] = name
+            return name
+
+    def _voice_names_snapshot() -> set[str]:
+        with voice_names_lock:
+            return set(voice_names.values())
 
     def voice_label(channel_speaker: str, chunk) -> str:
         """Метка голоса для чанка.
@@ -1991,12 +1997,13 @@ def main():
 
     def is_dup_thesis(line: str) -> bool:
         import difflib as _dl
+        import sys as _sys
 
         import nli
         if not nli.is_available():
             if not thesis_dedup_off:
                 thesis_dedup_off.append(nli.refusal())
-                print(f"тезис-дедуп выключен: {thesis_dedup_off[0]}", flush=True)
+                print(f"тезис-дедуп выключен: {thesis_dedup_off[0]}", file=_sys.stderr, flush=True)
             return False
         text = thesis_rules.strip_mark(line)
         if len(text) < 12:
@@ -2016,10 +2023,11 @@ def main():
                 # дубль: тезис в ленту, а не исключение, которое уронит хвост
                 # тезисов этого тика
                 print(f"тезис-дедуп: судья отказал ({type(e).__name__}: {e}) — тезис оставлен",
-                      flush=True)
+                      file=_sys.stderr, flush=True)
                 return False
             if dup:
-                print(f"тезис-дубль отсеян: «{text[:80]}» ≈ «{prev[:80]}»", flush=True)
+                print(f"тезис-дубль отсеян: «{text[:80]}» ≈ «{prev[:80]}»",
+                      file=_sys.stderr, flush=True)
                 return True
         recent_theses.append(text)
         return False
@@ -2115,7 +2123,12 @@ def main():
         быть транзиентным, иначе после таймаута авто-генерация вечно уступает
         несуществующему ручному запросу (Critical круга-1, DS+Codex).
         """
-        ok = hint_lock.acquire(timeout=timeout)
+        try:
+            ok = hint_lock.acquire(timeout=timeout)
+        except BaseException:
+            if clear_manual_on_busy:
+                manual_evt.clear()
+            raise
         if not ok:
             if clear_manual_on_busy:
                 manual_evt.clear()
@@ -2129,6 +2142,8 @@ def main():
             emit_error("HTTP cancellation unconfirmed — model slot quarantined until meeting ends")
             raise
         finally:
+            if clear_manual_on_busy:
+                manual_evt.clear()
             if ok:
                 hint_lock.release()
     max_ctx = int(cfg["llm"]["max_context_chars"])
@@ -2879,28 +2894,32 @@ def main():
                 continue
             instant_evt.clear()
             manual_evt.set()  # авто-подсказка уступает мгновенному ответу
-            # Снимок (вопрос, хвост) берётся ЗДЕСЬ и не перечитывается под
-            # локом: пока поток ждал hint_lock, мог прийти второй вопрос — и
-            # модель отвечала бы на него с узлами первого, а ответ ложился
-            # под чужим вопросом в нить и лог (ревью 15.08 ×3).
-            q = fresh_question(_pending_q[0], time.monotonic())
-            tail = tr.tail(1600)
-            # сверка вопроса с узлами графа — ДО hint_lock и вне STT-пути:
-            # файловый лукап не смеет держать ни распознавание, ни очередь
-            # подсказок. Явный вопрос — чувствительный режим. Опознанные
-            # спикеры — только реально прозвучавшие на ЭТОЙ встрече: весь
-            # список людей графа делал бы «опознанным» любого (ревью ×3).
-            nodes_block = ""
-            if node_index is not None and q:
-                try:
-                    node_index.refresh()
-                    found = node_index.lookup(q, strict=False,
-                                              known_names=set(voice_names.values()),
-                                              limit=2)
-                    nodes_block = "\n".join(
-                        ln for n in found for ln in node_index.digest(n))[:600]
-                except Exception:  # noqa: BLE001
-                    nodes_block = ""
+            try:
+                # Снимок (вопрос, хвост) берётся ЗДЕСЬ и не перечитывается под
+                # локом: пока поток ждал hint_lock, мог прийти второй вопрос — и
+                # модель отвечала бы на него с узлами первого, а ответ ложился
+                # под чужим вопросом в нить и лог (ревью 15.08 ×3).
+                q = fresh_question(_pending_q[0], time.monotonic())
+                tail = tr.tail(1600)
+                # сверка вопроса с узлами графа — ДО hint_lock и вне STT-пути:
+                # файловый лукап не смеет держать ни распознавание, ни очередь
+                # подсказок. Явный вопрос — чувствительный режим. Опознанные
+                # спикеры — только реально прозвучавшие на ЭТОЙ встрече: весь
+                # список людей графа делал бы «опознанным» любого (ревью ×3).
+                nodes_block = ""
+                if node_index is not None and q:
+                    try:
+                        node_index.refresh()
+                        found = node_index.lookup(q, strict=False,
+                                                  known_names=_voice_names_snapshot(),
+                                                  limit=2)
+                        nodes_block = "\n".join(
+                            ln for n in found for ln in node_index.digest(n))[:600]
+                    except Exception:  # noqa: BLE001
+                        nodes_block = ""
+            except BaseException:
+                manual_evt.clear()
+                raise
             # 45 с, как у ручных путей: ⚡ отвечает на прозвучавший вопрос,
             # ответ через четыре минуты никому не нужен, а взведённый
             # manual_evt всё это время глушил бы авто-подсказки (круг-2, DS).
@@ -3111,41 +3130,51 @@ def main():
                         frame_q.get_nowait()
                     except _q.Empty:
                         break
-                with ws_connect(GIGASTT_WS, max_size=None) as ws:
-                    ws.recv()  # {"type":"ready"}
-                    ws.send(json.dumps({"type": "configure", "sample_rate": hub.sr}))
+                conn_done = threading.Event()
+                sender_thread = None
+                try:
+                    with ws_connect(GIGASTT_WS, max_size=None) as ws:
+                        ws.recv()  # {"type":"ready"}
+                        ws.send(json.dumps({"type": "configure", "sample_rate": hub.sr}))
 
-                    def sender(ws=ws):
-                        import numpy as _np
-                        while not stop.is_set():
+                        def sender(ws=ws, done=conn_done):
+                            import numpy as _np
+                            while not stop.is_set() and not done.is_set():
+                                try:
+                                    part = frame_q.get(timeout=0.3)
+                                except _q.Empty:
+                                    continue
+                                if done.is_set():
+                                    return
+                                try:
+                                    ws.send((_np.clip(part, -1, 1) * 32767).astype("<i2").tobytes())
+                                except Exception:  # noqa: BLE001 — сокет умер, reader переподключит
+                                    return
                             try:
-                                part = frame_q.get(timeout=0.3)
-                            except _q.Empty:
-                                continue
-                            try:
-                                ws.send((_np.clip(part, -1, 1) * 32767).astype("<i2").tobytes())
-                            except Exception:  # noqa: BLE001 — сокет умер, reader переподключит
+                                ws.close()
+                            except Exception:  # noqa: BLE001
+                                pass
+
+                        sender_thread = threads.spawn(
+                            sender, name="fast-trigger-sender", role="meeting",
+                            detached="отправка кадров живёт, пока живо подключение")
+                        recent = ""
+                        for msg in ws:
+                            if stop.is_set():
                                 return
-                        try:
-                            ws.close()
-                        except Exception:  # noqa: BLE001
-                            pass
-
-                    threads.spawn(sender, name="fast-trigger-sender", role="meeting",
-                                  detached="отправка кадров живёт, пока живо подключение")
-                    recent = ""
-                    for msg in ws:
-                        if stop.is_set():
-                            return
-                        if isinstance(msg, bytes):
-                            continue
-                        d = json.loads(msg)
-                        if d.get("type") != "final":
-                            continue
-                        recent = (recent + " " + (d.get("text") or "")).strip()[-160:]
-                        if question_filter.looks_question(recent):
-                            fire_question(recent)
-                            recent = ""
+                            if isinstance(msg, bytes):
+                                continue
+                            d = json.loads(msg)
+                            if d.get("type") != "final":
+                                continue
+                            recent = (recent + " " + (d.get("text") or "")).strip()[-160:]
+                            if question_filter.looks_question(recent):
+                                fire_question(recent)
+                                recent = ""
+                finally:
+                    conn_done.set()
+                    if sender_thread is not None:
+                        sender_thread.join(timeout=1.0)
             except Exception as e:  # noqa: BLE001
                 if stop.is_set():
                     return
@@ -3349,9 +3378,10 @@ def main():
                                 if name:
                                     renamed[label] = name
                                     tr.rename_speaker(label, name)
-                                    for vid, vname in list(voice_names.items()):
-                                        if vname == label:
-                                            voice_names[vid] = name
+                                    with voice_names_lock:
+                                        for vid, vname in list(voice_names.items()):
+                                            if vname == label:
+                                                voice_names[vid] = name
                                     emit({"type": "rename", "from": label, "to": name})
                                     emit({"type": "status", "text": f"👤 {label} → {name}"})
                     elif not named:
@@ -3650,6 +3680,8 @@ def main():
                 # не оставит усечённых минуток поверх готовых (аудит 14.08), а
                 # путь машины не уйдёт на диск при любом порядке строк здесь.
                 with minutes_lock:
+                    if stop.is_set():
+                        return
                     write_minutes(mpath, doc, note_minutes_written)
                 emit({"type": "status", "text": f"Минутки: {mpath}"})
 
@@ -3823,7 +3855,7 @@ def main():
                     # «Собеседник 1» давали коды «41» и «1» (№776)
                     node_hits = node_index.lookup(
                         tr.speech_tail(2500), strict=True,
-                        known_names=set(voice_names.values()),
+                        known_names=_voice_names_snapshot(),
                         limit=NODE_CAP + 1)
                 except Exception:  # noqa: BLE001
                     node_hits = []
@@ -4088,7 +4120,8 @@ def main():
                 # печатается, лог просто обрывается). Судим по возрасту
                 # последнего пульса из главного цикла (круг-2 по #398, DS).
                 pulse_age = now_mono - hint_state["pulse_mono"]
-                if (hint_state["thread"].is_alive()
+                if (grounded_feed is None and auto_hint_on and toggles["hints"]
+                        and hint_state["thread"].is_alive()
                         and pulse_age > 2 * HINT_EVERY
                         and now_mono - hint_state.get("stall_said", 0.0) > 150.0):
                     hint_state["stall_said"] = now_mono
@@ -4191,21 +4224,21 @@ def main():
         try:
             if grounded_feed is not None:
                 grounded_feed.cancel_live_generation(timeout_s=2.0)
-            glog = open(meeting_log(_root(), "graph", stem=pathlib.Path(tr.path).stem), "w")  # не DEVNULL: молчаливые падения графа
             statuses = MeetingStatusStore(_root())
             try:
                 statuses.processing(tr.path, "waiting_for_audio")
             except Exception:  # noqa: BLE001 — статус вспомогателен; встречу всё равно обрабатываем
                 pass
-            subprocess.Popen(
-                background_cmd(
-                    [sys.executable, str(CODE / "src" / "rebuild_transcript.py"), str(tr.path)]
-                    + debrief_args
-                ),
-                stdin=subprocess.DEVNULL,
-                stdout=glog, stderr=subprocess.STDOUT,
-                **background_popen_kwargs(),
-            )
+            with open(meeting_log(_root(), "graph", stem=pathlib.Path(tr.path).stem), "w") as glog:
+                subprocess.Popen(
+                    background_cmd(
+                        [sys.executable, str(CODE / "src" / "rebuild_transcript.py"), str(tr.path)]
+                        + debrief_args
+                    ),
+                    stdin=subprocess.DEVNULL,
+                    stdout=glog, stderr=subprocess.STDOUT,
+                    **background_popen_kwargs(),
+                )
             # Не константа «2-4 мин»: живые встречи считаются и по пять минут,
             # и по двадцать — обещание расходилось с правдой в разы, и человек
             # шёл искать поломку там, где всё шло нормально. Берём медиану

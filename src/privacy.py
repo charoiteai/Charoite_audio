@@ -226,6 +226,10 @@ def cloud_llm_url(cfg: dict, env: dict | None = None) -> str:
         host = url_host(url)
     except (AmbiguousAddress, ValueError) as e:
         raise PrivacyRefused(f"llm.cloud_base_url = {raw}: {e}") from e
+    if not host:
+        raise PrivacyRefused(f"llm.cloud_base_url = {raw}: пустой хост")
+    if scheme not in ("http", "https"):
+        raise PrivacyRefused(f"llm.cloud_base_url = {raw}: поддерживаются только http и https")
     if scheme != "https" and not _is_loopback(host):
         raise PrivacyRefused(
             f"llm.cloud_base_url = {raw}: только https — по http ключ "
@@ -261,11 +265,15 @@ def proxies_for(url: str) -> dict:
     (опыт с подставным прокси: ProxyError на loopback). Редирект с loopback
     уводил бы запрос на другую цель. Открытый http в свою сеть политика пустила,
     потому что текст остаётся в локальной сети, — прокси увёл бы его наружу. Для
-    остальных адресов — `{}`: их прокси решает окружение, как раньше (№525).
+    остальных адресов прокси решает окружение, но редиректы также запрещены
+    (`{"allow_redirects": False}`), чтобы 307/308 не уводил POST-тело со
+    стенограммой на открытый http или чужой домен.
     """
     if direct_url(url):
         return {"proxies": {"http": None, "https": None, "all": None}, "allow_redirects": False}
-    return {}
+    # Редиректы запрещены и на удалённом HTTPS-шлюзе: 307/308 на открытый http://
+    # или чужой домен повторно отправил бы POST-тело со стенограммой.
+    return {"allow_redirects": False}
 
 
 def llm_base_url(cfg: dict, env: dict | None = None) -> str:
@@ -530,13 +538,18 @@ def _boundary(text: str, end: int) -> bool:
 _PERCENT_ESCAPE = re.compile(r"%[0-9a-fA-F]{2}")
 
 
-def _percent_equal(segment: str, form: str) -> bool:
+def _percent_equal(segment: str, form: str, *, case_insensitive: bool = False) -> bool:
     """Процентная запись: ``%XX`` сравнивается без учёта регистра шестнадцатеричных.
 
     ``form`` — вывод ``urllib.parse.quote``: шестнадцатеричные заглавные, а «%»
     в нём бывает только началом записи (сам знак «%» пути уходит в ``%25``).
+    На case-insensitive ФС (macOS APFS) литеральные сегменты пути также сверяются
+    без учёта регистра.
     """
-    return _PERCENT_ESCAPE.sub(lambda m: m.group().upper(), segment) == form
+    norm_seg = _PERCENT_ESCAPE.sub(lambda m: m.group().upper(), segment)
+    if case_insensitive:
+        return norm_seg.lower() == form.lower()
+    return norm_seg == form
 
 
 def scrub_local_paths(text: str, extra: dict[str, str] | None = None) -> tuple[str, int]:
@@ -560,6 +573,7 @@ def scrub_local_paths(text: str, extra: dict[str, str] | None = None) -> tuple[s
     index = 0
     count = 0
     size = len(text)
+    case_insensitive = sys.platform == "darwin"
     while index < size:
         if text[index] != "/":
             nxt = text.find("/", index)
@@ -575,7 +589,10 @@ def scrub_local_paths(text: str, extra: dict[str, str] | None = None) -> tuple[s
             if end > size or not _boundary(text, end):
                 continue
             if kind == "percent":
-                if not _percent_equal(text[index:end], form):
+                if not _percent_equal(text[index:end], form, case_insensitive=case_insensitive):
+                    continue
+            elif case_insensitive:
+                if text[index:end].lower() != form.lower():
                     continue
             elif not text.startswith(form, index):
                 continue

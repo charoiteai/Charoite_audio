@@ -43,8 +43,9 @@ Build a self-contained ZIP (`Charoite-Windows-Pilot-x86_64.zip` + `.sha256`) on 
 pwsh -NoProfile -ExecutionPolicy Bypass -File app-windows/tools/build_pilot_bundle.ps1 -OutDir dist-windows
 ```
 
-The script verifies standalone CPython 3.12 against `SHA256SUMS`, installs all Windows x86_64
-dependencies with `--require-hashes -r requirements-runtime-windows.lock` (regenerated via
-`python scripts/lock_runtime_deps.py windows`), runs an ONNX/PII smoke import check, and bundles
-both Rust release binaries. `.github/workflows/windows-app.yml` builds, verifies, and uploads this
-pilot artifact automatically on `windows-latest`.
+The script verifies standalone CPython 3.12 against `SHA256SUMS`, stages `config/` using a strict
+`config.example*.yaml` allowlist (so local `config.yaml` and backups never enter the bundle),
+installs all Windows x86_64 dependencies with `--require-hashes -r requirements-runtime-windows.lock`
+(regenerated via `python scripts/lock_runtime_deps.py windows`), runs an ONNX/PII smoke import check,
+and bundles both Rust release binaries. `.github/workflows/windows-app.yml` builds, verifies, and
+uploads this pilot artifact automatically on `windows-latest`.

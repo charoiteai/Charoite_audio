@@ -943,6 +943,7 @@ class LLM:
         if num_predict:
             options["num_predict"] = num_predict
         sent = model or self.resolve_model()
+        self.validate_local_model_tag(sent)
         strict_key = (self.base, sent)
         payload = {
             "model": sent,
@@ -1569,7 +1570,7 @@ class LLM:
             # отправить его шлюзу (круг-1 DS, Minor).
             yield from self._stream_cloud(messages, num_predict=num_predict,
                                           temperature=temperature, busy_wait=busy_wait,
-                                          method=_method)
+                                          timeout=timeout, method=_method)
             return
         if self.engine == "mlx-server":
             yield from self._stream_mlx(messages, think=False, num_predict=num_predict,
@@ -1582,7 +1583,9 @@ class LLM:
         }
         if num_predict:
             options["num_predict"] = num_predict
-        payload = {"model": self.resolve_model(), "messages": messages,
+        sent = self.resolve_model()
+        self.validate_local_model_tag(sent)
+        payload = {"model": sent, "messages": messages,
                    "stream": True, "think": False, "keep_alive": self._chat_keep_alive(),
                    "options": options}
         with self._open_stream(f"{self.base}/api/chat", payload, busy_wait,
@@ -1689,9 +1692,11 @@ class LLM:
         local = LLM({**self._cfg,
                      "llm": {**self._cfg["llm"], "engine": self.fallback_engine}},
                      keep_alive=self._keep_alive)
+        local_timeout = timeout if isinstance(timeout, tuple) else (CLOUD_TIMEOUT[0], float(timeout))
         yield from local.stream_messages(messages, num_predict=num_predict,
                                          temperature=temperature,
-                                         busy_wait=busy_wait, _method=method)
+                                         busy_wait=busy_wait, timeout=local_timeout,
+                                         _method=method)
 
     def _stream_mlx(self, messages: list[dict], *, think: bool | None,
                     num_predict: int | None,
@@ -1905,6 +1910,7 @@ class LLM:
         # реестра. resolve_model() спрашивает /api/tags, и второй вызов мог бы
         # вернуть другую модель — ключ разошёлся бы с тем, что ушло на провод.
         sent = model or self.resolve_model()
+        self.validate_local_model_tag(sent)
         payload = {
             "model": sent,
             "messages": messages,
@@ -1999,7 +2005,10 @@ class LLM:
         if r.status_code != 200:
             raise self._fail(r.status_code, r.text[:500], body=r.text)
         body = r.json()
-        if isinstance(body, dict) and body.get("error"):
+        if not isinstance(body, dict):
+            raise self._fail(r.status_code, f"неожиданный ответ модели ({type(body).__name__})",
+                             body=r.text)
+        if body.get("error"):
             raise self._fail(r.status_code, str(body["error"]), body=r.text)
         return body
 
@@ -2246,6 +2255,7 @@ class LLM:
             system="Ты сжимаешь стенограммы рабочих встреч в чёткий протокол. Без воды. " + self.STYLE,
             num_predict=320,
             temperature=0.0,  # см. minutes(): документ — не творческая задача
+            busy_wait=busy_wait,
             _method="summary",
         )
 

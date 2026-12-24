@@ -261,6 +261,7 @@ CATALOG = [
     ("complete", _p_complete_cloud, "unavailable", "облако недоступно"),
     ("_checked_body", _p_checked_body(500, "сервер упал"), "http", "сервер упал"),
     ("_checked_body", _p_checked_body(429, "лимит"), "queue", "лимит"),
+    ("_checked_body", _p_checked_body(200, "[1, 2]"), "broken", "неожиданный ответ модели"),
     ("_checked_body", _p_checked_body(200, '{"error": "boom"}'), "broken", "boom"),
 ]
 
@@ -296,7 +297,7 @@ def test_каталог_покрывает_каждое_место_отказа(
     per_status = {"_open_stream": 1, "_checked_body": 1, "_iter_local_stream": 8}
     expected_rows = Counter({fn: n + per_status.get(fn, 0) for fn, n in sites.items()})
     assert rows == expected_rows, (dict(sites), dict(rows))
-    assert sum(sites.values()) == 27  # local-feed and grounded_answer share _iter_local_stream; stream uses _iter_ollama_stream
+    assert sum(sites.values()) == 28  # local-feed and grounded_answer share _iter_local_stream; stream uses _iter_ollama_stream
 
 
 def test_явный_вид_только_у_синтетических_отказов():
