@@ -9,6 +9,7 @@ struct WorkspaceView: View {
     @ObservedObject private var sufler = SuflerService.shared
     @ObservedObject private var processing = MeetingProcessingService.shared
     @ObservedObject private var importer = ImportService.shared
+    @ObservedObject private var voice = VoiceModeService.shared
 
     var body: some View {
         NavigationSplitView {
@@ -60,16 +61,23 @@ struct WorkspaceView: View {
             // сравнением двух окон 08.08).
             .navigationSplitViewColumnWidth(min: 170, ideal: 200, max: 260)
         } detail: {
-            detail
-                .navigationTitle((navigation.selection ?? .today).title)
-                // Detail не должен требовать больше, чем ему дали: иначе
-                // содержимое не сжимается, а выпирает за границу окна.
-                .frame(minWidth: 640, maxWidth: .infinity, maxHeight: .infinity)
+            VStack(spacing: 0) {
+                if voice.isDockVisible {
+                    VoiceDialogDock()
+                    Divider()
+                }
+                detail
+            }
+            .navigationTitle((navigation.selection ?? .today).title)
+            // Detail не должен требовать больше, чем ему дали: иначе
+            // содержимое не сжимается, а выпирает за границу окна.
+            .frame(minWidth: 640, maxWidth: .infinity, maxHeight: .infinity)
         }
         .navigationSplitViewStyle(.balanced)
         // 900, а не 980: с сайдбаром в 200 прежний минимум требовал окна
         // шире 1180 — ровно того, в котором приложение и открывается.
         .frame(minWidth: 900, minHeight: 620)
+        .background(VoiceWindowHostObserver())
         .onAppear {
             tasks.rescan()
             MeetingProcessingService.shared.startMonitoring()
@@ -100,7 +108,7 @@ struct WorkspaceView: View {
         case .tasks:
             TasksView()
         case .memory:
-            LocalChatView()
+            LocalChatView(showsInlineVoicePanel: false)
         }
     }
 

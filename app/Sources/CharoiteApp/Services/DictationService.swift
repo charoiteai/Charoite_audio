@@ -170,8 +170,8 @@ final class DictationService: ObservableObject {
         // proc ещё жив (стоп идёт, распознавание не финишировало) — выходим, НЕ
         // трогая noteMode/onResult in-flight записи. Иначе повторный вызов
         // залипал: чат-диктовка уходила в ветку заметки → «через чат ноль реакции»
-        // The global dictation shortcuts must respect an active voice question too.
-        guard proc == nil, !VoiceModeService.shared.phase.canCancel else { return }
+        // The global dictation shortcuts must respect an active voice session (including re-listen delay).
+        guard proc == nil, !VoiceModeService.shared.blocksDictation else { return }
         self.noteMode = note
         self.onResult = onResult
         draftFinish = nil
