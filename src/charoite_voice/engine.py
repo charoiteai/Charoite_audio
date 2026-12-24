@@ -712,13 +712,30 @@ class VoiceEngine:
         if tel.error == "tts_unavailable":
             return True  # Keep the rest of this turn text-only, including after a failed acknowledgement.
         self.duplex.start_speaking(epoch)
+        emit_speech = self.speech.backend_name != "null"
+        if emit_speech:
+            self._emit({"type": "speech_state", "speaking": True, "epoch": epoch})
+        on_level: Callable[[float], None] | None = None
+        if emit_speech and self._event_sink is not None:
+            def _emit_level(level: float) -> None:
+                if not self._is_stale(epoch, cancel_ev or self._active_cancel):
+                    self._emit({"type": "speech_level", "level": round(level, 4), "epoch": epoch})
+            on_level = _emit_level
         try:
             res = self.speech.speak(
-                epoch, sentence, cancel_event=cancel_ev, meeting_probe=self.meeting_guard.check_once,
+                epoch,
+                sentence,
+                cancel_event=cancel_ev,
+                meeting_probe=self.meeting_guard.check_once,
+                on_level=on_level,
             )
         except Exception:  # noqa: BLE001 — no device paths or HTTP bodies in UI errors
+            if emit_speech and not self._is_stale(epoch, cancel_ev or self._active_cancel):
+                self._emit({"type": "speech_state", "speaking": False, "epoch": epoch})
             tel.error = "tts_unavailable"
             return not self.meeting_guard.check_once() and not self._is_stale(epoch, cancel_ev or self._active_cancel)
+        if emit_speech and not self._is_stale(epoch, cancel_ev or self._active_cancel):
+            self._emit({"type": "speech_state", "speaking": False, "epoch": epoch})
         if res.first_audio_ts is not None and tel.eot_to_first_audio_ms is None:
             tel.eot_to_first_audio_ms = round(max(0.0, (res.first_audio_ts - t_eot) * 1000.0), 2)
         if res.reason == "paused_for_meeting":
@@ -771,7 +788,17 @@ class VoiceEngine:
         if token.is_set() or self.meeting_guard.check_once():
             return
         if not text:
-            self._emit({"type": "error", "error": "empty_utterance"})
+            if not token.is_set() and not self.meeting_guard.check_once():
+                self._emit({
+                    "type": "turn_done",
+                    "user_text": "",
+                    "answer_text": "",
+                    "source_rels": [],
+                    "intent": "empty",
+                    "error": "empty_utterance",
+                    "interrupted": False,
+                    "paused_for_meeting": False,
+                })
             return
         self.handle_utterance(text, cancel_event=token, eot_ts=received_at)
 

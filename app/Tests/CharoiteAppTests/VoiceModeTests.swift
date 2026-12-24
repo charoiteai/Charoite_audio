@@ -99,32 +99,51 @@ final class VoiceModeTests: XCTestCase {
 
     private final class FakeCapture: VoiceAudioCapturing {
         private(set) var isCapturing = false
+        var aecEnabled = true
         var startError: Error?
         var pcmToReturn = Data([0x01, 0x00, 0xFF, 0x7F])
+        var trimmedStartSampleToReturn = 0
+        var lastFromSample: Int?
         var startCount = 0
         var stopTakeCount = 0
         var stopDiscardCount = 0
         var onLimitReached: (@MainActor () -> Void)?
+        var callbacks: VoiceCaptureCallbacks?
         var onStopTake: (() -> Void)?
 
         func start(onLimitReached: @escaping @MainActor () -> Void) throws {
+            try start(callbacks: VoiceCaptureCallbacks(onLimitReached: onLimitReached))
+        }
+
+        func start(callbacks: VoiceCaptureCallbacks) throws {
             if let startError { throw startError }
             startCount += 1
             isCapturing = true
-            self.onLimitReached = onLimitReached
+            self.onLimitReached = callbacks.onLimitReached
+            self.callbacks = callbacks
         }
 
         func stopAndTakePCM() -> Data {
+            stopAndTakePCM(fromSample: 0)
+        }
+
+        func stopAndTakePCM(fromSample: Int) -> Data {
             stopTakeCount += 1
+            lastFromSample = fromSample
             isCapturing = false
             onStopTake?()
             return pcmToReturn
+        }
+
+        func currentTrimmedStartSample() -> Int {
+            trimmedStartSampleToReturn
         }
 
         func stopAndDiscard() {
             stopDiscardCount += 1
             isCapturing = false
             onLimitReached = nil
+            callbacks = nil
         }
     }
 
@@ -750,6 +769,252 @@ final class VoiceModeTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 80_000_000)
         if case .error = sHang.phase {} else { XCTFail("expected turn timeout error") }
         XCTAssertEqual(tHang.terminateImmediatelyCount, 1)
+    }
+
+    // MARK: - Live dialog, VAD, multi-channel downmix, orb meter and host isolation (№1573)
+
+    func testVoiceSpeechEndpointDetectsSpeechCommitsAfterSilenceAndHandlesIdleTimeout() {
+        var cfg = VoiceSpeechEndpoint.Config()
+        cfg.onsetDuration = 0.15
+        cfg.minSpeechDuration = 0.30
+        cfg.silenceCommitDuration = 0.60
+        cfg.preRollDuration = 0.25
+        cfg.idleTimeoutDuration = 1.0
+
+        // Speech + trailing silence -> speechStarted then commit with pre-roll preserved.
+        var ep = VoiceSpeechEndpoint(config: cfg)
+        let chunk = 1600 // 100 ms @ 16 kHz
+        XCTAssertEqual(ep.ingest(rms: 0.002, sampleCount: chunk), .none)
+        XCTAssertEqual(ep.ingest(rms: 0.002, sampleCount: chunk), .none)
+        XCTAssertEqual(ep.ingest(rms: 0.002, sampleCount: chunk), .none)
+        XCTAssertEqual(ep.ingest(rms: 0.002, sampleCount: chunk), .none)
+        XCTAssertEqual(ep.ingest(rms: .nan, sampleCount: chunk), .none) // NaN must not poison noise floor
+        // 200 ms speech -> onset triggers on second chunk (onset at sample 8000)
+        XCTAssertEqual(ep.ingest(rms: 0.09, sampleCount: chunk), .none)
+        XCTAssertEqual(ep.ingest(rms: 0.09, sampleCount: chunk), .speechStarted)
+        XCTAssertTrue(ep.speechDetected)
+        XCTAssertEqual(ep.ingest(rms: 0.08, sampleCount: chunk), .none)
+        XCTAssertEqual(ep.ingest(rms: 0.07, sampleCount: chunk), .none)
+        // 600 ms silence -> commit at 8000 - 4000 (250 ms pre-roll) = 4000
+        for _ in 0..<5 {
+            XCTAssertEqual(ep.ingest(rms: 0.002, sampleCount: chunk), .none)
+        }
+        XCTAssertEqual(ep.ingest(rms: 0.002, sampleCount: chunk), .commit(startSample: 4000))
+
+        // Sustained silence without speech -> idleTimeout
+        var silent = VoiceSpeechEndpoint(config: cfg)
+        for _ in 0..<9 {
+            XCTAssertEqual(silent.ingest(rms: 0.001, sampleCount: chunk), .none)
+        }
+        XCTAssertEqual(silent.ingest(rms: 0.001, sampleCount: chunk), .idleTimeout)
+
+        // Short noise burst (onsetDuration <= 200 ms < minSpeechDuration 300 ms) must cancel back to
+        // waiting instead of wedging in speechDetected=true, then allow either real speech or idleTimeout.
+        var burstCfg = cfg
+        burstCfg.idleTimeoutDuration = 2.0
+        var noisy = VoiceSpeechEndpoint(config: burstCfg)
+        XCTAssertEqual(noisy.ingest(rms: 0.09, sampleCount: chunk), .none)
+        XCTAssertEqual(noisy.ingest(rms: 0.09, sampleCount: chunk), .speechStarted)
+        XCTAssertTrue(noisy.speechDetected)
+        for _ in 0..<5 {
+            XCTAssertEqual(noisy.ingest(rms: 0.002, sampleCount: chunk), .none)
+        }
+        XCTAssertEqual(noisy.ingest(rms: 0.002, sampleCount: chunk), .speechCancelled)
+        XCTAssertFalse(noisy.speechDetected)
+        XCTAssertNil(noisy.speechOnsetSample)
+        // Subsequent real speech gets a fresh onset sample (not tied to the old noise burst).
+        XCTAssertEqual(noisy.ingest(rms: 0.09, sampleCount: chunk), .none)
+        XCTAssertEqual(noisy.ingest(rms: 0.09, sampleCount: chunk), .speechStarted)
+        XCTAssertEqual(noisy.speechOnsetSample, 8 * chunk)
+    }
+
+    func testMultiChannelAntiPhaseDownmixAndBoxcarFallbackPreserveSignal() throws {
+        // 2-channel anti-phase input (L = +sin, R = -sin): naive (L+R)/2 would cancel to silence.
+        let fmt = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: false))
+        let frames = 4800
+        let buf = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(frames)))
+        buf.frameLength = AVAudioFrameCount(frames)
+        let ch0 = try XCTUnwrap(buf.floatChannelData?[0])
+        let ch1 = try XCTUnwrap(buf.floatChannelData?[1])
+        for i in 0..<frames {
+            let s = Float(sin(2.0 * .pi * 440.0 * Double(i) / 48_000.0) * 0.5)
+            ch0[i] = s
+            ch1[i] = -s
+        }
+
+        let pcmBuf = VoicePCMBuffer()
+        pcmBuf.append(buffer: buf)
+        let pcm = pcmBuf.takeDataAndReset()
+        let samples = decodeLEInt16(pcm)
+        XCTAssertGreaterThan(samples.count, 1000)
+        XCTAssertGreaterThan(rms(samples), 6000.0, "anti-phase stereo must not cancel out to silence")
+
+        // Boxcar-filtered fallback resampler must preserve 440 Hz and attenuate 12 kHz alias.
+        let low = (0..<4800).map { Float(sin(2.0 * .pi * 440.0 * Double($0) / 48_000.0) * 0.6) }
+        let high = (0..<4800).map { Float(sin(2.0 * .pi * 12_000.0 * Double($0) / 48_000.0) * 0.6) }
+        let lowOut = VoicePCMBuffer.boxcarLinearResampleToInt16(low, fromRate: 48_000, toRate: 16_000)
+        let highOut = VoicePCMBuffer.boxcarLinearResampleToInt16(high, fromRate: 48_000, toRate: 16_000)
+        XCTAssertGreaterThan(rms(lowOut), 9000.0)
+        XCTAssertLessThan(rms(highOut), rms(lowOut) * 0.35)
+    }
+
+    func testContinuousDialogAutoReopensMicRecoversEmptyUtteranceAndStopsOnFarewell() async throws {
+        let transport = FakeTransport()
+        let capture = FakeCapture()
+        capture.aecEnabled = false // verify fallback path with no hardware AEC
+
+        let service = VoiceModeService(
+            makeTransport: { transport },
+            makeCapture: { capture },
+            requestMicPermission: { $0(true) },
+            isMeetingActive: { false },
+            isDictationActive: { false },
+            continuousMode: true,
+            postSpeechDelayWithAEC: 0.02,
+            postSpeechDelayNoAEC: 0.03,
+            speechHoldOffDelay: 0.02,
+            maxConsecutiveEmptyTurns: 2
+        )
+
+        service.toggleRecordOrSend()
+        transport.emitLine(#"{"type":"ready","state":"idle","meeting_active":false}"#)
+        XCTAssertEqual(service.phase, .recording)
+        XCTAssertFalse(service.aecEnabled)
+        XCTAssertEqual(capture.startCount, 1)
+
+        // Simulate VAD auto-commit on pause in speech
+        capture.callbacks?.onSpeechDetected?(true)
+        XCTAssertTrue(service.speechDetected)
+        capture.callbacks?.onAutoCommit?(128)
+        XCTAssertEqual(capture.lastFromSample, 128)
+        XCTAssertEqual(service.phase, .processing)
+
+        // Assistant speaks and finishes -> service returns to .ready and auto-reopens mic after delay
+        transport.emitLine(#"{"type":"speech_state","speaking":true}"#)
+        XCTAssertTrue(service.isSpeakingOutput)
+        transport.emitLine(#"{"type":"speech_level","level":0.65}"#)
+        XCTAssertEqual(service.levelMeter.outputLevel, 0.65, accuracy: 0.001)
+        transport.emitLine(#"{"type":"turn_done","user_text":"Привет","answer_text":"Привет!","intent":"chitchat","error":"","interrupted":false,"paused_for_meeting":false}"#)
+        XCTAssertEqual(service.phase, .ready)
+        XCTAssertFalse(service.isSpeakingOutput)
+        XCTAssertTrue(service.blocksDictation, "pending auto-listen must still block dictation")
+
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(service.phase, .recording, "continuous dialog must reopen mic automatically")
+        XCTAssertEqual(capture.startCount, 2)
+
+        // Recoverable empty_utterance keeps transport alive and preserves previous currentTurn
+        capture.callbacks?.onAutoCommit?(0)
+        transport.emitLine(#"{"type":"turn_done","user_text":"","answer_text":"","intent":"empty","error":"empty_utterance","interrupted":false,"paused_for_meeting":false}"#)
+        XCTAssertEqual(transport.terminateImmediatelyCount, 0)
+        XCTAssertEqual(service.currentTurn?.answerText, "Привет!", "empty_utterance must not wipe prior answer")
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(service.phase, .recording, "first empty utterance retries automatically")
+        XCTAssertEqual(capture.startCount, 3)
+
+        // Second consecutive empty_utterance hits cap (2) and pauses cleanly in .ready
+        capture.callbacks?.onAutoCommit?(0)
+        transport.emitLine(#"{"type":"turn_done","user_text":"","answer_text":"","intent":"empty","error":"empty_utterance","interrupted":false,"paused_for_meeting":false}"#)
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(service.phase, .ready, "consecutive empty cap must stop looping")
+        XCTAssertEqual(capture.startCount, 3)
+
+        // Farewell pauses continuous loop cleanly
+        service.toggleRecordOrSend()
+        capture.callbacks?.onAutoCommit?(0)
+        transport.emitLine(#"{"type":"turn_done","user_text":"Пока","answer_text":"До встречи!","intent":"chitchat","error":"","interrupted":false,"paused_for_meeting":false}"#)
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(service.phase, .ready, "farewell must not reopen microphone")
+        XCTAssertEqual(capture.startCount, 4)
+
+        service.closeSession()
+    }
+
+    func testDictationExclusionHostLifecycleAndOrbInterruptWorkSafely() async throws {
+        var transports: [FakeTransport] = []
+        let capture = FakeCapture()
+        var dictationActive = false
+        let service = VoiceModeService(
+            makeTransport: {
+                let t = FakeTransport()
+                transports.append(t)
+                return t
+            },
+            makeCapture: { capture },
+            requestMicPermission: { $0(true) },
+            isMeetingActive: { false },
+            isDictationActive: { dictationActive },
+            continuousMode: true,
+            postSpeechDelayWithAEC: 0.04,
+            postSpeechDelayNoAEC: 0.04
+        )
+
+        let workspaceHost = UUID()
+        let chatTabHost = UUID()
+        service.registerHost(workspaceHost)
+        service.registerHost(chatTabHost)
+
+        service.toggleRecordOrSend()
+        transports[0].emitLine(#"{"type":"ready","state":"idle","meeting_active":false}"#)
+        XCTAssertEqual(service.phase, .recording)
+
+        // Switching away from chat tab while WorkspaceView stays alive keeps dialog running
+        service.unregisterHost(chatTabHost)
+        XCTAssertEqual(service.phase, .recording)
+        XCTAssertTrue(capture.isCapturing)
+
+        // Orb tap during processing interrupts old transport and starts fresh session immediately
+        capture.callbacks?.onAutoCommit?(0)
+        XCTAssertEqual(service.phase, .processing)
+        service.handleOrbTap()
+        XCTAssertEqual(transports.count, 2)
+        XCTAssertEqual(transports[0].terminateImmediatelyCount, 1)
+        XCTAssertEqual(service.phase, .startingProcess)
+        transports[1].emitLine(#"{"type":"ready","state":"idle","meeting_active":false}"#)
+        XCTAssertEqual(service.phase, .recording)
+
+        // Dictation starting before post-speech delay fires prevents voice from reopening mic
+        capture.callbacks?.onAutoCommit?(0)
+        transports[1].emitLine(#"{"type":"turn_done","user_text":"Тест","answer_text":"Ок","intent":"chitchat","error":"","interrupted":false,"paused_for_meeting":false}"#)
+        dictationActive = true
+        try await Task.sleep(for: .milliseconds(90))
+        XCTAssertEqual(service.phase, .ready, "voice must not reopen mic while dictation is active")
+        XCTAssertFalse(capture.isCapturing)
+
+        // Out-of-phase speech_state/speech_level must be ignored
+        transports[1].emitLine(#"{"type":"speech_state","speaking":true}"#)
+        transports[1].emitLine(#"{"type":"speech_level","level":0.9}"#)
+        XCTAssertFalse(service.isSpeakingOutput)
+        XCTAssertEqual(service.levelMeter.outputLevel, 0.0)
+
+        // Unregistering the last host stops voice immediately
+        service.unregisterHost(workspaceHost)
+        XCTAssertEqual(service.phase, .idle)
+        XCTAssertEqual(transports[1].terminateImmediatelyCount, 1)
+    }
+
+    func testVoiceAudioLevelMeterAndOrbWaveformPath() {
+        let meter = VoiceAudioLevelMeter()
+        meter.setSpeakingOutput(true)
+        let synth = meter.displayLevel(phase: .processing, speechDetected: false, at: 1.5, now: 10.0)
+        XCTAssertGreaterThan(synth, 0.05)
+        XCTAssertLessThanOrEqual(synth, 1.0)
+
+        meter.updateOutputLevel(0.5, now: 10.0)
+        let live = meter.displayLevel(phase: .processing, speechDetected: false, at: 1.6, now: 10.1)
+        XCTAssertGreaterThan(live, 0.1)
+
+        meter.reset()
+        XCTAssertEqual(meter.displayLevel(phase: .idle, speechDetected: false, at: 2.0, now: 11.0), 0.0)
+
+        let path = VoiceOrbView.waveformPath(
+            center: CGPoint(x: 40, y: 40),
+            baseRadius: 20,
+            amplitude: 4,
+            phase: 0.7,
+            points: 32
+        )
+        XCTAssertFalse(path.isEmpty)
     }
 
     // MARK: - Helpers
