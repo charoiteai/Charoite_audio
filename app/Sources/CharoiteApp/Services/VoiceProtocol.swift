@@ -34,6 +34,8 @@ struct VoiceTurnEntry: Identifiable, Equatable {
     var userText: String
     var answerText: String
     var sources: [MemoryScreenPolicy.Source]
+    var intent: String
+    var errorCode: String
     var error: String
     var interrupted: Bool
     var pausedForMeeting: Bool
@@ -43,6 +45,8 @@ struct VoiceTurnEntry: Identifiable, Equatable {
         userText: String = "",
         answerText: String = "",
         sources: [MemoryScreenPolicy.Source] = [],
+        intent: String = "",
+        errorCode: String = "",
         error: String = "",
         interrupted: Bool = false,
         pausedForMeeting: Bool = false
@@ -51,6 +55,8 @@ struct VoiceTurnEntry: Identifiable, Equatable {
         self.userText = userText
         self.answerText = answerText
         self.sources = sources
+        self.intent = intent
+        self.errorCode = errorCode
         self.error = error
         self.interrupted = interrupted
         self.pausedForMeeting = pausedForMeeting
@@ -62,6 +68,8 @@ enum VoiceEvent: Equatable {
     case ready(state: String, meetingActive: Bool)
     case answerReady(VoiceTurnEntry)
     case turnDone(VoiceTurnEntry)
+    case speechState(speaking: Bool)
+    case speechLevel(Double)
     case error(String)
     case meetingPaused(reason: String)
     case ignored(type: String)
@@ -86,9 +94,12 @@ enum VoiceEvent: Equatable {
             return L.t("Озвучка недоступна. Проверьте голос macOS или локальный сервер синтеза.",
                        "Speech output is unavailable. Check the macOS voice or local speech server.",
                        "无法播放语音。请检查 macOS 语音或本地语音合成服务。")
-        case "empty_utterance", "invalid_pcm":
+        case "empty_utterance":
             return L.t("Не удалось разобрать вопрос. Попробуйте ещё раз.",
                        "Could not hear the question. Try again.", "未能识别问题。请再试一次。")
+        case "invalid_pcm":
+            return L.t("Не удалось передать звук микрофона. Попробуйте ещё раз.",
+                       "Could not transfer microphone audio. Try again.", "无法传输麦克风音频。请再试一次。")
         case "evidence_timeout", "retrieval_concurrency_limit":
             return L.t("Поиск по графу занял слишком много времени.",
                        "Graph search timed out.", "知识图谱搜索超时。")
@@ -131,15 +142,31 @@ enum VoiceEvent: Equatable {
                       !GraphFolders.isChatExcluded(rel) else { return nil }
                 return MemoryScreenPolicy.Source(rel: rel, kind: MemoryScreenPolicy.kind(of: rel))
             }
+            let errorCode = (obj["error"] as? String) ?? ""
             let entry = VoiceTurnEntry(
                 userText: (obj["user_text"] as? String) ?? "",
                 answerText: (obj["answer_text"] as? String) ?? "",
                 sources: sources,
-                error: explain((obj["error"] as? String) ?? ""),
+                intent: (obj["intent"] as? String) ?? "",
+                errorCode: errorCode,
+                error: explain(errorCode),
                 interrupted: strictBool(obj["interrupted"]) ?? false,
                 pausedForMeeting: strictBool(obj["paused_for_meeting"]) ?? false
             )
             return type == "answer_ready" ? .answerReady(entry) : .turnDone(entry)
+        case "speech_state":
+            guard let speaking = strictBool(obj["speaking"]) else {
+                return .ignored(type: type)
+            }
+            return .speechState(speaking: speaking)
+        case "speech_level":
+            guard let num = obj["level"] as? NSNumber,
+                  CFGetTypeID(num) != CFBooleanGetTypeID() else {
+                return .ignored(type: type)
+            }
+            let level = num.doubleValue
+            guard level.isFinite else { return .ignored(type: type) }
+            return .speechLevel(max(0.0, min(1.0, level)))
         case "error":
             let code = (obj["error"] as? String) ?? "unknown"
             if code == "meeting_active" { return .meetingPaused(reason: code) }

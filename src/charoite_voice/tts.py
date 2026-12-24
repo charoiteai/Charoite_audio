@@ -245,6 +245,7 @@ class _PCMPlaybackHandle:
         self._stopped = False
         self._closed = False
         self._ducked = False
+        self._current_rms = 0.0
         if len(pcm_bytes) % 2 != 0:
             raise ValueError("16-bit PCM audio payload must have an even byte length")
         samples = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
@@ -254,6 +255,7 @@ class _PCMPlaybackHandle:
         def _cb(outdata, frames, _time_info, _status):
             with self._lock:
                 if self._stopped or self._pos >= len(self._samples):
+                    self._current_rms = 0.0
                     outdata.fill(0)
                     raise sd.CallbackStop()
                 end = min(len(self._samples), self._pos + frames)
@@ -262,8 +264,13 @@ class _PCMPlaybackHandle:
                 outdata[: len(chunk), 0] = chunk * gain
                 if len(chunk) < frames:
                     outdata[len(chunk):, 0] = 0
+                self._current_rms = (
+                    float(np.sqrt(float(np.dot(chunk, chunk)) / len(chunk))) * gain
+                    if len(chunk) else 0.0
+                )
                 self._pos = end
                 if self._pos >= len(self._samples):
+                    self._current_rms = 0.0
                     raise sd.CallbackStop()
 
         # No playback device is opened unless we can exclude meeting capture.
@@ -288,6 +295,11 @@ class _PCMPlaybackHandle:
     def started_ts(self) -> float:
         return self._started_ts
 
+    @property
+    def current_rms(self) -> float:
+        with self._lock:
+            return 0.0 if (self._stopped or self._closed) else self._current_rms
+
     def wait(self, timeout: float | None = None) -> bool:
         ok = self._done.wait(timeout=timeout)
         if ok:
@@ -308,6 +320,7 @@ class _PCMPlaybackHandle:
                 return
             self._closed = True
             self._stopped = True
+            self._current_rms = 0.0
             stream = self._stream
         # sounddevice ignores PortAudio errors by default. Either successful
         # operation confirms silence, as does a normal finished_callback.
@@ -444,6 +457,7 @@ class _NullPlaybackHandle:
         self.text = text
         self._duration_s = max(0.0, float(duration_s))
         self._started_ts = started_ts
+        self._deadline = time.monotonic() + self._duration_s
         self._stop_delay_s = max(0.0, float(stop_delay_s))
         self._on_stop = on_stop
         self._stop_ev = threading.Event()
@@ -456,9 +470,12 @@ class _NullPlaybackHandle:
         return self._started_ts
 
     def wait(self, timeout: float | None = None) -> bool:
-        if self._duration_s > 0.0:
-            wait_for = self._duration_s if timeout is None else min(self._duration_s, timeout)
-            self._stop_ev.wait(timeout=wait_for)
+        if self._duration_s > 0.0 and not self._stop_ev.is_set():
+            remaining = max(0.0, self._deadline - time.monotonic())
+            if remaining > 0.0:
+                wait_for = remaining if timeout is None else min(remaining, max(0.0, float(timeout)))
+                if not self._stop_ev.wait(timeout=wait_for) and timeout is not None and time.monotonic() < self._deadline:
+                    return False
         self.active = False
         return True
 
@@ -570,6 +587,10 @@ class SpeechOutput:
             return self._epoch
 
     @property
+    def backend_name(self) -> str:
+        return str(getattr(self._backend, "name", ""))
+
+    @property
     def is_speaking(self) -> bool:
         with self._state_lock:
             return self._active_handle is not None
@@ -657,6 +678,8 @@ class SpeechOutput:
         *,
         cancel_event: threading.Event | None = None,
         meeting_probe: Callable[[], bool] | None = None,
+        on_level: Callable[[float], None] | None = None,
+        level_interval_s: float = 0.065,
     ) -> SpeakResult:
         """Synthesize outside locks, then atomically re-verify epoch and start playback."""
         clean = pronunciation(text or "").strip()
@@ -709,9 +732,32 @@ class SpeechOutput:
             if self._on_playback_state is not None:
                 self._on_playback_state(True, 0.03 if ducked else 0.12)
 
+        polling = on_level is not None and hasattr(handle, "current_rms")
+        completed = False
         try:
-            handle.wait()
+            if polling:
+                poll_s = max(0.02, float(level_interval_s))
+                while not handle.wait(timeout=poll_s):
+                    with self._state_lock:
+                        active = (
+                            not self._paused_for_meeting
+                            and self._epoch == epoch
+                            and self._active_handle is handle
+                        )
+                    if not active or (cancel_event is not None and cancel_event.is_set()):
+                        break
+                    rms = float(getattr(handle, "current_rms", 0.0))
+                    if math.isfinite(rms):
+                        on_level(max(0.0, min(1.0, rms)))
+                else:
+                    completed = True
+            else:
+                handle.wait()
+                completed = True
         finally:
+            if polling and not completed:
+                with self._playback_lock:
+                    handle.stop_immediate()
             with self._state_lock:
                 if self._active_handle is handle:
                     self._active_handle = None
@@ -720,7 +766,12 @@ class SpeechOutput:
                 self._on_playback_state(False, 0.0)
         finished_ts = self._clock()
         with self._state_lock:
-            interrupted = self._epoch != epoch or self._paused_for_meeting
+            interrupted = (
+                self._epoch != epoch
+                or self._paused_for_meeting
+                or not completed
+                or (cancel_event is not None and cancel_event.is_set())
+            )
         return SpeakResult(
             spoken=True,
             interrupted=interrupted,

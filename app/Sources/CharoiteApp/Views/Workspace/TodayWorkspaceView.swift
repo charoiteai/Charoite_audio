@@ -44,6 +44,8 @@ struct TodayWorkspaceView: View {
     @ObservedObject private var version = VersionStatusService.shared
     @ObservedObject private var updater = UpdateService.shared
     @ObservedObject private var readiness = SetupReadinessService.shared
+    @ObservedObject private var voice = VoiceModeService.shared
+    @ObservedObject private var dictation = DictationService.shared
     // онбординг живёт sheet'ом в суфлёре: прямой старт с «Сегодня» до него
     // обходил бы первый запуск (ревью 15.08) — капсула тогда ведёт в Meeting
     @AppStorage("charoit.firstRunSeen") private var firstRunSeen = false
@@ -202,6 +204,7 @@ struct TodayWorkspaceView: View {
         HStack(spacing: 12) {
             switch phase {
             case .record:
+                voiceDialogButton
                 recordButton
             case .transitioning(let stopping):
                 RecordCapsule(isRecording: stopping,
@@ -222,6 +225,7 @@ struct TodayWorkspaceView: View {
                 }
                 .charoite(.prominent)
             case .readyPlusRecord:
+                voiceDialogButton
                 Button(L.t("Открыть результат", "Open result", "打开结果")) {
                     if let ready = processing.snapshot {
                         navigation.open(.meetings, meetingID: ready.meetingID)
@@ -240,6 +244,48 @@ struct TodayWorkspaceView: View {
         case .record, .readyPlusRecord: readiness.refresh()
         default: break
         }
+    }
+
+    private var voiceDialogButtonTitle: String {
+        switch voice.phase {
+        case .recording:
+            return voice.speechDetected
+                ? L.t("Отправить", "Send", "发送")
+                : L.t("Пауза", "Pause", "暂停")
+        case .processing:
+            return L.t("Перебить", "Interrupt", "打断")
+        case .ready:
+            return L.t("Продолжить", "Resume", "继续")
+        case .startingProcess, .requestingPermission:
+            return L.t("Запуск…", "Starting…", "启动中…")
+        case .idle, .pausedForMeeting, .error:
+            return L.t("Поговорить", "Talk", "语音对话")
+        }
+    }
+
+    private var voiceDialogButton: some View {
+        Button {
+            voice.handleOrbTap()
+        } label: {
+            HStack(spacing: 7) {
+                VoiceOrbView(
+                    phase: voice.phase,
+                    speechDetected: voice.speechDetected,
+                    isSpeakingOutput: voice.isSpeakingOutput,
+                    meter: voice.levelMeter,
+                    style: .compact,
+                    size: 20
+                )
+                Text(voiceDialogButtonTitle)
+            }
+        }
+        .charoite(.regular, .l)
+        .disabled(sufler.hasActiveLifecycle || dictation.isRecording)
+        .help(L.t(
+            "Начать живой голосовой диалог по памяти встреч",
+            "Start a live voice dialog with your meeting memory",
+            "开启基于会议记忆的实时语音对话"
+        ))
     }
 
     private var recordButton: some View {
