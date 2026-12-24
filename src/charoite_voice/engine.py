@@ -34,13 +34,15 @@ from charoite_voice.duplex import (
     VoiceState,
 )
 from charoite_voice.evidence import (
+    NO_LOOKUP_REPLY,
     EvidenceVerdict,
     IntentKind,
     MemoryEvidence,
     ReadOnlyMemoryBridge,
-    classify_intent,
     clean_for_speech,
     format_evidence_prompt,
+    inspect_utterance_lead,
+    route_utterance,
     static_ack_for,
     verify_grounded_response,
 )
@@ -55,9 +57,14 @@ from charoite_voice.tts import (
 )
 
 FAST_SYSTEM_PROMPT = (
-    "Ты голосовой ассистент Чароит. Отвечай по-русски живо, кратко и естественно — "
-    "1–2 коротких предложения для озвучки вслух, без списков и Markdown. "
-    "Не выдумывай факты о встречах, датах или задачах."
+    "Ты Чароит. Веди непринуждённую беседу на русском, на «ты». "
+    "Говори коротко и по делу, одна-две фразы вслух без списков. "
+    "Собеседник просит тему — предложи один конкретный вопрос о мире, "
+    "который можно обсудить без знания его жизни. "
+    "На согласие сразу ответь сам конкретным фактом или примером, без встречного вопроса. "
+    "На «ещё» добавь новую деталь по контексту. На приветствие просто поздоровайся. "
+    "Не приписывай человеку чувства, события и воспоминания. Не выдумывай личные сведения. "
+    "У тебя нет доступа к новостям, погоде и другим сервисам."
 )
 
 GROUNDED_SYSTEM_PROMPT = (
@@ -288,11 +295,15 @@ class VoiceEngine:
             on_clear=self._on_meeting_ended,
         )
         self._history: list[dict[str, str]] = []
+        self._last_turn_intent: IntentKind | None = None
+        self._session_no_lookup = False
         self._turn_counter = 0
+        self._speech_ctrl_lock = threading.Lock()
         self._turn_lock = threading.Lock()
         self._active_cancel = threading.Event()
         self._input_cancel = threading.Event()
         self._input_cancel.set()
+        self._guarded_event_sink: Callable[[dict, threading.Event | None, bool], None] | None = None
         self._retrieval_sem = threading.Semaphore(2)
         self._closed = False
 
@@ -309,6 +320,8 @@ class VoiceEngine:
             self._input_cancel.set()
             self._active_cancel.set()
             self._history.clear()
+            self._last_turn_intent = None
+            self._session_no_lookup = False
             self.stabilizer.reset()
         self.speech.interrupt()
         self._llm.cancel_all(wait_s=0.0)
@@ -318,8 +331,27 @@ class VoiceEngine:
         if self._owns_memory:
             self._memory.close()
 
-    def _emit(self, event: dict) -> None:
+    def _get_session_no_lookup(self) -> bool:
+        with self._turn_lock:
+            return bool(self._session_no_lookup)
+
+    def _emit(
+        self,
+        event: dict,
+        *,
+        cancel_ev: threading.Event | None = None,
+        drop_if_busy: bool = False,
+    ) -> None:
+        sink_guarded = self._guarded_event_sink
+        if sink_guarded is not None:
+            try:
+                sink_guarded(event, cancel_ev, drop_if_busy)
+            except Exception:  # noqa: BLE001 — telemetry sink never crashes voice loop
+                pass
+            return
         if self._event_sink is not None:
+            if cancel_ev is not None and cancel_ev.is_set():
+                return
             try:
                 self._event_sink(event)
             except Exception:  # noqa: BLE001 — telemetry sink never crashes voice loop
@@ -332,6 +364,8 @@ class VoiceEngine:
             self._active_cancel.set()
             self.stabilizer.reset()
             self._history.clear()
+            self._last_turn_intent = None
+            no_lookup = bool(self._session_no_lookup)
         silence_ms = self.speech.set_meeting_paused(True)
         self._llm.cancel_all(wait_s=0.0)
         self._emit({
@@ -339,6 +373,7 @@ class VoiceEngine:
             "reason": reason,
             "epoch": tr.epoch,
             "silence_ms": silence_ms,
+            "session_no_lookup": no_lookup,
         })
 
     def _on_meeting_ended(self) -> None:
@@ -382,23 +417,24 @@ class VoiceEngine:
         if not gate.is_user_speech:
             return {"action": BargeInAction.IGNORE_ECHO.value, "reason": gate.reason, "silence_ms": None}
 
-        with self._turn_lock:
-            tr = self.duplex.on_speech_during_output(
-                partial_text=partial_text,
-                speech_duration_s=speech_duration_s,
-                utterance_ended=utterance_ended,
-            )
-            if tr.action is BargeInAction.INTERRUPT:
-                self._active_cancel.set()
+        with self._speech_ctrl_lock:
+            with self._turn_lock:
+                tr = self.duplex.on_speech_during_output(
+                    partial_text=partial_text,
+                    speech_duration_s=speech_duration_s,
+                    utterance_ended=utterance_ended,
+                )
+                if tr.action is BargeInAction.INTERRUPT:
+                    self._active_cancel.set()
 
-        silence_ms: float | None = None
-        if tr.action is BargeInAction.DUCK:
-            self.speech.duck(tr.epoch)
-        elif tr.action is BargeInAction.BACKCHANNEL:
-            self.speech.resume_from_duck(tr.epoch)
-        elif tr.action is BargeInAction.INTERRUPT:
-            silence_ms = self.speech.interrupt(new_epoch=tr.epoch)
-            self._llm.cancel_all(wait_s=0.0)
+            silence_ms: float | None = None
+            if tr.action is BargeInAction.DUCK:
+                self.speech.duck(tr.epoch)
+            elif tr.action is BargeInAction.BACKCHANNEL:
+                self.speech.resume_from_duck(tr.epoch)
+            elif tr.action is BargeInAction.INTERRUPT:
+                silence_ms = self.speech.interrupt(new_epoch=tr.epoch)
+                self._llm.cancel_all(wait_s=0.0)
 
         out = {
             "type": "barge_in",
@@ -411,66 +447,144 @@ class VoiceEngine:
         self._emit(out)
         return out
 
+    def _aborted_turn(
+        self, turn_id: int, epoch: int, t_eot: float, *, paused: bool = False
+    ) -> TurnTelemetry:
+        return TurnTelemetry(
+            turn_id=turn_id,
+            epoch=epoch,
+            user_text="",
+            intent=IntentKind.CONTROL.value,
+            interrupted=not paused,
+            paused_for_meeting=paused,
+            total_turn_ms=round((self._clock() - t_eot) * 1000.0, 2) if paused else 0.0,
+        )
+
+    def _emit_control_turn(
+        self,
+        turn_id: int,
+        ctrl_epoch: int,
+        text: str,
+        t_eot: float,
+        *,
+        cancel_ev: threading.Event | None = None,
+        session_no_lookup: bool = False,
+    ) -> TurnTelemetry:
+        tel = TurnTelemetry(
+            turn_id=turn_id,
+            epoch=ctrl_epoch,
+            user_text=text,
+            intent=IntentKind.CONTROL.value,
+            interrupted=True,
+            total_turn_ms=round((self._clock() - t_eot) * 1000.0, 2),
+        )
+        self._emit(
+            {"type": "turn_done", **dataclasses.asdict(tel), "session_no_lookup": session_no_lookup},
+            cancel_ev=cancel_ev,
+        )
+        return tel
+
+    def _reject_unavailable_locked(
+        self,
+        turn_id: int,
+        t_eot: float,
+        *,
+        meeting_now: bool,
+        cancel_event: threading.Event | None,
+        entry_epoch: int | None = None,
+    ) -> TurnTelemetry | None:
+        if self._closed:
+            return self._aborted_turn(turn_id, self.duplex.epoch, t_eot)
+        if meeting_now or self.duplex.state is VoiceState.PAUSED_MEETING or self.meeting_guard.is_meeting_active:
+            return self._aborted_turn(turn_id, self.duplex.epoch, t_eot, paused=True)
+        if cancel_event is not None and cancel_event.is_set():
+            return self._aborted_turn(turn_id, self.duplex.epoch, t_eot)
+        if entry_epoch is not None and (self._turn_counter != turn_id or self.duplex.epoch != entry_epoch):
+            return self._aborted_turn(turn_id, self.duplex.epoch, t_eot)
+        return None
+
     def handle_utterance(
         self, raw_text: str, *, eot_ts: float | None = None, cancel_event: threading.Event | None = None
     ) -> TurnTelemetry:
         """Process one finalized user utterance end-to-end with grounding & telemetry."""
         t_eot = self._clock() if eot_ts is None else float(eot_ts)
         meeting_now = self.meeting_guard.check_once()
-        with self._turn_lock:
-            self._turn_counter += 1
-            turn_id = self._turn_counter
-            if self._closed or (cancel_event is not None and cancel_event.is_set()):
-                return TurnTelemetry(turn_id, self.duplex.epoch, "", IntentKind.CONTROL.value, interrupted=True)
-            if meeting_now or self.duplex.state is VoiceState.PAUSED_MEETING:
-                return TurnTelemetry(
-                    turn_id=turn_id,
-                    epoch=self.duplex.epoch,
-                    user_text="",
-                    intent=IntentKind.CONTROL.value,
-                    paused_for_meeting=True,
-                    total_turn_ms=round((self._clock() - t_eot) * 1000.0, 2),
+        # Serialize turn acceptance and stop/interrupt in one lock order (_speech_ctrl_lock -> _turn_lock).
+        with self._speech_ctrl_lock:
+            with self._turn_lock:
+                self._turn_counter += 1
+                turn_id = self._turn_counter
+                aborted = self._reject_unavailable_locked(
+                    turn_id, t_eot, meeting_now=meeting_now, cancel_event=cancel_event
                 )
-            text = self.stabilizer.finalize(raw_text)
-            intent = classify_intent(text)
-            if intent is IntentKind.CONTROL:
-                tr = self.duplex.force_interrupt(reason="voice_control")
-                self._active_cancel.set()
-                ctrl_epoch = tr.epoch
-                is_control = True
-            else:
-                tr = self.duplex.commit_user_turn()
-                if tr.next_state is VoiceState.PAUSED_MEETING:
-                    return TurnTelemetry(
-                        turn_id=turn_id,
-                        epoch=tr.epoch,
-                        user_text=text,
-                        intent=intent.value,
-                        paused_for_meeting=True,
-                        total_turn_ms=round((self._clock() - t_eot) * 1000.0, 2),
-                    )
-                epoch = tr.epoch
-                cancel_ev = cancel_event or threading.Event()
-                prev_cancel = self._active_cancel
-                self._active_cancel = cancel_ev
-                prev_cancel.set()
-                is_control = False
+                if aborted is not None:
+                    return aborted
+                text = self.stabilizer.finalize(raw_text)
+                lead = inspect_utterance_lead(text)
+                interrupt_epoch: int | None = None
+                emit_no_lookup = lead.disable_lookup_session
+                if lead.disable_lookup_session:
+                    self._session_no_lookup = True
+                no_lookup_now = bool(self._session_no_lookup)
+                if lead.is_control:
+                    tr = self.duplex.force_interrupt(reason="voice_control")
+                    self._active_cancel.set()
+                    ctrl_epoch = tr.epoch
+                    interrupt_epoch = ctrl_epoch
+                else:
+                    ctrl_epoch = None
+                    if lead.disable_lookup_session:
+                        tr = self.duplex.force_interrupt(reason="session_no_lookup")
+                        if self._active_cancel is not cancel_event:
+                            self._active_cancel.set()
+                        interrupt_epoch = tr.epoch
+                    entry_epoch = self.duplex.epoch
+                    prev_intent = self._last_turn_intent
+            if interrupt_epoch is not None:
+                self.speech.interrupt(new_epoch=interrupt_epoch)
+                self._llm.cancel_all(wait_s=0.0)
 
-        if is_control:
-            self.speech.interrupt(new_epoch=ctrl_epoch)
-            self._llm.cancel_all(wait_s=0.0)
-            tel = TurnTelemetry(
-                turn_id=turn_id,
-                epoch=ctrl_epoch,
-                user_text=text,
-                intent=intent.value,
-                interrupted=True,
-                total_turn_ms=round((self._clock() - t_eot) * 1000.0, 2),
+        if emit_no_lookup:
+            self._emit({"type": "session_no_lookup", "enabled": True})
+
+        if ctrl_epoch is not None:
+            return self._emit_control_turn(
+                turn_id, ctrl_epoch, text, t_eot,
+                cancel_ev=cancel_event, session_no_lookup=no_lookup_now,
             )
-            self._emit({"type": "turn_done", **dataclasses.asdict(tel)})
-            return tel
 
-        self.speech.sync_epoch(epoch)
+        # Classify outside locks so cold dictionary loading never stalls cancel/stop/pause.
+        while True:
+            route = route_utterance(text, previous_intent=prev_intent)
+            meeting_now = not self._closed and self.meeting_guard.check_once()
+            with self._speech_ctrl_lock:
+                with self._turn_lock:
+                    aborted = self._reject_unavailable_locked(
+                        turn_id, t_eot, meeting_now=meeting_now, cancel_event=cancel_event, entry_epoch=entry_epoch
+                    )
+                    if aborted is not None:
+                        return aborted
+                    if self._last_turn_intent is not prev_intent:
+                        prev_intent = self._last_turn_intent
+                        continue
+                    intent = route.intent
+                    direct_reply = route.direct_reply
+                    tr = self.duplex.commit_user_turn()
+                    if tr.next_state is VoiceState.PAUSED_MEETING:
+                        return self._aborted_turn(turn_id, tr.epoch, t_eot, paused=True)
+                    epoch = tr.epoch
+                    cancel_ev = cancel_event or threading.Event()
+                    prev_cancel = self._active_cancel
+                    self._active_cancel = cancel_ev
+                    prev_cancel.set()
+                    if intent in (IntentKind.MEMORY_LOOKUP, IntentKind.DEEP_ANALYSIS):
+                        # A follow-up stays protected even if the user interrupts the lookup.
+                        self._last_turn_intent = intent
+                        if self._session_no_lookup:
+                            direct_reply = NO_LOOKUP_REPLY
+                self.speech.sync_epoch(epoch)
+                break
+
         tel = TurnTelemetry(
             turn_id=turn_id,
             epoch=epoch,
@@ -480,6 +594,8 @@ class VoiceEngine:
 
         if intent is IntentKind.CHITCHAT:
             self._run_fast_chitchat(text, epoch, cancel_ev, t_eot, tel)
+        elif direct_reply:
+            self._run_direct_reply(direct_reply, epoch, cancel_ev, t_eot, tel)
         else:
             self._run_grounded_memory_turn(text, intent, epoch, cancel_ev, t_eot, tel)
 
@@ -493,8 +609,13 @@ class VoiceEngine:
                 return tel
             if intent is IntentKind.CHITCHAT and not tel.interrupted and not tel.error and tel.answer_text:
                 self._record_history(text, tel.answer_text)
+                self._last_turn_intent = IntentKind.CHITCHAT
+            no_lookup = bool(self._session_no_lookup)
             self.duplex.finish_speaking(epoch)
-        self._emit({"type": "turn_done", **dataclasses.asdict(tel)})
+        self._emit(
+            {"type": "turn_done", **dataclasses.asdict(tel), "session_no_lookup": no_lookup},
+            cancel_ev=cancel_ev,
+        )
         return tel
 
     def _is_stale(self, epoch: int, cancel_ev: threading.Event) -> bool:
@@ -516,9 +637,9 @@ class VoiceEngine:
         if self.meeting_guard.check_once() or self._is_stale(epoch, cancel_ev):
             tel.interrupted = True
             return
-        messages = [{"role": "system", "content": FAST_SYSTEM_PROMPT}]
-        messages.extend(self._history[-(self.cfg.max_history_turns * 2):])
-        messages.append({"role": "user", "content": text})
+        with self._turn_lock:
+            history = self._history.copy()
+        messages = [{"role": "system", "content": FAST_SYSTEM_PROMPT}, *history, {"role": "user", "content": text}]
 
         metrics = StreamMetrics(model=self._llm.fast_model, tier="fast", epoch=epoch)
         chunker = SentenceChunker()
@@ -554,6 +675,24 @@ class VoiceEngine:
             tel.answer_text = " ".join(parts).strip()
             if metrics.cancelled:
                 tel.interrupted = True
+
+    def _run_direct_reply(
+        self,
+        reply: str,
+        epoch: int,
+        cancel_ev: threading.Event,
+        t_eot: float,
+        tel: TurnTelemetry,
+    ) -> None:
+        if self.meeting_guard.check_once() or self._is_stale(epoch, cancel_ev):
+            tel.interrupted = True
+            return
+        tel.verdict = EvidenceVerdict.EMPTY.value
+        tel.grounded = True
+        tel.used_fallback = True
+        tel.answer_text = reply
+        self._emit_answer(tel, cancel_ev)
+        self._speak_checked(epoch, reply, t_eot, tel, cancel_ev=cancel_ev)
 
     def _run_grounded_memory_turn(
         self,
@@ -690,9 +829,15 @@ class VoiceEngine:
     def _emit_answer(self, tel: TurnTelemetry, cancel_ev: threading.Event) -> None:
         """Let the user verify a completed answer while speech is playing."""
         if not self._is_stale(tel.epoch, cancel_ev):
-            self._emit({"type": "answer_ready", "user_text": tel.user_text,
-                        "answer_text": tel.answer_text, "source_rels": tel.source_rels,
-                        "turn_id": tel.turn_id, "epoch": tel.epoch})
+            self._emit({
+                "type": "answer_ready",
+                "user_text": tel.user_text,
+                "answer_text": tel.answer_text,
+                "source_rels": tel.source_rels,
+                "turn_id": tel.turn_id,
+                "epoch": tel.epoch,
+                "session_no_lookup": self._get_session_no_lookup(),
+            }, cancel_ev=cancel_ev)
 
     def _speak_checked(
         self,
@@ -712,13 +857,37 @@ class VoiceEngine:
         if tel.error == "tts_unavailable":
             return True  # Keep the rest of this turn text-only, including after a failed acknowledgement.
         self.duplex.start_speaking(epoch)
+        emit_speech = self.speech.backend_name != "null"
+        guard_ev = cancel_ev or self._active_cancel
+        on_speaking_change: Callable[[bool], None] | None = None
+        on_level: Callable[[float], None] | None = None
+        if emit_speech and (self._event_sink is not None or self._guarded_event_sink is not None):
+            def _emit_speaking(speaking: bool) -> None:
+                if not self._is_stale(epoch, guard_ev):
+                    self._emit({"type": "speech_state", "speaking": speaking, "epoch": epoch}, cancel_ev=guard_ev)
+
+            def _emit_level(level: float) -> None:
+                if not self._is_stale(epoch, guard_ev):
+                    self._emit(
+                        {"type": "speech_level", "level": round(level, 4), "epoch": epoch},
+                        cancel_ev=guard_ev,
+                        drop_if_busy=True,
+                    )
+
+            on_speaking_change = _emit_speaking
+            on_level = _emit_level
         try:
             res = self.speech.speak(
-                epoch, sentence, cancel_event=cancel_ev, meeting_probe=self.meeting_guard.check_once,
+                epoch,
+                sentence,
+                cancel_event=cancel_ev,
+                meeting_probe=self.meeting_guard.check_once,
+                on_level=on_level,
+                on_speaking_change=on_speaking_change,
             )
         except Exception:  # noqa: BLE001 — no device paths or HTTP bodies in UI errors
             tel.error = "tts_unavailable"
-            return not self.meeting_guard.check_once() and not self._is_stale(epoch, cancel_ev or self._active_cancel)
+            return not self.meeting_guard.check_once() and not self._is_stale(epoch, guard_ev)
         if res.first_audio_ts is not None and tel.eot_to_first_audio_ms is None:
             tel.eot_to_first_audio_ms = round(max(0.0, (res.first_audio_ts - t_eot) * 1000.0), 2)
         if res.reason == "paused_for_meeting":
@@ -736,16 +905,20 @@ class VoiceEngine:
         if len(self._history) > max_msgs:
             self._history = self._history[-max_msgs:]
 
-    def _cancel_input(self) -> None:
+    def _cancel_input(self) -> tuple[int, bool, bool]:
         """Invalidate queued audio, an in-progress recognition, and any current reply."""
-        with self._turn_lock:
-            self._input_cancel.set()
-            self._active_cancel.set()
-            self.stabilizer.reset()
-            tr = self.duplex.force_interrupt(reason="cancel")
-        if tr.action is BargeInAction.INTERRUPT:
-            self.speech.interrupt(new_epoch=tr.epoch)
-            self._llm.cancel_all(wait_s=0.0)
+        with self._speech_ctrl_lock:
+            with self._turn_lock:
+                self._input_cancel.set()
+                self._active_cancel.set()
+                self.stabilizer.reset()
+                tr = self.duplex.force_interrupt(reason="cancel")
+                no_lookup = bool(self._session_no_lookup)
+            if tr.action is BargeInAction.INTERRUPT:
+                self.speech.interrupt(new_epoch=tr.epoch)
+                self._llm.cancel_all(wait_s=0.0)
+            audio_stopped = self.speech.last_interrupt_confirmed and not self.speech.is_speaking
+        return tr.epoch, audio_stopped, no_lookup
 
     def _consume_input(
         self,
@@ -758,20 +931,31 @@ class VoiceEngine:
             return
         if isinstance(value, bytes):
             if transcribe is None:
-                self._emit({"type": "error", "error": "stt_unavailable"})
+                self._emit({"type": "error", "error": "stt_unavailable"}, cancel_ev=token)
                 return
             try:
                 text = transcribe(value).strip()
             except Exception:  # noqa: BLE001 — STT libraries may include paths and transcript fragments
                 if not token.is_set() and not self.meeting_guard.check_once():
-                    self._emit({"type": "error", "error": "stt_unavailable"})
+                    self._emit({"type": "error", "error": "stt_unavailable"}, cancel_ev=token)
                 return
         else:
             text = value.strip()
         if token.is_set() or self.meeting_guard.check_once():
             return
         if not text:
-            self._emit({"type": "error", "error": "empty_utterance"})
+            if not token.is_set() and not self.meeting_guard.check_once():
+                self._emit({
+                    "type": "turn_done",
+                    "user_text": "",
+                    "answer_text": "",
+                    "source_rels": [],
+                    "intent": "empty",
+                    "error": "empty_utterance",
+                    "interrupted": False,
+                    "paused_for_meeting": False,
+                    "session_no_lookup": self._get_session_no_lookup(),
+                }, cancel_ev=token)
             return
         self.handle_utterance(text, cancel_event=token, eot_ts=received_at)
 
@@ -784,10 +968,23 @@ class VoiceEngine:
         pending: tuple[str | bytes, threading.Event, float] | None = None
         stopping = False
 
-        def _write(obj: dict) -> None:
-            with write_lock:
+        def _write(
+            obj: dict,
+            cancel_ev: threading.Event | None = None,
+            drop_if_busy: bool = False,
+        ) -> None:
+            if drop_if_busy:
+                if not write_lock.acquire(blocking=False):
+                    return
+            else:
+                write_lock.acquire()
+            try:
+                if cancel_ev is not None and cancel_ev.is_set():
+                    return
                 stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
                 stdout.flush()
+            finally:
+                write_lock.release()
 
         def _process() -> None:
             nonlocal pending
@@ -802,19 +999,20 @@ class VoiceEngine:
                 try:
                     self._consume_input(value, token, transcribe, received_at)
                 except Exception as exc:  # noqa: BLE001 — Do not echo a transcript, raw audio, or a local path.
-                    if not token.is_set():
-                        self._emit({"type": "error", "error": type(exc).__name__})
+                    self._emit({"type": "error", "error": type(exc).__name__}, cancel_ev=token)
                 finally:
                     del value
                     token.set()
 
-        self._event_sink = _write
+        self._guarded_event_sink = _write
+        self._event_sink = lambda ev: _write(ev)
         self.start()
         worker = threads.spawn(_process, name="voice-ndjson-turn", role="process")
         try:
             _write({
                 "type": "ready", "state": self.duplex.state.value, "aec_mode": self.cfg.aec_mode,
                 "meeting_active": self.meeting_guard.is_meeting_active,
+                "session_no_lookup": self._get_session_no_lookup(),
             })
             for raw in _ndjson_lines(stdin):
                 if raw is None:
@@ -832,10 +1030,30 @@ class VoiceEngine:
                 if kind == "stop":
                     break
                 if kind == "cancel":
-                    self._cancel_input()
+                    cancel_id = cmd.get("cancel_id")
+                    if cancel_id is not None and (not isinstance(cancel_id, str) or len(cancel_id) > 128):
+                        _write({"type": "error", "error": "invalid_command"})
+                        continue
+                    epoch, audio_stopped, no_lookup = self._cancel_input()
                     with changed:
                         pending = None
-                    _write({"type": "cancelled"})
+                    payload: dict[str, object] = {
+                        "type": "cancelled",
+                        "epoch": epoch,
+                        "audio_stopped": audio_stopped,
+                        "session_no_lookup": no_lookup,
+                    }
+                    if cancel_id is not None:
+                        payload["cancel_id"] = cancel_id
+                    _write(payload)
+                    continue
+                if kind == "set_session_no_lookup":
+                    if cmd.get("enabled") is True:
+                        with self._turn_lock:
+                            self._session_no_lookup = True
+                        _write({"type": "session_no_lookup", "enabled": True})
+                    else:
+                        _write({"type": "error", "error": "invalid_command"})
                     continue
                 if kind == "status":
                     _write({
@@ -843,6 +1061,7 @@ class VoiceEngine:
                         "state": self.duplex.state.value,
                         "epoch": self.duplex.epoch,
                         "meeting_active": self.meeting_guard.is_meeting_active,
+                        "session_no_lookup": self._get_session_no_lookup(),
                         "evicted_llm": self._llm.evicted_count,
                         "last_silence_ms": self.speech.last_barge_in_to_silence_ms,
                     })
@@ -902,5 +1121,6 @@ class VoiceEngine:
                 changed.notify()
             self.close()  # Silence and cancel first, even when the peer disconnects at EOF.
             worker.join(timeout=0.5)
+            self._guarded_event_sink = None
             self._event_sink = None
         return 0

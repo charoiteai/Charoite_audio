@@ -606,16 +606,25 @@ def test_local_http_pcm_limits_cancellation_and_russian_profile():
     assert response.closed
 
 
-def test_say_nonzero_is_not_success_and_resets_playback(monkeypatch):
-    from types import SimpleNamespace
+@pytest.mark.parametrize("exited_on_start", [True, False])
+def test_say_nonzero_is_not_success_and_resets_playback(monkeypatch, exited_on_start):
+    status = 2 if exited_on_start else None
 
-    proc = SimpleNamespace(stdin=None, wait=lambda timeout: 2)
+    def wait(timeout=None):
+        nonlocal status
+        status = 2
+        return status
+
+    states = []
+    proc = SimpleNamespace(stdin=None, poll=lambda: status, wait=wait)
     monkeypatch.setattr("charoite_voice.tts.subprocess.Popen", lambda *a, **k: proc)
     out = SpeechOutput(MacOSSayBackend())
     out.sync_epoch(1)
     with pytest.raises(RuntimeError, match="speech process"):
-        out.speak(1, "Привет")
+        out.speak(1, "Привет", on_speaking_change=states.append)
+    assert states == ([] if exited_on_start else [True, False])
     assert not out.is_speaking
+    assert out.last_interrupt_confirmed
 
 
 def test_pcm_waits_for_device_to_drain_before_closing(monkeypatch):

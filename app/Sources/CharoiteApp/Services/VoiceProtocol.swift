@@ -6,11 +6,13 @@ import Foundation
 enum VoiceCommand: Equatable {
     case audio(pcmS16LE: Data)
     case cancel
+    case cancelBarrier(id: String)
     case stop
+    case setSessionNoLookup
 
     /// Encodes one command as a single-line UTF-8 JSON object terminated by `\n`.
     func encodedLine() throws -> Data {
-        let payload: [String: String]
+        let payload: [String: Any]
         switch self {
         case .audio(let pcm):
             payload = [
@@ -19,8 +21,12 @@ enum VoiceCommand: Equatable {
             ]
         case .cancel:
             payload = ["cmd": "cancel"]
+        case .cancelBarrier(let id):
+            payload = ["cmd": "cancel", "cancel_id": id]
         case .stop:
             payload = ["cmd": "stop"]
+        case .setSessionNoLookup:
+            payload = ["cmd": "set_session_no_lookup", "enabled": true]
         }
         var data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys, .withoutEscapingSlashes])
         data.append(0x0A)
@@ -34,26 +40,35 @@ struct VoiceTurnEntry: Identifiable, Equatable {
     var userText: String
     var answerText: String
     var sources: [MemoryScreenPolicy.Source]
+    var intent: String
+    var errorCode: String
     var error: String
     var interrupted: Bool
     var pausedForMeeting: Bool
+    var sessionNoLookup: Bool
 
     init(
         id: UUID = UUID(),
         userText: String = "",
         answerText: String = "",
         sources: [MemoryScreenPolicy.Source] = [],
+        intent: String = "",
+        errorCode: String = "",
         error: String = "",
         interrupted: Bool = false,
-        pausedForMeeting: Bool = false
+        pausedForMeeting: Bool = false,
+        sessionNoLookup: Bool = false
     ) {
         self.id = id
         self.userText = userText
         self.answerText = answerText
         self.sources = sources
+        self.intent = intent
+        self.errorCode = errorCode
         self.error = error
         self.interrupted = interrupted
         self.pausedForMeeting = pausedForMeeting
+        self.sessionNoLookup = sessionNoLookup
     }
 }
 
@@ -62,8 +77,12 @@ enum VoiceEvent: Equatable {
     case ready(state: String, meetingActive: Bool)
     case answerReady(VoiceTurnEntry)
     case turnDone(VoiceTurnEntry)
+    case speechState(speaking: Bool)
+    case speechLevel(Double)
+    case cancelled(cancelId: String?, audioStopped: Bool, sessionNoLookup: Bool)
+    case sessionNoLookupConfirmed
     case error(String)
-    case meetingPaused(reason: String)
+    case meetingPaused(reason: String, sessionNoLookup: Bool = false)
     case ignored(type: String)
 
     /// Returns a Bool only for true JSON booleans (rejects numbers like 0/1, strings, null).
@@ -86,9 +105,12 @@ enum VoiceEvent: Equatable {
             return L.t("Озвучка недоступна. Проверьте голос macOS или локальный сервер синтеза.",
                        "Speech output is unavailable. Check the macOS voice or local speech server.",
                        "无法播放语音。请检查 macOS 语音或本地语音合成服务。")
-        case "empty_utterance", "invalid_pcm":
+        case "empty_utterance":
             return L.t("Не удалось разобрать вопрос. Попробуйте ещё раз.",
                        "Could not hear the question. Try again.", "未能识别问题。请再试一次。")
+        case "invalid_pcm":
+            return L.t("Не удалось передать звук микрофона. Попробуйте ещё раз.",
+                       "Could not transfer microphone audio. Try again.", "无法传输麦克风音频。请再试一次。")
         case "evidence_timeout", "retrieval_concurrency_limit":
             return L.t("Поиск по графу занял слишком много времени.",
                        "Graph search timed out.", "知识图谱搜索超时。")
@@ -131,22 +153,49 @@ enum VoiceEvent: Equatable {
                       !GraphFolders.isChatExcluded(rel) else { return nil }
                 return MemoryScreenPolicy.Source(rel: rel, kind: MemoryScreenPolicy.kind(of: rel))
             }
+            let errorCode = (obj["error"] as? String) ?? ""
             let entry = VoiceTurnEntry(
                 userText: (obj["user_text"] as? String) ?? "",
                 answerText: (obj["answer_text"] as? String) ?? "",
                 sources: sources,
-                error: explain((obj["error"] as? String) ?? ""),
+                intent: (obj["intent"] as? String) ?? "",
+                errorCode: errorCode,
+                error: explain(errorCode),
                 interrupted: strictBool(obj["interrupted"]) ?? false,
-                pausedForMeeting: strictBool(obj["paused_for_meeting"]) ?? false
+                pausedForMeeting: strictBool(obj["paused_for_meeting"]) ?? false,
+                sessionNoLookup: strictBool(obj["session_no_lookup"]) ?? false
             )
             return type == "answer_ready" ? .answerReady(entry) : .turnDone(entry)
+        case "cancelled":
+            let cancelId = obj["cancel_id"] as? String
+            let audioStopped = strictBool(obj["audio_stopped"]) ?? false
+            let noLookup = strictBool(obj["session_no_lookup"]) ?? false
+            return .cancelled(cancelId: cancelId, audioStopped: audioStopped, sessionNoLookup: noLookup)
+        case "session_no_lookup":
+            guard strictBool(obj["enabled"]) == true else {
+                return .ignored(type: type)
+            }
+            return .sessionNoLookupConfirmed
+        case "speech_state":
+            guard let speaking = strictBool(obj["speaking"]) else {
+                return .ignored(type: type)
+            }
+            return .speechState(speaking: speaking)
+        case "speech_level":
+            guard let num = obj["level"] as? NSNumber,
+                  CFGetTypeID(num) != CFBooleanGetTypeID() else {
+                return .ignored(type: type)
+            }
+            let level = num.doubleValue
+            guard level.isFinite else { return .ignored(type: type) }
+            return .speechLevel(max(0.0, min(1.0, level)))
         case "error":
             let code = (obj["error"] as? String) ?? "unknown"
             if code == "meeting_active" { return .meetingPaused(reason: code) }
             return .error(explain(code))
         case "meeting_paused":
             let reason = (obj["reason"] as? String) ?? ""
-            return .meetingPaused(reason: reason)
+            return .meetingPaused(reason: reason, sessionNoLookup: strictBool(obj["session_no_lookup"]) ?? false)
         default:
             return .ignored(type: type)
         }

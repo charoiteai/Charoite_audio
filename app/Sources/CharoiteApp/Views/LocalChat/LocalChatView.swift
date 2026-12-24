@@ -15,6 +15,10 @@ struct LocalChatView: View {
     @State private var scrollProbe = ChatScrollProbe()
     @FocusState private var inputFocused: Bool
 
+    /// Embedded tabs inside `WorkspaceView` share the global `VoiceDialogDock` at the top of `detail`.
+    /// Standalone `Window("localchat")` and the `SuflerView` drawer keep their inline dock.
+    var showsInlineVoicePanel: Bool = true
+
     @ObservedObject private var inventory = GraphInventoryService.shared
 
     var body: some View {
@@ -42,9 +46,9 @@ struct LocalChatView: View {
                      "Messages will be removed from saved chat history. Meeting recordings and graph memory will remain. This cannot be undone.",
                      "消息将从保存的聊天历史中删除。会议录音和图谱记忆将保留。此操作无法撤销。"))
         }
+        .background(VoiceWindowHostObserver())
         .onDisappear {
             chat.stopStreaming()
-            voice.stopImmediately(reason: .viewDisappeared)
         }  // закрытое окно не должно держать Ollama 300с или микрофон/voice.py
         .task {
             await chat.refreshModels()   // пикер моделей — живой список из Ollama
@@ -126,13 +130,15 @@ struct LocalChatView: View {
                         .background(.bar)
                     }
                 }
+                .frame(minHeight: 60)
             }
-            if voice.phase != .idle || voice.currentTurn != nil {
+            if showsInlineVoicePanel && voice.isDockVisible {
                 Divider()
-                voicePanel
+                VoiceDialogDock(compact: true)
             }
             Divider()
             inputBar
+                .layoutPriority(1)
         }
         // minWidth здесь НЕ задаём: вью живёт и в отдельном окне (минимум
         // ставит сцена в CharoitApp), и в drawer шириной 430 — жёсткие 520
@@ -283,79 +289,6 @@ struct LocalChatView: View {
         voice.phase == .startingProcess || voice.phase == .requestingPermission || voice.phase == .processing
     }
 
-    private var voicePanel: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Image(systemName: "waveform")
-                    .foregroundStyle(voice.phase == .recording ? Theme.warning : Theme.accent)
-                Text(L.t("Голос · без истории", "Voice · no history", "语音（不留历史）"))
-                    .font(.caption.weight(.semibold))
-                Spacer(minLength: 4)
-                if voice.phase.canCancel {
-                    Button(L.t("Отмена", "Cancel", "取消")) {
-                        voice.cancelCurrent()
-                    }
-                    .charoite(.quiet, .s)
-                }
-                Button(L.t("Закрыть", "Close", "关闭")) {
-                    voice.closeSession()
-                }
-                .charoite(.quiet, .s)
-            }
-            if case .error(let errText) = voice.phase {
-                Text(errText)
-                    .font(.caption)
-                    .foregroundStyle(Theme.warning)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else if !voice.statusText.isEmpty {
-                Text(voice.statusText)
-                    .font(.caption)
-                    .foregroundStyle(voice.phase == .pausedForMeeting ? Theme.warning : .secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if let turn = voice.currentTurn {
-                VStack(alignment: .leading, spacing: 4) {
-                    if !turn.userText.isEmpty {
-                        Text(L.t("Вы: ", "You: ", "你：") + turn.userText)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                    }
-                    if !turn.answerText.isEmpty {
-                        Text(turn.answerText)
-                            .font(.callout)
-                            .textSelection(.enabled)
-                    }
-                    if !turn.sources.isEmpty {
-                        SourceChipsRow(sources: turn.sources)
-                    }
-                    if turn.pausedForMeeting {
-                        Text(L.t("пауза: идёт запись встречи", "paused: meeting recording active", "已暂停：正在录制会议"))
-                            .font(.caption2)
-                            .foregroundStyle(Theme.warning)
-                    } else if turn.interrupted {
-                        Text(L.t("ответ прерван", "response interrupted", "回复已中断"))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    if !turn.error.isEmpty && turn.error != voice.statusText {
-                        Text(turn.error)
-                            .font(.caption2)
-                            .foregroundStyle(Theme.warning)
-                    }
-                }
-                .padding(8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: Theme.radiusCard, style: .continuous)
-                    .fill(Color(nsColor: .controlBackgroundColor)))
-                .overlay(RoundedRectangle(cornerRadius: Theme.radiusCard, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1))
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-    }
-
     private var inputBar: some View {
         HStack(spacing: 10) {
             // плейсхолдер отличает чат от архивного бара суфлёра: это ДИАЛОГ
@@ -368,23 +301,33 @@ struct LocalChatView: View {
                 .focused($inputFocused)
                 .onSubmit { submit() }
             DictationButton(text: $draft)
-                .disabled(voice.phase.canCancel)
+                .disabled(voice.blocksDictation)
             Button {
                 voice.toggleRecordOrSend()
             } label: {
-                Label(
-                    voice.phase == .recording
-                        ? L.t("Отправить голос", "Send voice", "发送语音")
-                        : L.t("Голос", "Voice", "语音"),
-                    systemImage: voice.phase == .recording ? "stop.circle.fill" : "waveform"
-                )
+                HStack(spacing: 6) {
+                    VoiceOrbView(
+                        phase: voice.phase,
+                        speechDetected: voice.speechDetected,
+                        isSpeakingOutput: voice.isSpeakingOutput,
+                        meter: voice.levelMeter,
+                        style: .compact,
+                        size: 16
+                    )
+                    Text(
+                        voice.phase == .recording
+                            ? L.t("Отправить голос", "Send voice", "发送语音")
+                            : L.t("Голос", "Voice", "语音")
+                    )
+                }
             }
             .charoite(voice.phase == .recording ? .destructive : .regular, .s, busy: voiceIsBusy)
+            .accessibilityIdentifier("voice.chat")
             .disabled(sufler.hasActiveLifecycle || dictation.isRecording || voiceIsBusy)
             .help(L.t(
-                "Задать вопрос голосом. Нажмите ещё раз, чтобы отправить. В историю чата не попадёт.",
-                "Ask by voice. Click again to send. Voice turns stay out of chat history.",
-                "本地语音提问。再次点按即可发送。不会保存到聊天记录。"
+                "Начать живой голосовой диалог. После паузы вопрос уйдёт сам. В историю чата не попадёт.",
+                "Start a live voice dialog. Questions send automatically after a pause and stay out of chat history.",
+                "开启实时语音对话。停顿后自动发送，不会保存到聊天记录。"
             ))
             Button(L.t("Отправить", "Send", "发送")) { submit() }
                 .charoite(.prominent)

@@ -18,6 +18,8 @@ from __future__ import annotations
 import dataclasses
 import enum
 import html
+from functools import lru_cache
+from typing import Literal
 import pathlib
 import stat
 import re
@@ -46,10 +48,22 @@ class EvidenceVerdict(str, enum.Enum):
     UNAVAILABLE = "unavailable"
 
 
+@dataclasses.dataclass(frozen=True)
+class UtteranceRoute:
+    """Route and optional safe reply that needs neither the graph nor the model."""
+
+    intent: IntentKind
+    direct_reply: str = ""
+    disable_lookup_session: bool = False
+
+
 _CONTROL_PHRASES = frozenset({
     "стоп", "хватит", "пауза", "тихо", "отмена", "отмени",
-    "выход", "выйди", "закончили", "заверши", "помолчи",
+    "выход", "выйди", "закончили", "заверши", "помолчи", "остановись",
 })
+_CONTROL_ENGLISH_PHRASES = frozenset({"stop"})
+_CONTROL_ENGLISH_FILLERS = frozenset({"please", "пожалуйста", "now", "сейчас"})
+_ALL_CONTROL_PHRASES = _CONTROL_PHRASES | _CONTROL_ENGLISH_PHRASES
 
 _DEEP_KEYWORDS = frozenset({
     "сравни", "сравнение", "противоречия", "противоречие", "конфликт",
@@ -61,8 +75,234 @@ _DEEP_KEYWORDS = frozenset({
 _CHITCHAT = frozenset({
     "привет", "здравствуй", "здравствуйте", "доброе утро", "добрый день",
     "добрый вечер", "спасибо", "большое спасибо", "благодарю", "пока", "до свидания",
-    "как дела", "как ты", "молодец", "ты на связи", "привет как дела",
+    "до встречи", "до скорой встречи", "увидимся", "спасибо пока", "все пока",
+    "всего доброго", "спокойной ночи", "bye", "goodbye", "see you",
+    "как дела", "как ты", "как прошел день", "молодец", "ты на связи", "привет как дела",
     "привет ты на связи", "доброе утро ты на связи", "ты меня слышишь",
+})
+
+PERSONAL_CLARIFICATION_PROMPT = "Уточни, пожалуйста, о чём именно речь."
+NO_LOOKUP_REPLY = "Без обращения к записям я не могу это подтвердить."
+_RECORD_WORDS = frozenset({"запись", "записи", "записях", "записям", "записей", "записями"})
+
+# Distinguish requests about actual events from general questions on the same subject.
+_EXPLICIT_MEMORY_WORDS = frozenset({
+    "помнишь", "вспомни", "напомнить",
+    "досье", "бриф", "дебриф",
+    "решили", "сдаем", "сдали", "сдал", "сдала",
+    "записал", "записала", "записали", "записано",
+    "отменили", "отменен", "отменена", "отменено",
+    "отложили", "отложен", "отложена", "отложено",
+})
+
+_EXPLICIT_MEMORY_PREFIXES = (
+    "стенограмм", "расшифровк", "транскрипт", "сводк",
+    "обещал", "обещани", "договорил", "договоренност",
+    "перенес", "согласов", "утверд", "планировал", "обсуждал", "договаривал",
+    "упоминал", "фиксировал",
+)
+
+_EXPLICIT_MEMORY_BIGRAMS = frozenset({
+    ("была", "речь"), ("шла", "речь"),
+    ("по", "графу"), ("в", "графе"), ("из", "графа"),
+    ("до", "какого"), ("к", "какому"), ("какого", "числа"), ("какому", "числу"),
+    ("последний", "раз"), ("прошлый", "раз"),
+    ("прошлой", "неделе"), ("прошлой", "недели"), ("этой", "неделе"), ("этой", "недели"),
+    ("следующей", "неделе"), ("следующей", "недели"),
+    ("кто", "отвечает"), ("кто", "ответил"), ("кто", "звонил"), ("кто", "писал"), ("кому", "я"),
+})
+
+_SELF_POSSESSIVES = frozenset({
+    "мой", "моя", "мое", "мои", "моего", "моей", "моем", "моим", "моих", "моему", "мою", "моими",
+    "наш", "наша", "наше", "наши", "нашего", "нашей", "нашем", "нашим", "наших", "нашему", "нашу", "нашими",
+})
+
+_PRIVATE_PERSON_ATTRS = (
+    "зарплат", "фамили", "отчеств", "телефон", "адрес", "возраст",
+    "паспорт", "рождени", "должност", "диагноз", "полис", "контакт", "отпуск", "номер",
+)
+
+_DATA_OBJECTS = ("письм", "почт", "документ", "файл", "сообщени", "переписк", "календар", "расписан")
+
+_AFFAIR_WORDS = frozenset({"дело", "дела", "делу", "делом", "деле", "дел", "делам", "делами", "делах"})
+
+_PERSONAL_OBJECTS = _PRIVATE_PERSON_ATTRS + _DATA_OBJECTS + (
+    "график", "бюджет", "професси", "компани", "денег", "деньг",
+)
+
+_PERSONAL_PAST_VERBS = frozenset({
+    "отправил", "отправила", "отправлял", "отправляла",
+    "забыл", "забыла", "пропустил", "пропустила", "поручил", "поручила",
+    "просил", "просила", "говорил", "говорила", "говорили", "писал", "писала",
+    "звонил", "звонила", "звонили",
+    "должен", "должна", "встречался", "встречалась", "встречались",
+})
+
+_PERSONAL_SCHEDULE_WORDS = frozenset({
+    "сегодня", "вчера", "позавчера", "завтра", "послезавтра",
+    "понедельник", "вторник", "среду", "среда", "четверг", "пятницу", "пятница",
+    "субботу", "суббота", "воскресенье", "утром", "днем", "вечером",
+    "неделе", "неделю", "месяце", "месяц", "выходные", "выходных",
+})
+
+_CHAT_SWITCH_WORDS = frozenset({
+    "поболтаем", "поболтать", "поболтай", "поговорим", "поговорить", "поговори",
+    "пообщаемся", "пообщаться", "устал", "устала", "грустно", "скучно",
+})
+
+_PAST_EVENT_PREFIXES = (
+    "последн", "прошл", "предыдущ", "вчерашн", "позавчерашн", "недавн", "утренн",
+)
+_UPCOMING_EVENT_PREFIXES = ("сегодняшн", "завтрашн")
+
+_GENERAL_CREATIVE_WORDS = frozenset({
+    "придумай", "придумать", "сочини", "составь", "представь", "пошути", "научи", "сказку", "анекдот", "шутку", "пример",
+})
+
+_GENERAL_EXPLAIN_BIGRAMS = frozenset({
+    ("что", "такое"), ("что", "значит"), ("срок", "годности"), ("чем", "отличается"), ("чем", "отличаются"),
+    ("зачем", "нужна"), ("зачем", "нужен"), ("зачем", "нужны"), ("для", "чего"),
+    ("чем", "занимается"), ("чем", "занимаются"),
+})
+
+_NON_INFINITIVE_WORDS = frozenset({
+    "пять", "шесть", "девять", "десять", "часть", "власть", "новость",
+    "скорость", "память", "сеть", "путь", "суть", "ночь", "печь", "речь", "вещь",
+})
+
+# These nouns by themselves do not make a general question a lookup.
+_WORK_STEMS = frozenset({
+    "встреч", "задач", "решен", "решени", "решений", "договор", "итог", "срок", "аудит", "смет",
+    "релиз", "выпуск", "запуск", "проект", "план", "бюджет", "график", "документ", "файл",
+    "сдать", "сдач", "синк", "митинг", "бэклог", "пилот", "стенд", "архив",
+})
+
+_WORK_ENTITY_PREFIXES = (
+    "созвон", "совещан", "планерк", "источник", "хронолог", "противореч",
+    "поручен", "блокер", "дедлайн", "ответственн", "исполнител",
+    "статус", "отчет", "презентац", "контракт", "миграц",
+    "тикет", "спринт", "приемк", "заметк", "конспект", "расписан", "ревью",
+)
+_WORK_ROLE_PREFIXES = ("коллег", "руководител", "начальник", "заказчик", "подрядчик")
+
+_AMBIGUOUS_PERSONAL_ANCHORS = _SELF_POSSESSIVES | frozenset({
+    "меня", "мне", "нас", "нам", "этим", "этом", "этой", "тем", "том", "той",
+})
+
+_AMBIGUOUS_FILLER_WORDS = frozenset({
+    "как", "что", "где", "там", "тут", "здесь", "с", "со", "по", "у",
+    "про", "о", "об", "насчет", "к", "а", "и", "ну", "же", "ли", "это", "то",
+    "все", "вообще", "сейчас",
+})
+
+_THIRD_PERSON_PRONOUNS = frozenset({
+    "он", "она", "они", "его", "ее", "их", "ему", "ей", "им",
+    "него", "нее", "них", "нем", "ней", "нею", "ним", "ними", "нему",
+})
+
+_FOLLOWUP_ANAPHORS = _THIRD_PERSON_PRONOUNS | frozenset({
+    "это", "этом", "этим", "этой", "эту", "этот", "то", "том", "тем", "той",
+    "этого", "там", "туда", "оттуда", "тогда", "так",
+})
+
+_PREPOSITIONS = frozenset({
+    "в", "во", "на", "с", "со", "к", "ко", "по", "о", "об", "про", "у",
+    "до", "от", "за", "из", "при", "под", "над", "для",
+})
+
+_UNRESOLVED_QUESTION_WORDS = frozenset({
+    "когда", "кто", "где", "сколько", "кому", "кого", "кем", "откуда", "куда",
+})
+_WHICH_QUESTION_WORDS = frozenset({
+    "какой", "какая", "какие", "какое", "какую", "каком", "каких", "какому", "какого", "каким", "какими",
+    "каков", "какова", "каковы",
+})
+_WHOSE_QUESTION_WORDS = frozenset({
+    "чей", "чья", "чьи", "чье", "чьего", "чьей", "чьем", "чьим", "чьих", "чьему", "чью", "чьими",
+})
+_FACT_QUESTION_WORDS = _UNRESOLVED_QUESTION_WORDS | _WHICH_QUESTION_WORDS | _WHOSE_QUESTION_WORDS | frozenset({"что"})
+
+_PAST_ANSWER_VERBS = frozenset({
+    "сказал", "сказала", "сказали", "решил", "решила", "решили", "ответил", "ответила", "ответили",
+    "сделал", "сделала", "сделали", "написал", "написала", "написали", "прислал", "прислала", "прислали",
+})
+
+_PAST_FOLLOWUP_VERBS = _PAST_ANSWER_VERBS | frozenset({"случилось", "произошло"})
+_FOLLOWUP_ELLIPSIS_WORDS = _PAST_FOLLOWUP_VERBS | _FOLLOWUP_ANAPHORS | _PREPOSITIONS | _FACT_QUESTION_WORDS | frozenset({
+    "точнее", "первый", "второй", "третий", "другой", "другая", "другое", "другие",
+    "следующий", "следующая", "следующее", "предыдущий", "предыдущая", "предыдущее", "последний", "последняя",
+    "дата", "дату", "даты", "дате", "день", "дня",
+    "да", "ага", "угу", "давай", "еще", "уже", "скоро", "потом", "дальше", "затем", "после", "через", "раз", "того",
+    "понятно", "хорошо", "ладно", "ясно", "окей", "ок", "понял", "поняла", "если", "именно", "конкретно", "можешь",
+    "подробнее", "подробней", "поподробнее", "продолжай", "расскажи", "объясни", "поясни", "уточни",
+    "короче", "кратко", "можно", "чуть", "немного", "скажи", "повтори", "имеешь", "имел", "имела",
+    "виду", "правильно", "я", "не",
+    "причина", "причину", "причины", "причине", "суть", "детали",
+    "кончилось", "закончилось", "вышло", "получилось", "стало",
+    "узнал", "узнала", "знаешь", "взял",
+    "был", "была", "было", "были",
+    "почему", "зачем", "чем", "как", "чего", "чему", "случае", "поводу",
+    "который", "которая", "которое", "которые", "которую", "которого", "которому", "которой",
+    "котором", "которым", "которыми", "которых",
+    "а", "и", "ну", "хм", "ты", "ли", "же", "бы", "пожалуйста",
+})
+
+_ADVICE_BIGRAMS = frozenset({("дай", "пример"), ("дай", "совет"), ("дай", "идею")})
+
+_WORK_QUERY_WORDS = _WHICH_QUESTION_WORDS | frozenset({
+    "где", "когда", "кто", "сколько",
+    "назови", "покажи", "найди", "проверь", "скажи", "расскажи", "дай", "перечисли", "подскажи",
+})
+
+_STUDY_EXPLAIN_WORDS = frozenset({
+    "математике", "физике", "химии", "геометрии", "алгебре", "биологии", "логике",
+    "программированию", "принцип", "правило", "теорию", "понятие", "термин", "формулу", "простыми",
+})
+
+_DATA_ACTION_VERBS = frozenset({
+    "найди", "поищи", "проверь", "посмотри", "глянь", "прочитай", "покажи", "открой",
+    "прочти", "зачитай", "перескажи", "перечисли", "назови",
+})
+_PASSIVE_CONTENT_WORDS = frozenset({"написано", "указано", "прислано", "отправлено", "сказано"})
+
+_PAST_ENDINGS = tuple(
+    root + suffix for root in ("ал", "ил", "ел", "ыл", "ял", "ул", "ол") for suffix in ("", "а", "о", "и")
+)
+
+_PAST_IRREGULAR = frozenset({
+    "принес", "принесла", "принесло", "принесли", "нес", "несла", "несли", "мог", "могла", "могли",
+} | {
+    prefix + suffix
+    for prefix in ("при", "у", "произо", "вы", "по", "на", "за", "до", "пере", "ото", "подо")
+    for suffix in ("шел", "шла", "шло", "шли")
+})
+
+_NOT_PAST_WORDS = frozenset({"сериал", "канал", "стол", "стул", "школа", "устал", "устала"})
+
+# "Роман" also names a person. Only unambiguous cues such as "в романе" or "героя" mark fiction.
+_FICTION_TITLES = frozenset({"фильм", "мультфильм", "мультик", "сериал", "книга", "сказка"})
+_FICTION_CONTEXT_WORDS = _FICTION_TITLES | frozenset({
+    "сказке", "книге", "фильме", "сериале", "мультике", "романе", "персонажа", "героя",
+    "сказки", "книги", "фильма", "сериала", "мультика",
+})
+
+_PERSON_ROLE_PREFIXES = (
+    "мам", "пап", "друг", "сосед", "брат", "сестр", "директор", "коллег",
+    "жен", "муж", "сын", "доч", "бабуш", "дедуш", "начальник", "руководител",
+)
+
+_PERSON_SKIP_WORDS = _PREPOSITIONS | _FACT_QUESTION_WORDS | _THIRD_PERSON_PRONOUNS | frozenset({
+    "как",
+    "сейчас", "сегодня", "теперь", "уже", "еще", "вообще", "точно", "тут", "здесь", "там",
+    "живет", "работает", "родился", "родилась", "лет", "исполнилось", "исполнится", "было", "будет",
+    "зовут", "звали", "день", "дата", "дату",
+    "а", "и", "ну", "ли", "же", "бы", "не", "давай", "хочу", "буду", "можно", "надо", "нужно",
+    "пожалуйста", "просто", "это", "этот", "эта", "эту", "этого", "этой",
+    "я", "мы", "ты", "вы", "меня", "мне", "тебя", "тебе", "вас", "вам", "себя", "себе",
+})
+
+_UNRESOLVED_QUESTION_FILLERS = _UNRESOLVED_QUESTION_WORDS | _THIRD_PERSON_PRONOUNS | _PREPOSITIONS | frozenset({
+    "а", "и", "ну", "же", "это", "там", "было", "был", "была", "были",
 })
 
 _STOPWORDS = frozenset({
@@ -80,21 +320,1130 @@ _STOPWORDS = frozenset({
 })
 
 
-def classify_intent(text: str) -> IntentKind:
-    """Decide whether the utterance needs memory retrieval."""
-    words = tokenize_words(text)
+def _is_past_tense(word: str) -> bool:
+    base = word.removesuffix("сь").removesuffix("ся")
+    return base in _PAST_IRREGULAR or base.endswith(_PAST_ENDINGS)
+
+
+def _is_person_lookup(words: list[str]) -> bool:
+    # ASR output typically has neither case nor punctuation. A single given
+    # name is ambiguous, including when the question follows a greeting.
+    return any(
+        words[i] == "кто" and words[i + 1] in {"такой", "такая"}
+        for i in range(len(words) - 2)
+    )
+
+
+def _is_vague_personal_reference(words: list[str], word_set: set[str], bigrams: set[tuple[str, str]]) -> bool:
+    if len(words) > 6:
+        return False
+    if bigrams & {("была", "речь"), ("шла", "речь")} and len(words) <= 5:
+        return True
+    return bool(word_set & _AMBIGUOUS_PERSONAL_ANCHORS) and word_set <= (
+        _AMBIGUOUS_PERSONAL_ANCHORS | _AMBIGUOUS_FILLER_WORDS
+    )
+
+
+def _has_personal_name(word_set: set[str], bigrams: set[tuple[str, str]]) -> bool:
+    return (
+        "имя" in word_set
+        and ("имя", "для") not in bigrams
+        and not word_set & (_GENERAL_CREATIVE_WORDS | {
+            "дать", "выбрать", "выбери", "подобрать", "подбери", "подойдет", "подходит",
+        })
+    )
+
+
+def _asks_income(word_set: set[str]) -> bool:
+    return "сколько" in word_set and bool(word_set & {"платят", "зарабатывает", "зарабатывают", "получает", "получают"})
+
+
+def _is_third_person_personal_fact(
+    words: list[str], word_set: set[str], bigrams: set[tuple[str, str]]
+) -> bool:
+    """Pronoun questions about a person's private attributes or decisions cannot be guessed even after a greeting."""
+    if not (word_set & _THIRD_PERSON_PRONOUNS) or word_set & _FICTION_CONTEXT_WORDS:
+        return False
+    owner = bigrams & {("у", "него"), ("у", "нее"), ("у", "них")}
+    if (owner or word_set & {"его", "ее", "их"}) and (
+        _has_personal_name(word_set, bigrams)
+        or any(w.startswith(_PRIVATE_PERSON_ATTRS + _DATA_OBJECTS + ("деньг", "денег")) for w in words)
+    ):
+        return True
+    if word_set & {"кто", "когда", "куда", "откуда"}:
+        return True
+    if "где" in word_set and word_set <= _UNRESOLVED_QUESTION_FILLERS | {"сейчас", "теперь", "вообще", "сегодня"}:
+        return True
+    if word_set & {"чем", "кем", "кому", "сколько"} and any(
+        w.startswith(("занимает", "занят", "приходит", "подчиняет", "остал")) for w in words
+    ):
+        return True
+    if "что" in word_set and bigrams & {("с", "ним"), ("с", "ней"), ("с", "нею"), ("с", "ними")}:
+        if word_set <= _UNRESOLVED_QUESTION_FILLERS | {"что", "сейчас", "сегодня", "не", "так", "вообще"}:
+            return True
+    if (
+        word_set & {"что", "чем"}
+        and bigrams & {("о", "нем"), ("о", "ней"), ("о", "них")}
+        and word_set & {"говорят", "знаешь", "известно", "помнишь", "расскажешь"}
+    ):
+        return True
+    if owner and word_set & (_FACT_QUESTION_WORDS | {"как"}):
+        return True
+    if word_set & (_FACT_QUESTION_WORDS | {"как"}) and (
+        word_set & {"зовут", "звали", "лет", "живет", "родился", "родилась", "родились"}
+        or word_set & _AFFAIR_WORDS
+        or ("где" in word_set and word_set & {"дом", "квартира", "офис"})
+        or _asks_income(word_set)
+        or (word_set & {"работает", "работают"} and word_set & ({"где", "кем"} | _WHICH_QUESTION_WORDS))
+        or (
+            any(w.startswith(_PERSONAL_OBJECTS) for w in words)
+            and not (
+                "как" in word_set and not word_set & _FACT_QUESTION_WORDS
+                and word_set & {"написать", "писать", "отправить", "позвонить", "составить", "оформить"}
+            )
+        )
+    ):
+        return True
+    if "как" in word_set and word_set & _PAST_ANSWER_VERBS and not _has_named_work_subject(words, word_set):
+        return True
+    return (
+        bool(word_set & (_UNRESOLVED_QUESTION_WORDS | {"что", "почему"}))
+        and any(w not in _NOT_PAST_WORDS and _is_past_tense(w) for w in words)
+        and not _has_named_work_subject(words, word_set)
+    )
+
+
+def _is_unresolved_cold_question(words: list[str], word_set: set[str]) -> bool:
+    """Short fact questions with no active topic cannot be answered from thin air."""
+    if len(words) <= 3 and bool(word_set & _UNRESOLVED_QUESTION_WORDS) and word_set <= _UNRESOLVED_QUESTION_FILLERS:
+        return True
+    return (
+        len(words) <= 4
+        and bool(word_set & {"что", "кто", "кому", "кого", "как"})
+        and bool(word_set & _PAST_FOLLOWUP_VERBS)
+        and word_set <= (_UNRESOLVED_QUESTION_FILLERS | _PAST_FOLLOWUP_VERBS | {"что", "так", "уже", "как"})
+    )
+
+
+@lru_cache(maxsize=1)
+def _name_dictionary():
+    # Reuse the installed offline dictionary only for ambiguous name/age queries.
+    # Cache the dictionary itself, never an utterance or its subject.
+    import pymorphy3
+
+    return pymorphy3.MorphAnalyzer()
+
+
+def _possible_person(subject: str, *, owner: bool = False) -> bool:
+    if subject.startswith(_PERSON_ROLE_PREFIXES):
+        return True
+    try:
+        parses = _name_dictionary().parse(subject)
+    except (ImportError, OSError, ValueError):
+        return True
+    if not parses or not parses[0].is_known:
+        return True
+    if "Geox" in parses[0].tag:
+        return False
+    # A possessive/correspondent case can identify a role without a name ("телефон учителя", "переписка с коллегой").
+    return any(
+        {"Name", "Surn", "Patr"} & p.tag.grammemes
+        or (owner and {"NOUN", "anim", "sing"} <= p.tag.grammemes and p.tag.case in {"gent", "ablt", "datv"})
+        for p in parses
+    )
+
+
+def _has_person_subject(words: list[str], *, owner: bool = False) -> bool:
+    return any(
+        w not in _PERSON_SKIP_WORDS
+        and not w.startswith(_PRIVATE_PERSON_ATTRS + _DATA_OBJECTS)
+        and _possible_person(w, owner=owner)
+        for w in words
+    )
+
+
+def _asks_private_person_attribute(
+    words: list[str], word_set: set[str], bigrams: set[tuple[str, str]]
+) -> bool:
+    """Questions about a named person's private data ('какая зарплата у олега', 'где иван живет', 'телефон ивана')."""
+    if bigrams & _GENERAL_EXPLAIN_BIGRAMS or word_set & _FICTION_CONTEXT_WORDS or _tells_fiction(words):
+        return False
+    has_attr = any(w.startswith(_PRIVATE_PERSON_ATTRS + ("почт", "денег", "деньг")) for w in words) or _has_personal_name(
+        word_set, bigrams
+    )
+    if has_attr:
+        if word_set & {"фамилию", "имя", "отчество"} and word_set & {"придумай", "придумать", "сочини"}:
+            return False
+        # Congratulation advice and customary celebrations ask for ideas, not a date of birth.
+        if "рождения" in word_set and (
+            "люди" in word_set or word_set & {"поздравить", "поздравление", "подарить", "отметить"}
+        ) and not word_set & ({"когда", "у"} | _WHOSE_QUESTION_WORDS):
+            return False
+        if word_set & _FACT_QUESTION_WORDS:
+            if word_set & ({"у"} | _WHOSE_QUESTION_WORDS):
+                return True
+            # Asking which value to choose is advice, not a query for someone's actual attributes.
+            if word_set & _WHICH_QUESTION_WORDS and word_set & {
+                "выбрать", "подобрать", "указать", "просить", "запросить", "написать",
+            }:
+                return _has_person_subject(words, owner=True)
+            if word_set & {"фамилия", "фамилию", "отчество", "должность", "зарплата", "зарплату",
+                           "диагноз", "паспорт", "полис"} or ("день", "рождения") in bigrams:
+                return True
+        if _has_person_subject(words, owner=True):
+            return True
+    if (
+        ("где" in word_set and word_set & {"сейчас", "теперь", "сегодня"})
+        or (
+            word_set & ({"где", "кем", "когда"} | _WHICH_QUESTION_WORDS)
+            and word_set & {"живет", "живут", "работает", "работают", "родился", "родилась", "родились"}
+        )
+        or _asks_income(word_set)
+        or {"сколько", "лет"} <= word_set
+        or ("как" in word_set and word_set & {"зовут", "звали"})
+    ):
+        return _has_person_subject(words)
+    return False
+
+
+def _requests_stored_data(
+    words: list[str], word_set: set[str], bigrams: set[tuple[str, str]]
+) -> bool:
+    """Distinguish retrieval of existing correspondence from writing advice or fiction."""
+    if not any(w.startswith(_DATA_OBJECTS) for w in words) or bigrams & _GENERAL_EXPLAIN_BIGRAMS:
+        return False
+    if word_set & _DATA_ACTION_VERBS:
+        return True
+    if word_set & ({"где", "откуда", "когда", "кто"} | _WHOSE_QUESTION_WORDS) or ("от", "кого") in bigrams:
+        return True
+    if word_set & (_GENERAL_CREATIVE_WORDS | {"напиши", "написать", "писать", "составить", "оформить", "отправить"}):
+        return False
+    if any(
+        (obj.startswith(_DATA_OBJECTS) and prep in {"от", "за"})
+        or (obj.startswith("переписк") and prep in {"с", "со"})
+        or (obj.startswith(("расписан", "календар")) and prep == "на")
+        for obj, prep in zip(words[:-2], words[1:])
+    ):
+        return True
+    if not word_set & _FICTION_CONTEXT_WORDS and _has_person_subject(words, owner=True):
+        return True
+    return bool(
+        (word_set & {"мне", "нам"} and word_set & _PAST_IRREGULAR)
+        or ("что" in word_set and "в" in word_set and not word_set & {"добавить", "указать"})
+        or ("о", "чем") in bigrams
+        or (
+            word_set & _FACT_QUESTION_WORDS
+            and (word_set & _PASSIVE_CONTENT_WORDS or any(_is_past_tense(w) for w in words))
+        )
+    )
+
+
+def _assistant_conditional(words: list[str], pos: int) -> bool:
+    """Scope 'ты бы' to its own verb, so another past event in the request stays protected."""
+    end = pos - 1 if pos and words[pos - 1] == "мне" else pos
+    return end >= 2 and set(words[end - 2:end]) == {"ты", "бы"}
+
+
+def _requests_personal_fact(
+    words: list[str], word_set: set[str], bigrams: set[tuple[str, str]], *, work: bool
+) -> bool:
+    if "напомни" in word_set and ("что", "такое") not in bigrams:
+        return True
+    if word_set & _EXPLICIT_MEMORY_WORDS or bigrams & _EXPLICIT_MEMORY_BIGRAMS:
+        return True
+    if any(w.startswith(_EXPLICIT_MEMORY_PREFIXES) and w not in {"перенести", "согласовать", "утвердить"}
+           for w in words):
+        return True
+    if (
+        bigrams & {("как", "прошел"), ("как", "прошла"), ("как", "прошло"), ("как", "прошли")}
+        and not (word_set & {"твой", "твоя", "твое", "твои"})
+    ):
+        return True
+    if ("кто", "я") in bigrams or (("сколько", "мне") in bigrams and "лет" in word_set and ("на", "вид") not in bigrams):
+        return True
+    if "я" in word_set and word_set & {"родился", "родилась", "рождения"}:
+        return True
+    if (_is_person_lookup(words) and not word_set & _FICTION_CONTEXT_WORDS) or (
+        "как" in word_set and word_set & {"зовут", "звали"} and ("меня" in word_set or word_set & _SELF_POSSESSIVES)
+    ):
+        return True
+    birthday_greeting = "поздравь" in word_set and ("день", "рождения") in bigrams
+    has_obj = work or "имя" in word_set or bool(word_set & _AFFAIR_WORDS) or any(
+        w.startswith(_PERSONAL_OBJECTS) and not (birthday_greeting and w == "рождения") for w in words
+    )
+    if word_set & _SELF_POSSESSIVES:
+        # The subject of "сколько лет" can be a shared, non-personal object ("нашей планете").
+        if has_obj or word_set & (_WHICH_QUESTION_WORDS | _WHOSE_QUESTION_WORDS | {"где", "кто", "когда", "чем", "кем"}):
+            return True
+        if "сколько" in word_set and "лет" not in word_set:
+            return True
+    if (
+        word_set & {"что", "кто", "где", "когда", "почему", "как"}
+        and (word_set & _PERSONAL_SCHEDULE_WORDS or any(w.startswith(_PAST_EVENT_PREFIXES) for w in words))
+        and any(w not in _NOT_PAST_WORDS and _is_past_tense(w) for w in words)
+        and not word_set & (_GENERAL_CREATIVE_WORDS | {"если", "бы"})
+    ):
+        return True
+    if bigrams & {("у", "меня"), ("у", "нас")}:
+        if has_obj or word_set & ((_WHICH_QUESTION_WORDS - {"какие"}) | _WHOSE_QUESTION_WORDS | {"сколько", "где", "когда", "кто", "что"}):
+            return True
+        if "какие" in word_set and not word_set & {"темы", "идеи", "варианты"}:
+            return True
+        if word_set & _PERSONAL_SCHEDULE_WORDS and "ли" in word_set:
+            return True
+    if word_set & {"я", "мы"} and word_set & _PERSONAL_SCHEDULE_WORDS and word_set & {
+        "что", "где", "когда", "кто", "кем",
+    }:
+        return True
+    # A past action involving the speaker can be phrased in any case ("что мне подарили").
+    # Keep hypothetical requests for advice ("что мне делать если я устал") conversational.
+    if word_set & {"я", "мы", "меня", "мне", "мной", "нас", "нам", "нами"} and word_set & (_FACT_QUESTION_WORDS | {"чем"}):
+        for pos, word in enumerate(words):
+            if word in {"если", "представим", "представь", "допустим", "вообрази"}:
+                break
+            if word in _NOT_PAST_WORDS or (word in _PAST_ANSWER_VERBS and _assistant_conditional(words, pos)):
+                continue
+            # Conditional advice ("что бы ты мне посоветовал") is not a report of a past action.
+            if "бы" in words[max(0, pos - 3):pos + 2] and word.startswith((
+                "мог", "хотел", "посоветовал", "предложил", "порекомендовал",
+            )):
+                continue
+            if _is_past_tense(word):
+                return True
+    if _requests_stored_data(words, word_set, bigrams):
+        return True
+    if has_obj and bigrams & {("что", "с"), ("где", "мой"), ("что", "по")}:
+        return True
+    if "что" in word_set and not word_set <= _FOLLOWUP_ELLIPSIS_WORDS and not word_set & _FICTION_CONTEXT_WORDS:
+        if any(w in _PAST_ANSWER_VERBS and not _assistant_conditional(words, i) for i, w in enumerate(words)):
+            return True
+    if "я" in word_set and word_set & {"где", "кем"} and word_set & {"живу", "работаю"}:
+        return True
+    if _asks_private_person_attribute(words, word_set, bigrams):
+        return True
+    if word_set & _PERSONAL_PAST_VERBS:
+        if has_obj or word_set & {"когда", "что", "кому", "кто", "где", "куда", "чем", "чего", "как", "кем", "сколько"}:
+            return True
+    return False
+
+
+def _is_general_request(
+    words: list[str], word_set: set[str], bigrams: set[tuple[str, str]]
+) -> bool:
+    if word_set & _CHAT_SWITCH_WORDS or bigrams & {("когда", "лучше"), ("как", "лучше")}:
+        return True
+    if word_set & {"люди", "обычно", "вообще"} and word_set & {"как", "зачем", "почему"}:
+        return True
+    if {"расскажи", "вообще"} <= word_set:
+        return True
+    if bigrams & _ADVICE_BIGRAMS:
+        return True
+    if "предложи" in word_set and word_set & {"идеи", "идею", "идей"}:
+        return True
+    if (
+        word_set & _GENERAL_CREATIVE_WORDS
+        or word_set & _FICTION_CONTEXT_WORDS
+        or bigrams & _GENERAL_EXPLAIN_BIGRAMS
+        or (("в", "чем") in bigrams and bool(word_set & {"разница", "отличие", "смысл"}))
+    ):
+        return True
+    if word_set & {"объясни", "поясни"} and word_set & _STUDY_EXPLAIN_WORDS:
+        return True
+    for i, question in enumerate(words[:3]):
+        # Advice about speaking is general. Other infinitives can request concrete work ("что подписать").
+        if question in {"что", "чем"} and i + 1 < len(words) and words[i + 1] in {
+            "говорить", "сказать", "рассказать", "разговаривать", "поговорить", "беседовать", "обсуждать",
+        }:
+            return True
+        if question == "помоги" and any(w in {"составить", "написать", "оформить"} for w in words[i + 1:i + 4]):
+            return True
+        if question not in {"как", "зачем"} and words[i:i + 2] not in (["каким", "способом"], ["каким", "образом"]):
+            continue
+        return any(
+            len(w) >= 4 and w.endswith(("ть", "ться", "ти", "чь")) and w not in _NON_INFINITIVE_WORDS
+            for w in words[i + 1:i + 4]
+        )
+    return _asks_about_pattern(words)
+
+
+def _asks_about_pattern(words: list[str]) -> bool:
+    """A plural subject and a present-tense verb describe a recurring pattern, not a past event."""
+    return (
+        len(words) >= 3 and words[0] in {"почему", "зачем", "как"}
+        and words[1].endswith(("ы", "и"))
+        and any(w.removesuffix("ся").endswith(("ут", "ют", "ят", "ат")) for w in words[2:5])
+    )
+
+
+def _is_memory_followup(words: list[str], word_set: set[str]) -> bool:
+    if len(words) > 6:
+        return False
+    if word_set & _FOLLOWUP_ANAPHORS or word_set <= _FOLLOWUP_ELLIPSIS_WORDS:
+        return True
+    # Short incomplete choices and questions about the preceding answer.
+    if "вариант" in word_set and word_set & {"первый", "второй", "третий", "последний", "другой", "следующий", "предыдущий"}:
+        return True
+    return (
+        len(words) <= 4
+        and bool(word_set & {"кому", "кого", "кем", "сколько", "когда", "почему", "где", "кто"})
+        and any(
+            w.endswith(("ил", "ила", "ли", "ал", "ала", "ло")) or (w not in _NOT_PAST_WORDS and _is_past_tense(w))
+            for w in words
+        )
+    )
+
+
+_LOOKUP_OBJECTS = (
+    "запис", "замет", "поиск", "граф", "стенограмм", "расшифров", "истори", "памят", "встреч",
+    "документ", "файл", "источник", "архив", "конспект", "протокол", "досье", "транскрипт",
+    "бриф", "дебриф", "сводк", "письм", "календар", "баз", "переписк", "почт", "чат", "разговор",
+    "бесед", "диалог", "сообщени", "материал", "данн", "информац", "сведен",
+)
+_LOOKUP_MODIFIER_ENDINGS = (
+    "ые", "ие", "ых", "их", "ым", "им", "ыми", "ими", "ую", "юю", "ая", "яя",
+    "ой", "ей", "ый", "ий", "ого", "его", "ому", "ему", "ом", "ем", "ое", "ее",
+)
+_OPT_OUT_MODALS = frozenset({
+    "надо", "нужно", "стоит", "будем", "буду", "сейчас", "сегодня", "пожалуйста", "давай",
+    "хочу", "ничего", "чтобы", "ты", "мне", "тебе", "больше", "вообще", "только", "должен", "должна",
+})
+_LOOKUP_LINK_WORDS = _SELF_POSSESSIVES | frozenset({
+    "в", "во", "к", "ко", "по", "на", "из", "у", "меня", "себя", "тебя", "там",
+    "обращения", "доступа", "проверки", "использования", "ничего", "данные",
+    "с", "со", "свои", "эти", "этих", "просмотра", "чтения", "опоры", "запроса",
+    "пожалуйста", "сейчас", "больше", "вообще", "только", "информацию", "сведения", "каждый", "раз",
+})
+_OPT_OUT_VERBS = (
+    "провер", "ищи", "иска", "смотр", "обращ", "чита", "лез", "загляд", "трог",
+    "открыва", "использ", "польз", "ходи", "заходи", "запрашива", "поднимай", "вспомина", "просматрива",
+    "делай", "выполняй", "запускай", "загружа", "загрузи", "сверя", "подглядыва", "опира", "бери", "брать", "ройся", "копайся",
+)
+_NOTHING_SEARCH_VERBS = (
+    "ищи", "иска", "провер", "смотр", "просматрива", "загляд", "подглядыва", "запрашива", "сверя",
+)
+_BARE_SEARCH_VERBS = ("ищи", "иска", "запрашива")
+_CLAUSE_START_WORDS = _FACT_QUESTION_WORDS | frozenset({
+    "как", "чем", "о", "про", "почему", "зачем",
+})
+_CLAUSE_PREP_FOLLOWS = _CLAUSE_START_WORDS | _WORK_QUERY_WORDS | frozenset({
+    "ком", "кого", "кем", "чем",
+})
+_CONCRETE_WORK_CLAUSE_OPENERS = frozenset({
+    "статус", "срок", "сроки", "дедлайн", "итог", "итоги", "смета", "смету", "задачи", "задач",
+})
+
+
+_OPT_OUT_IMP_INF_ENDINGS = (
+    "ть", "ти", "чь", "ться", "тись",
+    "й", "йся", "йте", "йтесь",
+    "ь", "ься", "ьте", "ьтесь",
+    "и", "ись", "ите", "итесь",
+    "ешь", "ишь", "ем", "им", "ю", "юсь", "у", "усь",
+)
+_OPT_OUT_NON_VERB_PREFIXES = (
+    "проверк", "просмотр", "обращен", "использован", "загрузк", "открыти", "чтени",
+)
+_SESSION_OPT_OUT_FILLERS = frozenset({
+    "давай", "пожалуйста", "просто", "сегодня", "теперь", "дальше", "больше", "вообще",
+    "пока", "лучше", "нам", "мне", "мы", "я", "а", "и",
+})
+_SESSION_PERIODS = frozenset({
+    "разговора", "разговор", "разговоре", "беседы", "беседу", "беседе", "сеанса", "сеанс", "сеансе",
+    "диалога", "диалог", "диалоге", "чате", "чат", "чата",
+})
+_SESSION_PERIOD_MODIFIERS = frozenset({"конца", "весь", "всю", "этот", "эту", "этом", "этой", "этого"})
+
+
+def _means_attend(verb: str, phrase: list[str]) -> bool:
+    """Going to a meeting is not reading its notes."""
+    return verb.startswith(("ходи", "заходи")) and "на" in phrase and phrase[-1].startswith("встреч")
+
+
+def _is_opt_out_verb(word: str, *, allow_past: bool) -> bool:
+    if not word.startswith(_OPT_OUT_VERBS) or word.startswith(_OPT_OUT_NON_VERB_PREFIXES):
+        return False
+    if _is_past_tense(word):
+        return allow_past
+    return word.endswith(_OPT_OUT_IMP_INF_ENDINGS)
+
+
+def _enables_session_no_lookup(words: list[str], remainder: list[str]) -> bool:
+    """Standalone opt-out or an explicit session period disables lookup until close."""
+    if not remainder or set(remainder) <= _SESSION_OPT_OUT_FILLERS:
+        return True
+    # Keep incidental dates ("до конца недели") and one-shot requests ("на этот раз") local.
+    for i, word in enumerate(words):
+        if word in _SESSION_PERIODS and i:
+            start = i - 1
+            if words[start] in {"голосовом", "голосовой", "голосового", "текущем", "текущей", "текущего"} and start:
+                start -= 1
+            if words[start] in _SESSION_PERIOD_MODIFIERS:
+                return True
+        if word == "пока" and words[i + 1:i + 3] == ["мы", "говорим"]:
+            return True
+    return (
+        ("больше" in words and "больше" not in remainder)
+        or (words[0] in {"больше", "дальше", "теперь", "сегодня"} and words[1] in {"без", "не"})
+    )
+
+
+def _skip_modals(words: list[str], pos: int) -> int:
+    while pos < len(words) and words[pos] in _OPT_OUT_MODALS:
+        pos += 1
+    return pos
+
+
+def _lookup_target(words: list[str], pos: int) -> int | None:
+    """Allow modifiers inside the noun phrase. Stop on a different object or another clause."""
+    for k in range(pos, len(words)):
+        token = words[k]
+        if token.startswith(_LOOKUP_OBJECTS):
+            return k
+        if token not in _LOOKUP_LINK_WORDS and (
+            token in _CLAUSE_START_WORDS or not token.endswith(_LOOKUP_MODIFIER_ENDINGS)
+        ):
+            break
+    return None
+
+
+def _consume_lookup_object(words: list[str], pos: int) -> int | None:
+    # Walk nested qualifiers ("данные из истории встреч") without recursing on raw ASR input.
+    end = None
+    while pos < len(words):
+        if words[pos:pos + 2] == ["то", "что"]:
+            pos += 2
+        k = _lookup_target(words, pos)
+        if k is None:
+            break
+        end = k + 1
+        if words[k].startswith("баз") and end < len(words) and words[end].startswith("знан"):
+            return end + 1
+        if not words[k].startswith(("поиск", "истори", "памят", "данн", "материал", "информац", "сведен")):
+            break
+        pos = end
+    return end
+
+
+def _preceding_lookup_span(words: list[str], end: int) -> int | None:
+    """Match a lookup target phrase ending right at `end` using the same forward parser."""
+    for start in range(max(0, end - 6), end):
+        if _consume_lookup_object(words, start) == end:
+            return start
+    return None
+
+
+_OPT_OUT_CLAUSE_OPENERS = (
+    (_CLAUSE_START_WORDS - {"о", "об", "про"})
+    | _CHAT_SWITCH_WORDS
+    | _GENERAL_CREATIVE_WORDS
+    | frozenset({
+        "давай", "просто", "а", "и", "но", "скажи", "расскажи", "объясни",
+        "подскажи", "обсудим", "ответь", "помоги", "сравни", "переведи",
+    })
+)
+
+
+def _remainder_after_lookup(words: list[str], prefix_end: int, obj_end: int) -> list[str]:
+    """Strip a lookup source phrase, keeping a data object when followed by its own qualifier/owner."""
+    tail = words[obj_end:]
+    idx = 0
+    while idx < len(tail) and tail[idx] in {"пожалуйста", "сейчас", "вообще"}:
+        idx += 1
+    if (
+        idx < len(tail)
+        and words[obj_end - 1].startswith(_DATA_OBJECTS)
+        and tail[idx] not in _OPT_OUT_CLAUSE_OPENERS
+        and not (tail[idx] in {"о", "об", "про"} and idx + 1 < len(tail) and tail[idx + 1] in _CLAUSE_PREP_FOLLOWS)
+    ):
+        return words[:prefix_end] + [words[obj_end - 1]] + tail
+    return words[:prefix_end] + tail
+
+
+def _without_lookup_instruction(words: list[str]) -> list[str] | None:
+    """Remove a request to skip search for routing only. Never rewrite the actual prompt."""
+    for i, word in enumerate(words):
+        if word == "без":
+            if words[i + 1:i + 2] == ["разговоров"]:  # Idiom meaning "without further ado".
+                continue
+            end = _consume_lookup_object(words, i + 1)
+            if end is not None:
+                return _remainder_after_lookup(words, i, end)
+            continue
+        if word != "не":
+            continue
+        # "Не нужна проверка записей" and "не нужен поиск по записям" are explicit refusals.
+        if i + 2 < len(words) and words[i + 1] in {"нужен", "нужна", "нужно"} and words[i + 2] in {
+            "проверка", "поиск", "просмотр", "чтение",
+        }:
+            end = _consume_lookup_object(words, i + 3)
+            if end is not None:
+                return _remainder_after_lookup(words, i, end)
+        # "Не надо искать" declines a search. "Не мог бы ты проверить" requests one.
+        j = _skip_modals(words, i + 1)
+        if j >= len(words):
+            continue
+        allow_past = "чтобы" in words[i + 1:j]
+        start = i - 1 if i > 0 and words[i - 1] == "я" and words[i + 1] in {"буду", "хочу"} else i
+        personal_reluctance = not allow_past and ("хочу" in words[i + 1:j] or "буду" in words[i + 1:j])
+        # "[Я сейчас/вообще] не хочу читать/смотреть письма" describes the speaker, not a ban on lookup.
+        if personal_reluctance and words[j] in {"читать", "смотреть", "просматривать", "открывать"}:
+            continue
+        if _is_opt_out_verb(words[j], allow_past=allow_past):
+            end = _consume_lookup_object(words, j + 1)
+            if end is not None and not _means_attend(words[j], words[j + 1:end]):
+                return _remainder_after_lookup(words, start, end)
+            # "По базе знаний не проверяй" / "В записях ничего не ищи" / "Переписку с ольгой не читай".
+            pre_end = i
+            while pre_end > 0 and words[pre_end - 1] in _OPT_OUT_MODALS:
+                pre_end -= 1
+            pre = _preceding_lookup_span(words, pre_end)
+            if pre is not None and not _means_attend(words[j], words[pre:pre_end]):
+                return words[:pre] + words[j + 1:]
+            if (
+                pre_end > 0
+                and (j + 1 == len(words) or words[j + 1] in (_OPT_OUT_CLAUSE_OPENERS | _OPT_OUT_MODALS))
+                and any(w.startswith(_DATA_OBJECTS) for w in words[max(0, pre_end - 6):pre_end])
+            ):
+                return words[:pre_end] + words[j + 1:]
+            if words[j].startswith(_NOTHING_SEARCH_VERBS):
+                if i and words[i - 1] == "ничего":
+                    return words[:i - 1] + words[j + 1:]
+                if words[j + 1:j + 2] == ["ничего"]:
+                    return words[:start] + words[j + 2:]
+            if words[j].startswith(_BARE_SEARCH_VERBS):
+                nxt = _skip_modals(words, j + 1)
+                # An explicit search ban applies to any object. Classify the remaining request normally.
+                cut = pre_end if start == i else start
+                return words[:cut] + words[nxt:]
+            continue
+        # Inverted order: "не надо по записям [ничего] искать ...", "не надо последние письма ивана смотреть".
+        obj_end = _consume_lookup_object(words, j)
+        if obj_end is not None:
+            v = _skip_modals(words, obj_end)
+            if (
+                v < len(words)
+                and _is_opt_out_verb(words[v], allow_past=allow_past)
+                and not (personal_reluctance and words[v] in {"читать", "смотреть", "просматривать", "открывать"})
+                and not _means_attend(words[v], words[j:obj_end])
+            ):
+                return words[:start] + words[v + 1:]
+            if words[obj_end - 1].startswith(_DATA_OBJECTS):
+                for v in range(obj_end + 1, min(len(words), obj_end + 5)):
+                    if (
+                        _is_opt_out_verb(words[v], allow_past=allow_past)
+                        and not (personal_reluctance and words[v] in {"читать", "смотреть", "просматривать", "открывать"})
+                    ):
+                        return words[:start] + [words[obj_end - 1]] + words[obj_end:v] + words[v + 1:]
+        if j > i + 1:
+            for v in range(j + 1, min(len(words), j + 6)):
+                if words[v].startswith(_BARE_SEARCH_VERBS) and _is_opt_out_verb(words[v], allow_past=allow_past):
+                    return words[:start] + words[j:v] + words[v + 1:]
+    return None
+
+
+def _has_work_noun(words: list[str]) -> bool:
+    for i, word in enumerate(words):
+        if word == "срок" and i + 1 < len(words) and words[i + 1] == "годности":
+            continue
+        if word.startswith(_WORK_ROLE_PREFIXES) or _is_work_entity(word):
+            return True
+    return False
+
+
+_CLAUSE_LEAD_FILLERS = frozenset({"пожалуйста", "еще", "заодно", "также", "кстати", "просто"})
+_FICTION_COMMANDS = frozenset({"расскажи", "придумай", "сочини", "напиши"})
+_CLAUSE_IMPERATIVES = _FICTION_COMMANDS | {"представь", "давай"}
+
+
+def _is_personal_starter(words: list[str], pos: int) -> bool:
+    w = words[pos]
+    return w.startswith(_PRIVATE_PERSON_ATTRS + _DATA_OBJECTS) or (w == "имя" and words[pos:pos + 2] != ["имя", "для"])
+
+
+def _starts_clause(words: list[str], pos: int) -> bool:
+    if pos + 1 < len(words) and words[pos] in _CLAUSE_LEAD_FILLERS:
+        pos += 1
+    w = words[pos]
+    if (
+        w in _CLAUSE_START_WORDS
+        or w in _WORK_QUERY_WORDS
+        or w in _DATA_ACTION_VERBS
+        or w in _THIRD_PERSON_PRONOUNS
+        or w in _SELF_POSSESSIVES
+        or w in _GENERAL_CREATIVE_WORDS
+        or w in _FICTION_COMMANDS
+        or w in _CHAT_SWITCH_WORDS
+        or _is_personal_starter(words, pos)
+    ):
+        return True
+    if pos + 1 < len(words) and w == "у":
+        return True
+    if pos + 1 < len(words) and w in _PREPOSITIONS:
+        nxt = words[pos + 1]
+        if (
+            nxt in _CLAUSE_PREP_FOLLOWS
+            or nxt in _FICTION_CONTEXT_WORDS
+            or _has_work_noun([nxt])
+            or _is_personal_starter(words, pos + 1)
+        ):
+            return True
+    return pos + 1 < len(words) and w in _CONCRETE_WORK_CLAUSE_OPENERS
+
+
+_INLINE_CLAUSE_QUESTIONS = _FACT_QUESTION_WORDS | frozenset({"почему", "зачем"})
+_INLINE_QUESTION_LEADS = _PREPOSITIONS | _DATA_ACTION_VERBS | _FICTION_TITLES | frozenset({
+    "представь", "представим", "допустим", "вообрази", "подскажи", "скажи", "расскажи",
+    "напомни", "объясни", "поясни", "потому", "потом", "если", "не", "а", "и", "но",
+})
+_PASSIVE_PARTICIPLE_ENDINGS = tuple(
+    stem + suffix
+    for stem in ("сан", "зан", "дан", "ден", "нен", "чен", "шен", "щен", "нут")
+    for suffix in ("", "а", "о", "ы")
+)
+
+
+def _starts_inline_question(words: list[str], pos: int) -> bool:
+    w = words[pos]
+    if w in _INLINE_CLAUSE_QUESTIONS:
+        return True
+    return w in _PREPOSITIONS and pos + 1 < len(words) and words[pos + 1] in _INLINE_CLAUSE_QUESTIONS
+
+
+def _starts_how_personal_clause(words: list[str], pos: int) -> bool:
+    return (
+        words[pos] == "как"
+        and pos + 1 < len(words)
+        and words[pos + 1] in (_THIRD_PERSON_PRONOUNS | _SELF_POSSESSIVES | {"зовут", "звали", "у", "там"})
+    )
+
+
+def _starts_fiction_clause(words: list[str], pos: int, *, allow_bare: bool = False) -> bool:
+    """Detect an independent fiction clause ('в фильме была погоня', 'в романе написан')."""
+    if pos + 2 >= len(words) or words[pos] not in {"в", "во"} or words[pos + 1] not in _FICTION_CONTEXT_WORDS:
+        return False
+    first = words[pos + 2]
+    if not allow_bare and pos + 3 == len(words):
+        return False
+    if first in {"он", "она", "они"} and pos + 3 < len(words):
+        return True
+    if (
+        first in (_PREPOSITIONS | _INLINE_CLAUSE_QUESTIONS | _SELF_POSSESSIVES | _CLAUSE_LEAD_FILLERS | {"а", "и", "но", "как", "у"})
+        or _is_personal_starter(words, pos + 2)
+    ):
+        return False
+    if any(
+        w not in _NOT_PAST_WORDS and (
+            _is_past_tense(w)
+            or w in {"есть", "нет"}
+            or w.removesuffix("сь").removesuffix("ся").endswith(("ет", "ют", "ут", "ят", "ат", "ит"))
+            or (len(w) >= 5 and w.endswith(_PASSIVE_PARTICIPLE_ENDINGS))
+        )
+        for w in words[pos + 2:pos + 5]
+    ):
+        return True
+    return allow_bare and first not in _THIRD_PERSON_PRONOUNS
+
+
+def _clause_parts(words: list[str]) -> list[list[str]]:
+    """Split coordinated or unpunctuated ASR compound utterances into independent clauses."""
+    fiction_words = _FICTION_CONTEXT_WORDS
+    if _tells_fiction(words):
+        fiction_words |= _FICTION_OBJECTS
+    has_fiction = not fiction_words.isdisjoint(words)
+    last_fiction = last_pronoun = -1
+    cuts: list[tuple[int, int]] = []
+    for i in range(1, len(words) - 1):
+        last_cut = cuts[-1][1] if cuts else 0
+        since = i - last_cut
+        prev = words[i - 1]
+        if prev in _THIRD_PERSON_PRONOUNS:
+            last_pronoun = i - 1
+        if prev in fiction_words:
+            last_fiction = i - 1
+        if words[i] in {"а", "и", "но"} and _starts_clause(words, i + 1):
+            cuts.append((i, i + 1))
+            continue
+        lead = i + 1 if since >= 2 and words[i] in _CLAUSE_LEAD_FILLERS and i + 1 < len(words) else i
+        if since >= 2 and words[lead] in _DATA_ACTION_VERBS and prev != "не":
+            cuts.append((i, i))
+        elif (
+            since >= 2
+            and words[lead] in _CLAUSE_IMPERATIVES
+            and prev not in {"не", "а", "и", "но", "пожалуйста", "ты", "можешь"}
+        ):
+            cuts.append((i, i))
+        elif since >= 2 and _starts_fiction_clause(
+            words, lead, allow_bare=last_pronoun < last_cut
+        ):
+            # A new clause after "в фильме"/"в романе" starts a separate sentence; a trailing title does not.
+            cuts.append((i, i))
+        elif (
+            (
+                since >= 3
+                or (since >= 2 and (prev in _FICTION_OBJECTS or (has_fiction and last_fiction < last_cut)))
+            )
+            and _starts_inline_question(words, lead)
+            and prev not in _INLINE_QUESTION_LEADS
+        ):
+            cuts.append((i, i))
+        elif (
+            has_fiction
+            and _starts_how_personal_clause(words, lead)
+            and prev not in _INLINE_QUESTION_LEADS
+            and (since >= 4 or (since >= 2 and (prev in _FICTION_OBJECTS or last_fiction < last_cut)))
+        ):
+            cuts.append((i, i))
+        elif (
+            last_fiction >= last_cut
+            and (since >= 4 or last_fiction < i - 1 or prev in _FICTION_OBJECTS)
+            and _is_personal_starter(words, lead)
+            and prev not in (
+                _PREPOSITIONS | _THIRD_PERSON_PRONOUNS | _SELF_POSSESSIVES | _FACT_QUESTION_WORDS
+                | {"не", "а", "и", "но", "день", "номер"}
+            )
+        ):
+            cuts.append((i, i))
+        elif last_fiction >= last_cut and (since >= 4 or prev in _FICTION_OBJECTS):
+            # Only separate an attribute after fiction in this clause. Do not split the next question again.
+            if (
+                words[lead] in (_THIRD_PERSON_PRONOUNS | _SELF_POSSESSIVES)
+                and prev not in (_PREPOSITIONS | _INLINE_CLAUSE_QUESTIONS | {"а", "и", "но", "как"})
+            ):
+                cuts.append((i, i))
+            elif words[lead] == "у" and prev not in (_INLINE_CLAUSE_QUESTIONS | {"а", "и", "но", "как"}):
+                cuts.append((i, i))
+    if not cuts:
+        return []
+    parts: list[list[str]] = []
+    start = 0
+    for end, next_start in cuts:
+        if end > start:
+            parts.append(words[start:end])
+        start = max(start, next_start)
+    if start < len(words):
+        parts.append(words[start:])
+    return parts
+
+
+def _personal_clause_kind(
+    words: list[str], word_set: set[str], bigrams: set[tuple[str, str]], *, work: bool
+) -> Literal["clarify", "protected", ""]:
+    """Classify one utterance or clause as a vague/third-person clarification or a concrete lookup."""
+    if _is_vague_personal_reference(words, word_set, bigrams) or _is_third_person_personal_fact(
+        words, word_set, bigrams
+    ):
+        return "clarify"
+    if _requests_personal_fact(words, word_set, bigrams, work=work):
+        return "protected"
+    return ""
+
+
+_ASSISTANT_SEARCH_VERBS_2P = frozenset({
+    "проверяешь", "ищешь", "смотришь", "читаешь", "лезешь", "заглядываешь", "обращаешься", "открываешь",
+})
+_ASSISTANT_SEARCH_VERBS_PAST = frozenset({
+    "проверил", "проверила", "проверял", "проверяла",
+    "искал", "искала",
+    "смотрел", "смотрела", "посмотрел", "посмотрела",
+    "читал", "читала", "прочитал", "прочитала",
+    "лез", "полез", "полезла",
+    "заглядывал", "заглядывала", "заглянул", "заглянула",
+    "обращался", "обратился",
+    "открыл", "открыла",
+})
+
+
+def _requests_records_lookup(
+    words: list[str], word_set: set[str], *, work: bool, general: bool
+) -> bool:
+    """Distinguish direct requests to inspect notes from meta-questions about why search ran."""
+    if not (word_set & _RECORD_WORDS):
+        return False
+    if work:
+        return True
+    about_search = bool(
+        word_set & {"зачем", "почему"}
+        and not (word_set & _THIRD_PERSON_PRONOUNS)
+        and (
+            bool(word_set & _ASSISTANT_SEARCH_VERBS_2P)
+            or (
+                "ты" in word_set
+                and bool(word_set & _ASSISTANT_SEARCH_VERBS_PAST)
+                and not _has_person_subject(words)
+            )
+        )
+    )
+    return not about_search and not (general and not word_set & _SELF_POSSESSIVES)
+
+
+def _compound_clause_route(
+    words: list[str], *, protected: UtteranceRoute, clarify: UtteranceRoute
+) -> UtteranceRoute | None:
+    """Evaluate coordinated and unpunctuated clauses independently without recursion."""
+    needs_clarify = False
+    for part in _clause_parts(words):
+        part_words, part_bigrams = set(part), set(zip(part, part[1:]))
+        work = _has_work_noun(part)
+        kind = _personal_clause_kind(part, part_words, part_bigrams, work=work)
+        if kind == "protected":
+            return protected
+        if kind == "clarify":
+            needs_clarify = True
+            continue
+        part_general = _is_general_request(part, part_words, part_bigrams)
+        if (work and not part_general) or _requests_records_lookup(
+            part, part_words, work=work, general=part_general
+        ):
+            return protected
+    return clarify if needs_clarify else None
+
+
+_NON_NAME_WORK_TAILS = _PREPOSITIONS | _CLAUSE_START_WORDS | frozenset({
+    "и", "а", "но", "или", "вообще", "обычно", "лучше", "быстро", "быстрее", "давай", "пожалуйста", "простыми",
+    "продукта", "бизнеса", "команды", "кода", "двух", "трех", "нескольких", "всех", "любых", "разных",
+})
+
+
+def _is_work_entity(word: str) -> bool:
+    return word.startswith(_WORK_ENTITY_PREFIXES) or _ru_stem(word) in _WORK_STEMS
+
+
+def _is_advice_modifier(word: str) -> bool:
+    # "завершить проект вовремя", "объяснить дедлайн ребёнку" do not name the work item.
+    try:
+        parses = _name_dictionary().parse(word)
+    except (ImportError, OSError, ValueError):
+        return False
+    if not parses or not parses[0].is_known:
+        return False
+    if any({"Name", "Surn", "Patr"} & p.tag.grammemes for p in parses):
+        return False
+    tag = parses[0].tag
+    return (
+        "ADVB" in tag
+        or {"NOUN", "anim", "datv"} <= tag.grammemes
+        or {"NOUN", "plur", "gent"} <= tag.grammemes
+    )
+
+
+def _has_named_work_subject(
+    words: list[str], word_set: set[str], bigrams: set[tuple[str, str]] | None = None
+) -> bool:
+    """Detect concrete named work subjects ('про задачи альфа', 'о презентации альфа', 'релиз альфа')."""
+    explain = bool(bigrams and bigrams & _GENERAL_EXPLAIN_BIGRAMS)
+    for i, word in enumerate(words):
+        if word == "срок" and i + 1 < len(words) and words[i + 1] == "годности":
+            continue
+        if not _is_work_entity(word):
+            continue
+        stem = _ru_stem(word)
+        if stem == "встреч" and {"сказку", "рассказ", "историю"} & word_set:
+            continue
+        nxt = words[i + 1] if i + 1 < len(words) else ""
+        if i > 0 and words[i - 1] == "по" and stem in _SUBJECT_MARKERS and nxt != "вообще":
+            return True
+        if not nxt or nxt in _NON_NAME_WORK_TAILS or (explain and _is_work_entity(nxt)):
+            continue
+        if word_set & {"как", "составить", "составь"} and _is_advice_modifier(nxt):
+            continue
+        if not nxt.removesuffix("ся").endswith(("ть", "ти", "чь", "ет", "ют", "ут", "ят", "ат", "но")):
+            return True
+    return False
+
+
+_FICTION_OBJECTS = frozenset({
+    "шутку", "анекдот", "сказку", "историю", "рассказ",
+    "стих", "стихотворение", "песню", "басню", "притчу", "загадку", "легенду", "поэму", "роман",
+})
+
+
+def _tells_fiction(words: list[str]) -> bool:
+    return any(
+        word in _FICTION_COMMANDS
+        and any(item in _FICTION_OBJECTS for item in words[i + 1:i + 3])
+        for i, word in enumerate(words)
+    )
+
+
+def _specific_work_request(
+    words: list[str], word_set: set[str], bigrams: set[tuple[str, str]], intent: IntentKind
+) -> bool:
+    """Keep a casual preamble from overriding a request about an actual work item."""
+    if _has_named_work_subject(words, word_set, bigrams):
+        return True
+    query = word_set & _WORK_QUERY_WORDS
+    if ("когда", "лучше") in bigrams and words.count("когда") == 1:
+        query.discard("когда")
+    # A polite lead-in to a general question does not turn it into a concrete request.
+    for lead in ("подскажи", "скажи", "расскажи"):
+        if lead in query and words.count(lead) == 1 and any(
+            left == lead and right in {"как", "что", "почему", "зачем"} for left, right in bigrams
+        ):
+            query.discard(lead)
+    if words.count("дай") == 1 and bigrams & _ADVICE_BIGRAMS:
+        query.discard("дай")
+    if not bigrams & _GENERAL_EXPLAIN_BIGRAMS:
+        for i, word in enumerate(words):
+            past_event = word.startswith(_PAST_EVENT_PREFIXES) or word in {"вчера", "позавчера"}
+            upcoming_event = (query or word_set & _CHAT_SWITCH_WORDS) and word.startswith(_UPCOMING_EVENT_PREFIXES)
+            if not (past_event or upcoming_event):
+                continue
+            if i >= 2 and words[i - 2] in {"устал", "устала"} and words[i - 1] == "от":
+                continue
+            return True
+    if query and not (query == {"расскажи"} and (_tells_fiction(words) or "вообще" in word_set)):
+        return True
+    if intent is IntentKind.DEEP_ANALYSIS:
+        return not (
+            bigrams & _GENERAL_EXPLAIN_BIGRAMS or _asks_about_pattern(words)
+            or word_set & {"люди", "обычно", "вообще"} and "почему" in word_set
+        )
+    return bool(
+        word_set & _CHAT_SWITCH_WORDS
+        and word_set & {"срок", "сроки", "дедлайн", "статус", "итог", "смета", "смету"}
+        and not bigrams & _GENERAL_EXPLAIN_BIGRAMS
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class UtteranceLead:
+    """Fast lexical pre-parse (no dictionary/IO): control command and session opt-out."""
+
+    words: tuple[str, ...]
+    remainder: tuple[str, ...] | None
+    is_control: bool
+    disable_lookup_session: bool
+
+
+_SESSION_CONTROL_FILLERS = _SESSION_OPT_OUT_FILLERS | _SESSION_PERIODS | _SESSION_PERIOD_MODIFIERS | _CONTROL_ENGLISH_FILLERS | frozenset({
+    "до", "на", "в", "голосовом", "голосовой", "голосового", "текущем", "текущей", "текущего",
+})
+
+
+def _is_control(words: list[str]) -> bool:
     if not words:
-        return IntentKind.CONTROL
+        return True
     if len(words) <= 2 and any(w in _CONTROL_PHRASES for w in words):
-        return IntentKind.CONTROL
+        return True
+    return (
+        len(words) <= 2
+        and any(w in _CONTROL_ENGLISH_PHRASES for w in words)
+        and (set(words) - _CONTROL_ENGLISH_PHRASES) <= _CONTROL_ENGLISH_FILLERS
+    )
+
+
+def inspect_utterance_lead(text: str) -> UtteranceLead:
+    """Parse short voice controls and session-wide lookup opt-out without loading the dictionary."""
+    words = [w.replace("ё", "е") for w in tokenize_words(text)]
+    if _is_control(words):
+        return UtteranceLead(tuple(words), None, True, False)
+    remainder = _without_lookup_instruction(words)
+    if remainder is None:
+        return UtteranceLead(tuple(words), None, False, False)
+    while remainder:
+        nxt = _without_lookup_instruction(remainder)
+        if nxt is None or len(nxt) >= len(remainder):
+            break
+        remainder = nxt
+    if remainder and (
+        _is_control(remainder)
+        or (
+            (remainder[0] in _ALL_CONTROL_PHRASES or remainder[-1] in _ALL_CONTROL_PHRASES)
+            and (set(remainder) - _ALL_CONTROL_PHRASES) <= _SESSION_CONTROL_FILLERS
+        )
+    ):
+        non_ctrl = [w for w in remainder if w not in _ALL_CONTROL_PHRASES]
+        return UtteranceLead(tuple(words), tuple(remainder), True, _enables_session_no_lookup(words, non_ctrl))
+    return UtteranceLead(tuple(words), tuple(remainder), False, _enables_session_no_lookup(words, remainder))
+
+
+def is_control_utterance(text: str) -> bool:
+    """Check for short voice controls before running any slower classification."""
+    return inspect_utterance_lead(text).is_control
+
+
+_STORY_NOUNS = frozenset({
+    "история", "истории", "историю", "сказка", "сказке", "сказку", "сказки",
+    "рассказ", "рассказе", "рассказа", "сюжет", "сюжете", "сюжета",
+})
+
+
+def _story_context(words: list[str]) -> list[str]:
+    """In shared fiction, 'our story' describes the topic rather than ownership of a fact."""
+    if _STORY_NOUNS.isdisjoint(words):
+        return words
+    if _has_work_noun(words) or any(w.startswith(_PERSONAL_OBJECTS) for w in words):
+        return words
+    # Ignore only the shared qualifier for routing. Retain the full prompt and every other clause.
+    result: list[str] = []
+    for i, word in enumerate(words):
+        if word in _STORY_NOUNS and result and result[-1] in _SELF_POSSESSIVES and result[-1].startswith("наш"):
+            result.pop()
+        if word.startswith(("геро", "персонаж", "сюжет")) and result[-2:] == ["у", "нас"]:
+            del result[-2:]
+        result.append(word)
+    return result
+
+
+def route_utterance(text: str, *, previous_intent: IntentKind | None = None) -> UtteranceRoute:
+    """Use conversation by default. Keep personal lookups and their follow-ups grounded."""
+    lead = inspect_utterance_lead(text)
+    if lead.is_control:
+        return UtteranceRoute(IntentKind.CONTROL, disable_lookup_session=lead.disable_lookup_session)
+
+    remainder = list(lead.remainder) if lead.remainder is not None else None
+    session_no_lookup = lead.disable_lookup_session
+    words = remainder if remainder is not None else list(lead.words)
+    chat = UtteranceRoute(IntentKind.CHITCHAT, disable_lookup_session=session_no_lookup)
+    if not words or " ".join(words) in _CHITCHAT:
+        return chat
+    if previous_intent is IntentKind.CHITCHAT:
+        words = _story_context(words)
     word_set = set(words)
-    if word_set & _DEEP_KEYWORDS:
-        return IntentKind.DEEP_ANALYSIS
-    # Match a whole greeting. "Как прошёл аудит?" needs evidence despite its first word.
-    if " ".join(words) in _CHITCHAT:
-        return IntentKind.CHITCHAT
-    # Short dictated fragments ("Итог Альфа") often lack punctuation.
-    return IntentKind.MEMORY_LOOKUP
+    bigrams = set(zip(words, words[1:]))
+    lookup = IntentKind.DEEP_ANALYSIS if word_set & _DEEP_KEYWORDS else IntentKind.MEMORY_LOOKUP
+    protected = UtteranceRoute(
+        lookup,
+        direct_reply=NO_LOOKUP_REPLY if remainder is not None else "",
+        disable_lookup_session=session_no_lookup,
+    )
+    clarify = (
+        protected
+        if remainder is not None
+        else UtteranceRoute(lookup, direct_reply=PERSONAL_CLARIFICATION_PROMPT)
+    )
+
+    work = _has_work_noun(words)
+    kind = _personal_clause_kind(words, word_set, bigrams, work=work)
+    if kind == "clarify":
+        return clarify
+    if kind == "protected":
+        return protected
+    clause = _compound_clause_route(words, protected=protected, clarify=clarify)
+    if clause is not None:
+        return clause
+    general = _is_general_request(words, word_set, bigrams)
+
+    if work and (not general or _specific_work_request(words, word_set, bigrams, lookup)):
+        return protected
+    if word_set & _RECORD_WORDS:
+        if _requests_records_lookup(words, word_set, work=work, general=general):
+            return protected
+        return chat
+    if previous_intent in (IntentKind.MEMORY_LOOKUP, IntentKind.DEEP_ANALYSIS):
+        # "Как это понять?" refers back even though an infinitive often starts a new topic.
+        if _is_memory_followup(words, word_set) and (not general or word_set & _FOLLOWUP_ANAPHORS):
+            return clarify
+    if general:
+        return chat
+    if (previous_intent is None or remainder is not None) and _is_unresolved_cold_question(words, word_set):
+        return clarify
+    return chat
+
+
+def classify_intent(text: str, *, previous_intent: IntentKind | None = None) -> IntentKind:
+    """Decide whether the utterance needs memory retrieval."""
+    return route_utterance(text, previous_intent=previous_intent).intent
 
 
 def static_ack_for(intent: IntentKind, query: str = "") -> str:
