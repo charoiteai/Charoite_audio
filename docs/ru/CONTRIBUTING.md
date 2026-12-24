@@ -207,9 +207,9 @@
 |---|---|
 | каждый push и PR | `lint`: ruff, байт-компиляция, «тест обязан быть способен упасть», shellcheck, semgrep, mypy (советник), ключи примера конфига · `pytest (src/)`: весь набор python в четыре процесса (`-n 4 --dist loadgroup`), затем гейт раскладки · `pytest macOS (src/)`: тот же набор на macOS, платформе продукта (`-n 3`), параллельно |
 | push в `main` и каждый PR | CodeQL (`analyze`, ещё и еженедельно) · цепочка поставки: zizmor по workflow и проверка обезличивания по публичным форматам |
-| только PR | мутация изменённых строк четырьмя шардами (`mutation (changed lines)`) и их вердикт (`mutation verdict`) · страж документации · conventional-заголовок PR · dependency review (high и выше валит) |
+| только PR | страж документации · conventional-заголовок PR · dependency review (high и выше валит) |
 | при правках `app/`, `app-ios/` или `app-android/` | сборка и детерминированные тесты Swift-приложения со SwiftLint, сборка iOS · Android: unit-тесты, lint и debug-сборка |
-| ночью | те же python- и Swift-тесты на macOS плюс **прогон iOS-тестов в симуляторе** |
+| ночью (и вручную) | те же python- и Swift-тесты на macOS, **прогон iOS-тестов в симуляторе** и мутационное тестирование изменений за последние 48 часов на `main` (Linux, артефакт `mutation-nightly` — не блокирует поставку PR) |
 
 Мёрж блокируют только `lint` и `pytest (src/)`; почему остальное
 совещательно — в [RELEASING](RELEASING.md), «Защита ветки». Красную

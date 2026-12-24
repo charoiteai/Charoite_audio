@@ -33,9 +33,9 @@
 |---|---|
 | 每次 push 与 PR | `lint`：ruff、字节编译、「测试必须能够失败」、shellcheck、semgrep、mypy（参考）、示例配置的键 · `pytest (src/)`：完整 Python 测试（四个进程，`-n 4 --dist loadgroup`），随后是布局门禁 · `pytest macOS (src/)`：同一套测试在产品平台 macOS 上运行（`-n 3`），并行 |
 | 推送到 `main` 与每个 PR | CodeQL（`analyze`，另有每周定时）· 供应链：对工作流的 zizmor 与按公开格式的去标识化检查 |
-| 仅 PR | 改动行的变异，分四个分片（`mutation (changed lines)`），以及它们的判定（`mutation verdict`）· 文档守卫 · 约定式 PR 标题 · dependency review（high 及以上即失败） |
+| 仅 PR | 文档守卫 · 约定式 PR 标题 · dependency review（high 及以上即失败） |
 | 改动 `app/`、`app-ios/` 或 `app-android/` 时 | Swift 应用构建与确定性测试（含 SwiftLint）、iOS 构建 · Android 单元测试、lint 与 debug 构建 |
-| 每晚 | 同样的 Python 与 Swift 测试（macOS），外加**在模拟器中运行 iOS 测试** |
+| 每晚（及手动触发） | 同样的 Python 与 Swift 测试（macOS）、**在模拟器中运行 iOS 测试**，以及默认分支最近 48 小时改动的变异测试（Linux，`mutation-nightly` 产物；不阻塞 PR 交付） |
 
 只有 `lint` 与 `pytest (src/)` 阻止合并；其余为何只是参考见 [RELEASING](RELEASING.md) 的「分支保护」。参考性检查红了，合并前仍要读。
 

@@ -219,9 +219,9 @@ review gates, and who answers for what — is documented in
 |---|---|
 | every push and PR | `lint`: ruff, byte-compile, "a test must be able to fail", shellcheck, semgrep, mypy (advisory), example config keys · `pytest (src/)`: the full python suite in four processes (`-n 4 --dist loadgroup`), then the layout gate · `pytest macOS (src/)`: the same suite on macOS, the product platform (`-n 3`), in parallel |
 | pushes to `main` and every PR | CodeQL (`analyze`, also weekly) · supply chain: zizmor on the workflows and the public-format de-identification check |
-| every PR only | critical mutations of changed lines in four shards (`mutation (changed lines)`) and their verdict (`mutation verdict`) · docs guard · conventional PR title · dependency review (high severity fails) |
+| every PR only | docs guard · conventional PR title · dependency review (high severity fails) |
 | when `app/`, `app-ios/` or `app-android/` change | Swift app build and deterministic tests with SwiftLint, iOS build · Android unit tests, lint and debug build |
-| nightly | the same python and Swift tests on macOS plus **iOS tests in the simulator** · mixed mutation sample over the last 48 hours of changes on the default branch (Linux, `mutation-nightly` artifact) |
+| nightly (and manual dispatch) | the same python and Swift tests on macOS plus **iOS tests in the simulator** · mutation testing over the last 48 hours of changes on the default branch (Linux, `mutation-nightly` artifact; does not block PR delivery) |
 
 Only `lint` and `pytest (src/)` block a merge; why the rest is advisory is in
 [RELEASING](docs/RELEASING.md), "Branch protection". A red advisory check is

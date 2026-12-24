@@ -250,8 +250,10 @@ blocks too; it runs even when pytest is red, so a broken test collection does
 not hide its verdict. Everything else reports without blocking: `pytest macOS (src/)`
 (the same suite on macOS, the product platform — a candidate for the required
 list; until then a red one is read before merging), `analyze`,
-`mutation (changed lines)`, the docs guard, the PR-title check, the
-supply-chain jobs, the Swift and iOS builds and the Android job. Two
+the docs guard, the PR-title check, the
+supply-chain jobs, the Swift and iOS builds and the Android job. Mutation
+testing runs asynchronously in `nightly.yml` (nightly and via manual dispatch)
+so it does not block PR delivery. Two
 deliberate choices behind that short list:
 
 **Tests block merges now.** They did not before — required checks were
@@ -266,7 +268,7 @@ Waiting for status to be reported"*, unfixable by re-running anything.
 That was the whole story behind the "phantom checks" that used to be
 cured by recreating the branch from `main`. `lint` and `pytest` also run
 on `push`, so their contexts exist even on a conflicted PR. The same holds
-for every job that runs on `pull_request` only — `mutation (changed lines)`,
+for every job that runs on `pull_request` only —
 the docs guard, the PR-title check, dependency review — so they stay
 advisory as well; a red one is still read before merging.
 
