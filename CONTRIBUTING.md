@@ -222,7 +222,7 @@ review gates, and who answers for what — is documented in
 | pushes to `main` and every PR | CodeQL (`analyze`, also weekly) · supply chain: zizmor on the workflows and the public-format de-identification check |
 | every PR only | docs guard · conventional PR title · dependency review (high severity fails) |
 | when `app/`, `app-ios/` or `app-android/` change | Swift app build and deterministic tests with SwiftLint, iOS build · Android unit tests, lint and debug build |
-| nightly (and manual dispatch) | the same python and Swift tests on macOS plus **iOS tests in the simulator** · mutation testing over the last 48 hours of changes on the default branch (Linux, `mutation-nightly` artifact; does not block PR delivery) |
+| nightly (and manual dispatch) | the same python and Swift tests on macOS plus **iOS tests in the simulator** · mutation testing over the last 48 hours of changes (default branch on schedule, selected ref on manual dispatch) (Linux, `mutation-nightly` artifact; does not block PR delivery) |
 
 Merges require `lint`, `pytest (src/)` and `pytest macOS (src/)`. See
 [RELEASING](docs/RELEASING.md), "Branch protection". A red advisory check is

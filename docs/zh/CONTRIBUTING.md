@@ -35,7 +35,7 @@
 | 推送到 `main` 与每个 PR | CodeQL（`analyze`，另有每周定时）· 供应链：对工作流的 zizmor 与按公开格式的去标识化检查 |
 | 仅 PR | 文档守卫 · 约定式 PR 标题 · dependency review（high 及以上即失败） |
 | 改动 `app/`、`app-ios/` 或 `app-android/` 时 | Swift 应用构建与确定性测试（含 SwiftLint）、iOS 构建 · Android 单元测试、lint 与 debug 构建 |
-| 每晚（及手动触发） | 同样的 Python 与 Swift 测试（macOS）、**在模拟器中运行 iOS 测试**，以及默认分支最近 48 小时改动的变异测试（Linux，`mutation-nightly` 产物；不阻塞 PR 交付） |
+| 每晚（及手动触发） | 同样的 Python 与 Swift 测试（macOS）、**在模拟器中运行 iOS 测试**，以及最近 48 小时改动的变异测试（定时运行使用默认分支，手动运行使用所选分支或标签）（Linux，`mutation-nightly` 产物；不阻塞 PR 交付） |
 
 合并必须通过 `lint`、`pytest (src/)` 和 `pytest macOS (src/)`；其余为何只是参考见 [RELEASING](RELEASING.md) 的「分支保护」。参考性检查红了，合并前仍要读。
 
