@@ -93,7 +93,7 @@ review gates, and who answers for what — is documented in
   to `--max` but never below 15, round-robin across files within a layer, and within a file by the hash of the
   mutant's identity (path, function, description, canonical node text — no line
   number). Editing a test or shifting lines does not change the sample.
-  PRs use `--only-critical` to keep every critical mutant before sharding.
+  Use `--only-critical` locally to check just the critical zones.
   Local runs and the nightly job use the mixed sample by default. The sample is the plan: what it leaves out is
   policy, not "not everything was checked".
   Critical zones are `mutation_critical` in `docs/design/layout.json` (a module,
@@ -130,18 +130,19 @@ review gates, and who answers for what — is documented in
   must be listed in `mutation_critical` or in `mutation_not_critical` with a
   reason — `layout_map --check` guards it. A survivor in a critical zone is red;
   outside them it is green and listed.
-  On PRs the critical sample is split across four shards: `--shard K/N` keeps every N-th
+  The nightly job splits the sample across four workers with `--jobs 4`.
+  For manual sharding, `--shard K/N` keeps every N-th
   mutant of the sample (`i % N == K-1`), and each shard writes its facts
   `<report>.json` beside the report (format version, `K`, `N`, `M` — its
   mutants, `P` — the sample, `full` — the whole plan, judged and not applied,
-  survivors with their zone, the run key). A separate verdict job merges them
+  survivors with their zone, the run key). Merge manual reports
   with `--merge-shards DIR`; its table lives in the `merge_shards` docstring,
   and the outcome comes from the same judge `verdict_code` as a single run. In
   short: red when the files do not cover the sample (one per shard, keys 1..N,
   ΣM = P, one sample, zones and revisions, readable format), when a mutant in a
   critical zone survived or the check itself broke, or when the sample was not
-  judged in full (unjudged critical mutants are named separately and are caught
-  up before the merge with `--only-critical`); at `P = 0` the note "nothing to mutate" or the blind-spot
+  judged in full (unjudged critical mutants are named separately and can be
+  checked locally with `--only-critical`); at `P = 0` the note "nothing to mutate" or the blind-spot
   warning, both green.
   Every run writes a journal of judged mutants `logs/mutation_run-<key>-<k>.jsonl`
   under the data root and prints the key; `--resume <key>` judges only those not
@@ -223,7 +224,7 @@ review gates, and who answers for what — is documented in
 | when `app/`, `app-ios/` or `app-android/` change | Swift app build and deterministic tests with SwiftLint, iOS build · Android unit tests, lint and debug build |
 | nightly (and manual dispatch) | the same python and Swift tests on macOS plus **iOS tests in the simulator** · mutation testing over the last 48 hours of changes on the default branch (Linux, `mutation-nightly` artifact; does not block PR delivery) |
 
-Only `lint` and `pytest (src/)` block a merge; why the rest is advisory is in
+Merges require `lint`, `pytest (src/)` and `pytest macOS (src/)`. See
 [RELEASING](docs/RELEASING.md), "Branch protection". A red advisory check is
 still read before merging.
 

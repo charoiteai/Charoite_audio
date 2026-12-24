@@ -453,9 +453,12 @@ def test_mutation_runs_nightly_and_does_not_block_pull_requests(monkeypatch):
     ci_jobs = _load("ci.yml")["jobs"]
     assert "mutation" not in ci_jobs and "mutation-verdict" not in ci_jobs, (
         "PR-мутации не должны запускаться в ci.yml — они перенесены в nightly.yml")
+    for name, ci_job in ci_jobs.items():
+        for step in ci_job.get("steps", []):
+            assert "mutate_check.py" not in step.get("run", ""), name
     nightly = _load("nightly.yml")
     on = _on(nightly)
-    assert "schedule" in on and "workflow_dispatch" in on, (
+    assert set(on) == {"schedule", "workflow_dispatch"} and on["schedule"], (
         "nightly.yml обязан запускаться и по расписанию, и вручную")
     job = nightly["jobs"]["mutation"]
     assert job["runs-on"] == "ubuntu-24.04", (
