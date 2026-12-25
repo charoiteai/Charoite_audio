@@ -140,6 +140,10 @@ daemon and config, dependencies, microphone and audio inputs, Ollama models
 and the graph folder. A missing `bge-m3` or the optional graph is shown as a
 limitation, not as an indistinguishable "failure".
 
+If some or all graph files are unreadable when recording starts, Charoite
+keeps whatever startup context is still readable, shows an informational
+notice instead of an error, and continues recording.
+
 **Option B — from source** (development, custom build):
 
 ```bash

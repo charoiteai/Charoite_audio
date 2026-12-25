@@ -11,7 +11,7 @@ extension SuflerService {
     /// читается как опечатка (Minor DS входного круга).
     static let stickyRank: [String: Int] = [StickyTopic.channelLoss: 0, StickyTopic.capture: 1,
                                             StickyTopic.notifications: 2, StickyTopic.retention: 3,
-                                            StickyTopic.power: 4]
+                                            StickyTopic.power: 4, StickyTopic.graphRead: 5]
 
     /// Серьёзность темы: слои-проблемы («собеседников не будет», «права на
     /// микрофон нет») стоят выше живой строки и красятся красным; слои-справки
@@ -26,7 +26,7 @@ extension SuflerService {
     /// Режим энергосбережения (`power`, №783) — справка: подсказки медленнее,
     /// запись цела.
     static let stickyInfoTopics: Set<String> = [StickyTopic.notifications, StickyTopic.retention,
-                                                StickyTopic.power]
+                                                StickyTopic.power, StickyTopic.graphRead]
 
     var orderedLayers: [(key: String, value: String)] {
         stickyLayers.sorted { a, b in
@@ -75,5 +75,6 @@ extension SuflerService {
         static let notifications = "notifications"
         static let retention = "retention"           // stt_runtime.TOPIC_RETENTION
         static let power = "power"                   // stt_runtime.TOPIC_POWER
+        static let graphRead = "graph_read"          // stt_runtime.TOPIC_GRAPH_READ
     }
 }
