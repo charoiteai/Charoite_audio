@@ -161,6 +161,9 @@ class VoiceConfig:
     smart_turn_model: str = ""
     max_history_turns: int = 8
     max_evidence_items: int = 6
+    grounded_synthesis: bool = False
+    work_followup_carryover: bool = False
+    projection_sync_interval_s: float | None = None
 
 
 def load_voice_config(cfg: dict | None) -> VoiceConfig:
@@ -295,5 +298,17 @@ def load_voice_config(cfg: dict | None) -> VoiceConfig:
         ),
         max_evidence_items=_pos_int(
             raw_voice.get("max_evidence_items"), 6, field_name="voice.max_evidence_items", min_val=1
+        ),
+        grounded_synthesis=raw_voice.get("grounded_synthesis") is True,
+        work_followup_carryover=raw_voice.get("work_followup_carryover") is True,
+        projection_sync_interval_s=(
+            None
+            if raw_voice.get("projection_sync_interval_s") is None
+            else _non_neg_float(
+                raw_voice.get("projection_sync_interval_s"),
+                0.0,
+                field_name="voice.projection_sync_interval_s",
+                max_val=3600.0,
+            )
         ),
     )

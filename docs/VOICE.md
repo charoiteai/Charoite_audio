@@ -13,7 +13,7 @@ Click **Pause** while listening, or say “Стоп” (Stop) or “Пока” 
 - A microphone on macOS. Charoite prefers system echo cancellation through VoiceProcessingIO and falls back cleanly to standard capture if a device does not support VoiceProcessingIO (keeping the microphone closed during playback with a longer anti-echo pause).
 - A speech recognition model installed in advance. GigaAM works for Russian. Voice mode supports configured GigaAM, SenseVoice, MLX Whisper and Whisper adapters that accept audio in memory. It will not create a temporary WAV for Parakeet.
 - Local Ollama 0.34.4 or later with the models installed. Check your tags with `ollama list`. The `voice.fast_model` and `voice.deep_model` settings override `llm.small_model` and `llm.model`. Voice mode rejects cloud tags, non-loopback destinations and redirects.
-- For meeting answers, configure the primary graph in the app. Graph documents stay unchanged. The local search index in `data/voice_cache` can contain graph text. Protect it like the source documents.
+- For meeting answers, configure the primary graph in the app. Graph documents stay unchanged. Voice mode reuses the shared local search index in `data/graph_projection` when present (throttled by `voice.projection_sync_interval_s`, falling back to the latest snapshot while another process syncs) or keeps a separate index in `data/voice_cache`. Protect these indexes like the source documents.
 
 This example for `config/config.yaml` uses the built-in Russian macOS voice. To read replies silently, set `tts_backend: "null"` as a quoted string.
 
@@ -35,7 +35,7 @@ Try asking “Что решили по релизу Альфа?” Charoite sear
 
 You hear the source name and an excerpt. Charoite uses the dossier index for topic aliases and skips dossier summaries that could repeat an outdated decision. If there is no supporting evidence, Charoite says so. If the selection is invalid or the connection breaks, Charoite asks you to clarify the question. Source selection can be wrong. Check important decisions against the originals.
 
-Charoite uses the wording and the previous turn to choose whether to search. It can misinterpret an ambiguous question. Mention the meeting or project by name if it asks for clarification. Meeting excerpts stay out of the small model's conversation history.
+Charoite uses the wording, graph entity titles, `sufler.vocabulary` terms, and the previous turn to choose whether to search. It can misinterpret an ambiguous question. Mention the meeting or project by name if it asks for clarification. Meeting excerpts stay out of the small model's conversation history. Optional `voice.grounded_synthesis: true` enables a short spoken summary over verified excerpts with heuristic checks (dates, numbers, named entities, citations, and caveat/polarity preservation, falling back to verbatim excerpts on mismatch; still verify critical decisions against the originals), and `voice.work_followup_carryover: true` keeps an isolated topic hint for adjacent work follow-ups within 90 s without leaking it into casual chat history. Setting `voice.projection_sync_interval_s: 0` disables the automatic 120 s sync throttle on the shared projection.
 
 ## Privacy and playback
 
