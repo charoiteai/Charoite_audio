@@ -412,14 +412,57 @@ def emit_error(text: str, reason: str = ""):
     emit(событие)
 
 
-def start_brief(cfg: dict) -> str:
+def _record_graph_read_error(errors: list[str] | None, scope: str) -> None:
+    if errors is not None and scope not in errors:
+        errors.append(scope)
+
+
+def _list_graph_markdown(
+    folder: pathlib.Path, *, errors: list[str] | None = None, scope: str = "graph"
+) -> list[pathlib.Path]:
+    try:
+        if not folder.exists():
+            return []
+        return sorted(folder.glob("*.md"))
+    except OSError:
+        _record_graph_read_error(errors, scope)
+        return []
+
+
+def startup_graph_warning(
+    errors: list[str] | tuple[str, ...], *, partial: bool, lang: str = "ru"
+) -> dict | None:
+    """Sticky info status for unreadable startup graph files (never leaks local paths)."""
+    if not errors:
+        return None
+    if partial:
+        text = (
+            "Часть файлов графа недоступна — запись идёт с неполными стартовыми подсказками"
+            if lang == "ru"
+            else "Some memory graph files are unreadable — recording continues with partial startup context"
+        )
+    else:
+        text = (
+            "Нет доступа к файлам графа — запись идёт без стартовых подсказок из графа"
+            if lang == "ru"
+            else "Memory graph files are unreadable — recording continues without startup graph context"
+        )
+    return {
+        "type": "status",
+        "text": text,
+        "sticky": True,
+        "topic": stt_runtime.TOPIC_GRAPH_READ,
+    }
+
+
+def start_brief(cfg: dict, *, errors: list[str] | None = None) -> str:
     """Компактный бриф последней встречи для стартовой карточки подсказок.
 
     Файловый парс без моделей: старт должен быть мгновенным. Только основной
     граф — соседние сферы vault (личные) в рабочий бриф не подмешиваются.
     """
     gdir = graphs.graph_dir(cfg)
-    meetings = sorted((gdir / "Встречи").glob("*.md")) if gdir and (gdir / "Встречи").exists() else []
+    meetings = _list_graph_markdown(gdir / "Встречи", errors=errors, scope="brief") if gdir else []
     if not meetings:
         return ""
     last = meetings[-1]
@@ -429,6 +472,7 @@ def start_brief(cfg: dict) -> str:
         # Файл графа может быть нечитаем ровно на старте: iCloud отдал
         # placeholder, права, битый диск. Бриф — украшение, а не условие
         # запуска: демон обязан подняться и без него (аудит 0.46.0).
+        _record_graph_read_error(errors, "brief")
         return ""
     title = last.stem
     for line in text.splitlines():
@@ -448,32 +492,56 @@ def start_brief(cfg: dict) -> str:
     return "\n".join(lines)[:900] + "\n"
 
 
-def load_graph_context(cfg: dict) -> str:
+def load_known_people(cfg: dict, *, errors: list[str] | None = None) -> list[str]:
+    """Канон имён из узлов Люди/ графа; отказ доступа не роняет старт записи."""
+    gdir = graphs.graph_dir(cfg)
+    if gdir is None:
+        return []
+    return sorted(q.stem for q in _list_graph_markdown(gdir / "Люди", errors=errors, scope="people"))
+
+
+def load_graph_context(cfg: dict, *, errors: list[str] | None = None) -> str:
     """Память прошлых встреч из Obsidian-графа: MOC, последние встречи и по выбору локальная сводка дня."""
     from charoite_graph import temporal_ledger
 
     gdir = graphs.graph_dir(cfg)
     limit = int(cfg["sufler"].get("graph_context_chars", 2500))
-    if gdir is None or not gdir.exists():
+    if gdir is None:
+        return ""
+    try:
+        if not gdir.exists():
+            return ""
+    except OSError:
+        _record_graph_read_error(errors, "context")
         return ""
     separator = "\n---\n"
     parts: list[str] = []
     moc = gdir / "_MOC.md"
-    if moc.exists():
-        parts.append(moc.read_text(encoding="utf-8")[:1200])
-    meetings = sorted((gdir / "Встречи").glob("*.md")) if (gdir / "Встречи").exists() else []
+    try:
+        if moc.exists():
+            parts.append(moc.read_text(encoding="utf-8", errors="ignore")[:1200])
+    except OSError:
+        _record_graph_read_error(errors, "context")
+    meetings = _list_graph_markdown(gdir / "Встречи", errors=errors, scope="context")
     for m in meetings[-2:]:
-        parts.append(m.read_text(encoding="utf-8")[:900])
+        try:
+            parts.append(m.read_text(encoding="utf-8", errors="ignore")[:900])
+        except OSError:
+            _record_graph_read_error(errors, "context")
     if (cfg["sufler"].get("daily_graph_prep") is True
             and not privacy.cloud_live_enabled(cfg)
             and privacy.llm_engine(cfg) != "cloud"
             and privacy.is_loopback_url(privacy.chat_model_url(cfg))):
-        data_dir = _root() / "data"
-        prep = temporal_ledger.read_valid_meeting_prep(
-            data_dir / "meeting_prep_today.md", data_dir=data_dir,
-            expected_graph_id=temporal_ledger.graph_identity_hash(gdir),
-            today=dt.date.today().isoformat(),
-        )
+        try:
+            data_dir = _root() / "data"
+            prep = temporal_ledger.read_valid_meeting_prep(
+                data_dir / "meeting_prep_today.md", data_dir=data_dir,
+                expected_graph_id=temporal_ledger.graph_identity_hash(gdir),
+                today=dt.date.today().isoformat(),
+            )
+        except OSError:
+            _record_graph_read_error(errors, "context")
+            prep = ""
         if prep:
             # Reserve at most a quarter for the brief when the existing context is full.
             reserve = min(len(prep), 1200, limit // 4)
@@ -1171,24 +1239,36 @@ def main():
     except Exception as e:  # noqa: BLE001 — уборка не повод не начать встречу
         print(f"чистка записей: {e}", file=sys.stderr, flush=True)
     system_base = llm.system   # без памяти: живой контекст пересобирает поверх
-    graph_ctx = load_graph_context(cfg)
+    graph_read_errors: list[str] = []
+    graph_ctx = load_graph_context(cfg, errors=graph_read_errors)
     if graph_ctx:
         llm.system += f"\n\nПамять прошлых встреч (из графа проекта):\n{graph_ctx}"
         emit({"type": "status", "text": f"Граф подключён к промптам ({len(graph_ctx)} зн. памяти)"})
     # архив ГЛАЗАМИ с первой секунды: карточка подсказок пустует до первой
     # генерации — кладём туда бриф последней встречи (тема, решения, задачи)
-    brief = start_brief(cfg) if auto_hint_on else ""
+    brief = start_brief(cfg, errors=graph_read_errors) if auto_hint_on else ""
     if brief:
         # manual: панель различает стримы — авто-контент (бриф, автоподсказки)
         # уступает место и гаснет с нитью, ручной ответ живёт до крестика
         emit({"type": "hint", "text": brief, "manual": False})
         emit({"type": "hint_done", "manual": False})
         append_hint(tr.path, "стартовый бриф (архив)", brief)   # аудит: бриф был
-    # канон имён: узлы Люди/ графа — чтобы «Андрюха/Света/Полин» подписывались
+    # канон имён: узлы Люди/ графа — чтобы короткие формы подписывались
     # каноничной формой, а не плодили дубли узлов
-    _people_dir = (graphs.graph_dir(cfg) or pathlib.Path("")) / "Люди"
-    known_people = sorted(q.stem for q in _people_dir.glob("*.md")) if _people_dir.exists() else []
+    known_people = load_known_people(cfg, errors=graph_read_errors)
     known_first = sorted({n.split()[0] for n in known_people if n and not n.startswith("Собеседник")})
+    warn_ev = startup_graph_warning(
+        graph_read_errors,
+        partial=bool(graph_ctx or brief or known_people),
+        lang=llm.lang,
+    )
+    if warn_ev is not None:
+        emit(warn_ev)
+        print(
+            f"стартовое чтение графа недоступно ({', '.join(graph_read_errors)}) — запись продолжается",
+            file=sys.stderr,
+            flush=True,
+        )
     # сверка разговора с узлами графа (ревью 15.08): старые договорённости
     # находятся локально, без brain-сервера — индекс живёт в памяти демона
     node_index = None
