@@ -23,6 +23,8 @@ import live_sidecar  # noqa: E402
 import meeting_source  # noqa: E402
 import meeting_stamp  # noqa: E402
 import meeting_archive  # noqa: E402
+import external_digest  # noqa: E402
+import transcript_origin  # noqa: E402
 from charoite_graph import safe_write  # noqa: E402
 from meeting_archive import (SummaryMode, SummaryOutcome, archive_meeting,  # noqa: E402
                              canon_tally_line, cothinking_notes)
@@ -56,11 +58,21 @@ THESES_PROMPT = (
 )
 
 
-def gen(cfg: dict, system: str, transcript: str, task: str, note: str | None = None) -> str:
+class ExternalFailure(RuntimeError):
+    """Incomplete derived files for a single imported recording."""
+
+
+def gen(cfg: dict, system: str, transcript: str, task: str, note: str | None = None,
+        *, full_coverage: bool = False, kind: str = "debrief") -> str:
     """Один вызов модели по речи; оговорка о записи — блоком ПОСЛЕ обрезки
     речи, снаружи её (№317)."""
     try:
         client = LLM(cfg)
+        if full_coverage:
+            return external_digest.generate_chunked_artifact(
+                client, cfg, speech=transcript, system=system, task=task,
+                kind=kind, recording_note=note, default_num_ctx=16384,
+                temperature=0.3, think=False, timeout=900)
         return client.complete(
             f"Стенограмма встречи:\n\n{transcript[:24000]}\n\n" + client.recording_block(note) + task,
             system=system, model=cfg["llm"]["model"], think=False,
@@ -68,6 +80,9 @@ def gen(cfg: dict, system: str, transcript: str, task: str, note: str | None = N
     except LLMHTTPError as e:
         # как и раньше: ошибка сервера не валит весь ретро-прогон,
         # файл этого артефакта просто не создаётся
+        print(f"ретро: {e}", file=sys.stderr)
+        return ""
+    except external_digest.ChunkedGenerationError as e:
         print(f"ретро: {e}", file=sys.stderr)
         return ""
 
@@ -120,6 +135,7 @@ def process(f: pathlib.Path, cfg: dict, graph: pathlib.Path, tdir: pathlib.Path,
     (Important DS)."""
     import rebuild_transcript as rt
 
+    failures: list[str] = []
     bare = meeting_stamp.stamp_of(f.stem)
     if bare is None:              # публичная точка входа — своё предусловие (Minor DS)
         print(f"ретро: {f.name}: имя без штампа встречи — пропуск", file=sys.stderr)
@@ -127,6 +143,7 @@ def process(f: pathlib.Path, cfg: dict, graph: pathlib.Path, tdir: pathlib.Path,
     stamp = meeting_stamp.graph_key(tdir, f.stem, graph)
     slug = f.stem[len(bare) + 1:] if f.stem != bare else ""
     text = f.read_text(encoding="utf-8")
+    external_audio = transcript_origin.is_external_audio(f, text)
     # речь + оговорка о записи (№317) — по ПРЯМОМУ сайдкару, как у живого пути:
     # со штампом `bare` после наката темы сайдкара нет, и хеш расходился с
     # graph_updater (Critical DS и GLM выходного круга)
@@ -145,6 +162,11 @@ def process(f: pathlib.Path, cfg: dict, graph: pathlib.Path, tdir: pathlib.Path,
             made.append("минутки")
         else:
             skipped.append(f"минутки {outcome}")
+            if external_audio and len(source.speech) >= rt.MINUTES_MIN_CHARS and outcome != "fresh":
+                post_meta = live_sidecar.read(f)
+                post_state = live_sidecar.derivative_state(mpath, post_meta, "minutes", source_sha)
+                if live_sidecar.wants_build(post_state, live_sidecar.POLICY_RETRO):
+                    failures.append("минутки")
     else:
         skipped.append(f"минутки {state}")
 
@@ -152,12 +174,15 @@ def process(f: pathlib.Path, cfg: dict, graph: pathlib.Path, tdir: pathlib.Path,
     d_before = safe_write.stat_snapshot(dpath)
     state = live_sidecar.derivative_state(dpath, meta, "debrief", source_sha)
     if live_sidecar.wants_build(state, live_sidecar.POLICY_RETRO):
+        gen_kw = {"full_coverage": True, "kind": "debrief"} if external_audio else {}
         out = gen(cfg, "Ты аналитик после рабочей встречи. Пиши по-русски, сухо, markdown. "
-                       "Не выдумывай факты.", source.speech, DEBRIEF_PROMPT, note=source.recording_note)
+                       "Не выдумывай факты.", source.speech, DEBRIEF_PROMPT, note=source.recording_note, **gen_kw)
         out = meeting_source.finish_debrief(out, source)
         _built(made, skipped, "разбор", out,
                lambda: _write_derivative(f, dpath, "debrief", NOTE + out + "\n", source_sha,
                                          expect=d_before, expect_absent=d_before is None))
+        if external_audio and "разбор" not in made:
+            failures.append("разбор")
     else:
         skipped.append(f"разбор {state}")
 
@@ -191,8 +216,9 @@ def process(f: pathlib.Path, cfg: dict, graph: pathlib.Path, tdir: pathlib.Path,
         else:
             state = live_sidecar.derivative_state(tpath, meta, "theses", source_sha)
             if live_sidecar.wants_build(state, live_sidecar.POLICY_RETRO):
+                gen_kw = {"full_coverage": True, "kind": "theses"} if external_audio else {}
                 out = gen(cfg, "Ты выделяешь ценное из стенограмм. Телеграфно, по-русски.",
-                          source.speech, THESES_PROMPT, note=source.recording_note)
+                          source.speech, THESES_PROMPT, note=source.recording_note, **gen_kw)
                 # строка о неполной записи — и у тезисов: паспорт говорит «собрано по
                 # источнику с оговоркой», документ обязан это показывать (Important DS круга 2)
                 out = meeting_source.with_note(out, source.recording_note) if out else out
@@ -201,14 +227,20 @@ def process(f: pathlib.Path, cfg: dict, graph: pathlib.Path, tdir: pathlib.Path,
                                                  "# Тезисы встречи (📌 КТ · 💎 факты · 💭 мысли)\n" + NOTE + "\n"
                                                  + out + "\n", source_sha, expect=t_before,
                                                  expect_absent=t_before is None))
+                if external_audio and "тезисы" not in made:
+                    failures.append("тезисы")
             else:
                 skipped.append(f"тезисы {state}")
+    elif external_audio:
+        failures.append("архив")
     parts = []
     if made:
         parts.append("собрано: " + ", ".join(made))
     if skipped:
         parts.append("пропущено: " + ", ".join(skipped))
     print(f"{stamp}: {'; '.join(parts) if parts else 'ничего не менялось'}")
+    if failures:
+        raise ExternalFailure(", ".join(failures))
     return made
 
 
@@ -250,11 +282,11 @@ def _minute(stem: str) -> str | None:
     return meeting_stamp.minute_of(bare) if bare else None
 
 
-def _walk_candidate(f: pathlib.Path) -> bool:
+def _walk_candidate(f: pathlib.Path, *, explicit: bool = False) -> bool:
     """Встреча ли это для обхода: не производная и не копия (один список хвостов
     на проект, GLM I3 по №309), имя со штампом, не пустышка короче 600 байт."""
     return (not any(f.stem.endswith(s) for s in meeting_stamp.AUX_SUFFIXES)
-            and meeting_stamp.stamp_of(f.stem) is not None and f.stat().st_size >= 600)
+            and meeting_stamp.stamp_of(f.stem) is not None and (f.stat().st_size >= 600 or (explicit and transcript_origin.is_external_audio(f))))
 
 
 def main(argv: list[str] | None = None):
@@ -308,13 +340,17 @@ def main(argv: list[str] | None = None):
     # в `finally` — за всё разложенное; встреча внутри снимает флаг со своей
     # папки (DS I1 выходного круга по #633). Хвост импорта (одна встреча) платит
     # один полный проход, как до правки; пустой обход граф не трогает (DS M5).
-    walk = [f for f in files if _walk_candidate(f)]
+    walk = [f for f in files if _walk_candidate(f, explicit=bool(args))]
+    external_failures: list[str] = []
     if walk:
         meeting_archive.unhide_graph(graph)
     try:
         for f in walk:
-            process(f, cfg, graph, tdir, summary=ns.summary, tally=tally, canon_tally=canon_tally,
-                    unhide=False)
+            try:
+                process(f, cfg, graph, tdir, summary=ns.summary, tally=tally, canon_tally=canon_tally,
+                        unhide=False)
+            except ExternalFailure as error:
+                external_failures.append(f"{f.name}: {error}")
             done += 1
     finally:
         if len(walk) > 1:
@@ -330,6 +366,8 @@ def main(argv: list[str] | None = None):
     print(f"ретро: {canon_tally_line(canon_tally)}")
     if missing:
         sys.exit("ретро: стенограммы нет: " + ", ".join(missing))
+    if args and external_failures:
+        sys.exit("ретро: не собраны обязательные артефакты внешней записи: " + ", ".join(external_failures))
 
 
 if __name__ == "__main__":

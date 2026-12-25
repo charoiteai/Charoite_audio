@@ -28,6 +28,7 @@ import pathlib
 import re
 from charoite_graph import safe_write
 import transcript
+import transcript_origin
 import subprocess
 import sys
 import time
@@ -359,7 +360,8 @@ def _take_rebuild_queue():
     return f
 
 
-def stt_segment(stt: STT, audio: np.ndarray, sr: int) -> str:
+def stt_segment(stt: STT, audio: np.ndarray, sr: int, *,
+                on_empty: typing.Callable[[np.ndarray], None] | None = None) -> str:
     parts, prev = [], ""
     seg, ov = int(SEG_S * sr), int(OVERLAP_S * sr)
     for off in range(0, len(audio), seg - ov):
@@ -368,6 +370,9 @@ def stt_segment(stt: STT, audio: np.ndarray, sr: int) -> str:
             break
         t = stt.transcribe(piece, sr).strip()
         if not t or is_noise(t):
+            if on_empty is not None:
+                # Test only new audio, excluding the previous window's overlap.
+                on_empty(piece[ov:] if off else piece)
             continue
         t = Transcript._cut_overlap(prev, t) if prev else t
         if t:
@@ -388,7 +393,8 @@ MIN_DIARIZE_S = 20
 def diarize_channel(audio: np.ndarray, sr: int, min_len: float = MIN_SEGMENT_S,
                     num_speakers: int = -1,
                     merge_shards: bool = False,
-                    veto: float | None = None) -> list[tuple[float, float, int]] | None:
+                    veto: float | None = None, *,
+                    threshold: float | None = None) -> list[tuple[float, float, int]] | None:
     """Сегменты (start, end, cluster) канала; короче min_len — отброшены.
 
     num_speakers > 0 — число кластеров из живой сессии: авто-режим на моно-миксе
@@ -401,8 +407,12 @@ def diarize_channel(audio: np.ndarray, sr: int, min_len: float = MIN_SEGMENT_S,
     а канал собеседников, размеченный пустым, — это молчание (№559).
     """
     try:
-        segs = (diarize(audio, sr, num_speakers=num_speakers) if veto is None
-                else diarize(audio, sr, num_speakers=num_speakers, veto=veto))
+        options = {}
+        if veto is not None:
+            options["veto"] = veto
+        if threshold is not None:
+            options["threshold"] = threshold
+        segs = diarize(audio, sr, num_speakers=num_speakers, **options)
         if merge_shards and num_speakers > 0:     # в авто diarize() уже склеил сам
             segs = merge_voice_shards(audio, sr, segs)
         return [(s, e, k) for s, e, k in segs if e - s >= min_len]
@@ -2373,10 +2383,11 @@ def finalize_minutes(live: pathlib.Path, final_text: str, meta: dict, cfg: dict,
     _yield_to_live("минутки", cap=600)
     t0 = time.monotonic()
     try:
+        options = {"strict": True} if transcript_origin.is_external_audio(live, final_text) else {}
         minutes_stream = (
-            LLM(cfg).minutes(speech, recording_note=source.recording_note, bookmarks=source.bookmarks)
+            LLM(cfg).minutes(speech, recording_note=source.recording_note, bookmarks=source.bookmarks, **options)
             if source.bookmarks
-            else LLM(cfg).minutes(speech, recording_note=source.recording_note)
+            else LLM(cfg).minutes(speech, recording_note=source.recording_note, **options)
         )
         doc = "".join(minutes_stream).strip()
     except Exception as e:  # noqa: BLE001 — модель лежит: не терять прежние минутки
