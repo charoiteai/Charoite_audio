@@ -23,7 +23,7 @@ import graphs  # noqa: E402
 from charoite_paths import harden_umask, name_data_root_or_exit, resolve_root  # noqa: E402
 from charoite_voice.config import load_voice_config  # noqa: E402
 from charoite_voice.engine import VoiceEngine  # noqa: E402
-from charoite_voice.evidence import ReadOnlyMemoryBridge  # noqa: E402
+from charoite_voice.evidence import ReadOnlyMemoryBridge, extract_vocabulary_terms  # noqa: E402
 from config_loader import load_user_or_example  # noqa: E402
 
 
@@ -104,12 +104,26 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
     graph_dir = _resolve_graph_dir(raw_cfg, args.graph)
-    cache_dir = root / "data" / "voice_cache"
+    shared_proj_dir = root / "data" / "graph_projection"
+    use_shared_proj = (
+        not shared_proj_dir.parent.is_symlink()
+        and shared_proj_dir.is_dir()
+        and not shared_proj_dir.is_symlink()
+    )
+    cache_dir = shared_proj_dir if use_shared_proj else (root / "data" / "voice_cache")
+    sync_interval_s = (
+        vcfg.projection_sync_interval_s
+        if vcfg.projection_sync_interval_s is not None
+        else (120.0 if use_shared_proj else 0.0)
+    )
     bridge = ReadOnlyMemoryBridge(
         graph_dir=graph_dir,
         cache_dir=cache_dir,
         schema=charoite_schema.CHAROITE,
         max_items=vcfg.max_evidence_items,
+        min_sync_interval_s=sync_interval_s,
+        allow_stale_on_busy=use_shared_proj,
+        extra_entity_terms=extract_vocabulary_terms(raw_cfg),
     )
     engine = VoiceEngine(vcfg, data_root=root, memory_bridge=bridge)
 

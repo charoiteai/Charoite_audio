@@ -347,6 +347,9 @@ log:
 #   fast_model: qwen3.5:4b          # короткие приветствия
 #   deep_model: qwen4:35b-a3b       # выбор проверяемых фрагментов графа
 #   deep_think_for_analysis: false  # true — включать рассуждение для сравнений
+#   grounded_synthesis: false       # true — живой пересказ по проверенным источникам (с откатом при расхождении)
+#   work_followup_carryover: false  # true — переносить тему рабочего хода в уточняющие вопросы
+#   # projection_sync_interval_s: 120  # интервал переиндексации общей проекции (с); явный 0 отключает TTL
 #   tts_backend: macos_say          # macos_say | local_http | "null" (строка без озвучки)
 #   tts_voice: Milena               # встроенный русский голос macOS
 #   # Для local_http запустите свой локальный сервер, замените Milena на Vivian.
