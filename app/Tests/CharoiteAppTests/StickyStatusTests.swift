@@ -126,6 +126,20 @@ final class StickyStatusTests: XCTestCase {
                           SuflerService.stickyRank[SuflerService.StickyTopic.power]!)
     }
 
+    func testGraphReadNoticeStaysInfoAndSurvivesListeningStatus() {
+        let s = SuflerService()
+        let notice = "Нет доступа к файлам графа — запись идёт без стартовых подсказок из графа"
+        s.consumeForTest(#"{"type":"status","text":"\#(notice)","sticky":true,"topic":"graph_read"}"#)
+        s.consumeForTest(#"{"type":"status","text":"Слушаю: mic · LLM: qwen"}"#)
+        XCTAssertEqual(SuflerService.StickyTopic.graphRead, "graph_read")
+        XCTAssertEqual(s.stickyInfo, notice, "справка о недоступном графе не затирается строкой Слушаю")
+        XCTAssertNil(s.stickyStatus, "справка не красит строку красным")
+        XCTAssertEqual(s.status, "Слушаю: mic · LLM: qwen")
+        XCTAssertFalse(s.statusIsError)
+        XCTAssertLessThan(SuflerService.stickyRank[SuflerService.StickyTopic.power]!,
+                          SuflerService.stickyRank[SuflerService.StickyTopic.graphRead]!)
+    }
+
     func testProblemLayerClearStillResetsItsRedLiveLine() {
         // Постановка слоя-проблемы (память) пишет живую строку красным; её
         // снятие обязано вернуть строку и цвет. Поглощение снятия слоем
