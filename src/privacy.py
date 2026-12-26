@@ -69,9 +69,38 @@ MASK_KEYS = ("cloud_mask", "cloud_mask_level")
 MASK_LEVELS = ("basic", "full")
 
 
-def _allowed(cfg: dict, key: str, env: dict | None) -> bool:
+def kill_switch_active(env: dict | None = None) -> bool:
+    """Взведён ли глобальный офлайн-рубильник (CHAROITE_NO_CLOUD / SUFLER_NO_CLOUD)."""
     env = os.environ if env is None else env
-    if any(env.get(k) for k in KILL_SWITCHES):
+    return any(env.get(k) for k in KILL_SWITCHES)
+
+
+def voice_web_search_enabled(cfg: dict, env: dict | None = None) -> bool:
+    """Опциональный защищённый поиск в интернете из голосового помощника.
+
+    Молчание конфига — «нет»; строгий булев ``voice.web_search_enabled: true``;
+    глобальный рубильник окружения (``CHAROITE_NO_CLOUD`` / ``SUFLER_NO_CLOUD``)
+    имеет приоритет, а ``privacy.no_cloud`` (при ``true`` или некорректной
+    секции/значении ``privacy``) запрещает выход fail-closed.
+    """
+    if kill_switch_active(env):
+        return False
+    if not isinstance(cfg, dict):
+        return False
+    if "privacy" in cfg:
+        priv_sec = cfg["privacy"]
+        if not isinstance(priv_sec, dict):
+            return False
+        if "no_cloud" in priv_sec and priv_sec["no_cloud"] is not False:
+            return False
+    voice = cfg.get("voice")
+    if not isinstance(voice, dict):
+        return False
+    return voice.get("web_search_enabled") is True
+
+
+def _allowed(cfg: dict, key: str, env: dict | None) -> bool:
+    if kill_switch_active(env):
         return False
     sufler = cfg.get("sufler") or {}
     # именно `is True`: «false», "", 0 и None разрешением не считаются

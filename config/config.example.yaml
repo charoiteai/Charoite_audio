@@ -340,7 +340,8 @@ log:
 
 # Изолированный голосовой режим (Charoite Voice, см. docs/VOICE.md).
 # Работает отдельным процессом (src/voice.py), строго вне живой записи встречи,
-# только на loopback-моделях (без облака) и в режиме только чтения графа.
+# на loopback-моделях и в режиме только чтения графа (внешний публичный веб-поиск
+# строго opt-in: voice.web_search_enabled: false по умолчанию, см. PRIVACY.md).
 # voice:
 #   enabled: false                  # запуск из терминала без --force. Кнопка «Голос» запускает явно
 #   ollama_url: http://127.0.0.1:11434
@@ -361,4 +362,6 @@ log:
 #   vad_continuation_pause_s: 0.85
 #   backchannel_max_s: 0.75
 #   meeting_poll_s: 0.25
+#   web_search_enabled: false       # true — опциональный защищённый веб-поиск по общим вопросам (HTTPS allowlist + privacy gate; запрещается privacy.no_cloud: true и *_NO_CLOUD=1)
+#   web_search_timeout_s: 4.0       # таймаут HTTPS-запроса (0.5..8.0 с)
 #   # smart_turn_model: models/voice/smart_turn_v3.onnx

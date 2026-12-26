@@ -29,6 +29,8 @@ SRC = pathlib.Path(__file__).resolve().parents[1] / "src"
 DETACHED: tuple[tuple[str, str], ...] = (
     # Task 859: quarantine must keep an unconfirmed child/lease after a cancelled step exits.
     ("cancellable_http.py", "http-quarantine"),
+    # Task 1606: single daemon DNS worker for bounded non-blocking voice web lookup.
+    ("charoite_voice/web_search.py", "voice-web-dns"),
     ("daemon.py", "import-prune"),
     ("daemon.py", "orphan-rebuild-chain"),
     ("daemon.py", "llm-warmup"),

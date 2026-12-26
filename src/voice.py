@@ -23,7 +23,11 @@ import graphs  # noqa: E402
 from charoite_paths import harden_umask, name_data_root_or_exit, resolve_root  # noqa: E402
 from charoite_voice.config import load_voice_config  # noqa: E402
 from charoite_voice.engine import VoiceEngine  # noqa: E402
-from charoite_voice.evidence import ReadOnlyMemoryBridge, extract_vocabulary_terms  # noqa: E402
+from charoite_voice.evidence import (  # noqa: E402
+    ReadOnlyMemoryBridge,
+    extract_short_web_vocabulary_terms,
+    extract_vocabulary_terms,
+)
 from config_loader import load_user_or_example  # noqa: E402
 
 
@@ -53,14 +57,24 @@ def _build_parser() -> argparse.ArgumentParser:
     return ap
 
 
-def _resolve_graph_dir(cfg: dict, override: pathlib.Path | None) -> pathlib.Path | None:
+def _resolve_graph_state(cfg: dict, override: pathlib.Path | None) -> tuple[pathlib.Path | None, bool]:
+    """Return ``(resolved_graph_dir, graph_configured)`` fail-closed for outbound guards."""
     if override is not None:
-        return override.expanduser().resolve()
+        resolved = override.expanduser().resolve()
+        return (resolved if resolved.is_dir() else None), True
+    sufler = cfg.get("sufler") if isinstance(cfg, dict) and isinstance(cfg.get("sufler"), dict) else {}
+    declared = bool(str(sufler.get("graph_dir") or "").strip() or sufler.get("graphs"))
     try:
         primary = graphs.graph_dir(cfg)
-        return primary if primary is not None and primary.is_dir() else None
-    except Exception:  # noqa: BLE001 — degrade honestly when graph is not configured
-        return None
+    except Exception:  # noqa: BLE001 — degrade honestly when graph is unreadable, but mark configured fail-closed
+        return None, True
+    if primary is None:
+        return None, declared
+    return (primary if primary.is_dir() else None), True
+
+
+def _resolve_graph_dir(cfg: dict, override: pathlib.Path | None) -> pathlib.Path | None:
+    return _resolve_graph_state(cfg, override)[0]
 
 
 def _local_transcriber(cfg: dict):
@@ -103,7 +117,7 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-    graph_dir = _resolve_graph_dir(raw_cfg, args.graph)
+    graph_dir, graph_configured = _resolve_graph_state(raw_cfg, args.graph)
     shared_proj_dir = root / "data" / "graph_projection"
     use_shared_proj = (
         not shared_proj_dir.parent.is_symlink()
@@ -118,12 +132,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     bridge = ReadOnlyMemoryBridge(
         graph_dir=graph_dir,
+        graph_configured=graph_configured,
         cache_dir=cache_dir,
         schema=charoite_schema.CHAROITE,
         max_items=vcfg.max_evidence_items,
         min_sync_interval_s=sync_interval_s,
         allow_stale_on_busy=use_shared_proj,
         extra_entity_terms=extract_vocabulary_terms(raw_cfg),
+        web_extra_entity_terms=extract_short_web_vocabulary_terms(raw_cfg),
     )
     engine = VoiceEngine(vcfg, data_root=root, memory_bridge=bridge)
 
