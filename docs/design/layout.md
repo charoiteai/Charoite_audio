@@ -1,6 +1,6 @@
 # Раскладка кода Чароита (генерируется `scripts/layout_map.py`, руками не править)
 
-Источник истины — `docs/design/layout.json`; гейт — `tests/test_import_boundaries.py`. Снимок allowlist: 2026-09-20T17:26Z (момент последнего `--regen`; версия файла — git). Модулей 136.
+Источник истины — `docs/design/layout.json`; гейт — `tests/test_import_boundaries.py`. Снимок allowlist: 2026-09-20T17:26Z (момент последнего `--regen`; версия файла — git). Модулей 137.
 
 ## Слои и направление стрелок
 
@@ -8,7 +8,7 @@
 
 - **base** (зависит от: —; модулей 19): `charoite_graph.address_policy`, `charoite_graph.embed_door`, `charoite_graph.frontmatter`, `charoite_graph.model_seam`, `charoite_graph.net`, `charoite_graph.notices`, `charoite_graph.own_network`, `charoite_graph.redirects`, `charoite_graph.safe_write`, `dossier_telemetry`, `exit_codes`, `feed_contract`, `file_locks`, `jsonl_log`, `media_meta`, `once`, `task_line`, `threads`, `vocabulary`
 - **runtime** (зависит от: base; модулей 8): `charoite_paths`, `config_loader`, `deps`, `foreign_python`, `live_gate`, `machine_power`, `privacy`, `scratch_files`
-- **llm** (зависит от: base, runtime; модулей 7): `cancellable_http`, `decision_gate`, `llm`, `llm_health`, `model_lease`, `model_ledger`, `nli`
+- **llm** (зависит от: base, runtime; модулей 8): `cancellable_http`, `decision_gate`, `external_digest`, `llm`, `llm_health`, `model_lease`, `model_ledger`, `nli`
 - **graph** (зависит от: base; модулей 20): `charoite_graph`, `charoite_graph.cli`, `charoite_graph.dossier`, `charoite_graph.dossier_compaction`, `charoite_graph.graph_names`, `charoite_graph.graph_nodes`, `charoite_graph.graph_projection`, `charoite_graph.graph_schema`, `charoite_graph.graph_search`, `charoite_graph.owner_ledger`, `charoite_graph.owner_profile`, `charoite_graph.patterns`, `charoite_graph.ppr`, `charoite_graph.proactive`, `charoite_graph.proactive_ops`, `charoite_graph.temporal_ledger`, `charoite_graph.text_norm`, `charoite_schema`, `graph_links`, `tier3`
 - **cloud** (зависит от: base, runtime; модулей 6): `cloud`, `night_cloud`, `pii_fake`, `pii_fake_pool`, `pii_mask`, `pii_ner`
 - **audio** (зависит от: base, runtime; модулей 13): `audio`, `channel_labels`, `diarize`, `diarize_live`, `diarize_nemotron`, `frame_drops`, `live_nemotron`, `owner_voice`, `sherpa_config`, `speech_gate`, `stt`, `stt_runtime`, `voice_pitch`
@@ -40,6 +40,7 @@
 - `charoite_schema` → graph: значение схемы хранилища (№422): имена папок и разделов читают модули графа, модуль тянет только stdlib и класс схемы из пакета графа; окружения не знает
 - `decision_gate` → llm: ONNX-гейт «будить ли модель»: NLI zero-shot или обученная голова; читают daemon (тень ⚡) и scripts/gate_bench.py
 - `deps` → runtime: рецепт про интерпретатор и .venv; ничего из репо не импортирует
+- `external_digest` → llm: разбиение длинной речи на фрагменты и сборка документов через клиент модели без доступа к хранилищу
 - `fact_check` → meeting: сверка якорей документа со стенограммой; ничего из репо не импортирует, читают daemon, main, rebuild_transcript
 - `foreign_python` → runtime: дверь «скрипт продукта под чужим интерпретатором» (№473): чистое окружение ребёнка по рецепту пробы готовности и исход значением; долгий ребёнок с протоколом строками — spawn_stream (№478); из репо тянет exit_codes и threads (base), зовут его audio (diarize_nemotron, live_nemotron)
 - `graph_updater` → meeting: до разреза (№322) целиком встречный: встречная и графовая половины в одном файле

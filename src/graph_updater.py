@@ -29,6 +29,8 @@ import llm_health  # noqa: E402
 import privacy  # noqa: E402
 import live_sidecar  # noqa: E402
 import meeting_source  # noqa: E402
+import external_digest  # noqa: E402
+import transcript_origin  # noqa: E402
 import model_ledger  # noqa: E402
 from charoite_graph import safe_write  # noqa: E402
 import llm  # noqa: E402
@@ -231,7 +233,8 @@ def _project_rule(known: list[str], default: str) -> str:
               "(дом, здоровье, личные дела).")
 
 
-def extract(cfg: dict, transcript: str, project_rule: str = "") -> dict | None:
+def extract(cfg: dict, transcript: str, project_rule: str = "", *,
+            strict_chunks: bool = False) -> dict | None:
     """LLM → JSON: сущности, связи, решения, темы.
 
     Разбор целиком — `_extract_all`; здесь единственный выход, через который
@@ -239,10 +242,12 @@ def extract(cfg: dict, transcript: str, project_rule: str = "") -> dict | None:
     а повторы склеиваются только по ключу `graph_decision_merge: true` (№824,
     `_final_decisions`; по умолчанию выключено, n824-out5).
     """
-    return _final_decisions(cfg, _extract_all(cfg, transcript, project_rule))
+    got = _extract_all(cfg, transcript, project_rule, strict_chunks=strict_chunks)
+    return _final_decisions(cfg, got)
 
 
-def _extract_all(cfg: dict, transcript: str, project_rule: str = "") -> dict | None:
+def _extract_all(cfg: dict, transcript: str, project_rule: str = "", *,
+                 strict_chunks: bool = False) -> dict | None:
     """Оба прохода разбора без итоговой склейки решений.
 
     Длинная встреча разбирается по частям. Раньше здесь стоял transcript[:12000],
@@ -284,12 +289,12 @@ def _extract_all(cfg: dict, transcript: str, project_rule: str = "") -> dict | N
             if len(transcript) <= CHUNK_CHARS:
                 if second:
                     _report(1, 1 + len(second))
-                data = _answer(cfg, transcript, project_rule)
+                data = _answer(cfg, transcript, project_rule, **({"strict": True} if strict_chunks else {}))
                 done = 1
             else:
-                first = _split(transcript, CHUNK_CHARS, CHUNK_OVERLAP)
-                data = _extract_long(cfg, transcript, project_rule,
-                                     total=len(first) + len(second) if second else None)
+                first = _split(transcript, CHUNK_CHARS, CHUNK_OVERLAP, short_tail=not strict_chunks)
+                data = _extract_long(cfg, transcript, project_rule, strict=strict_chunks,
+                                     parts=first, total=len(first) + len(second))
                 done = len(first)
     except requests.RequestException as e:
         print(f"граф: модель недоступна ({type(e).__name__}: {e}) — "
@@ -299,7 +304,7 @@ def _extract_all(cfg: dict, transcript: str, project_rule: str = "") -> dict | N
         return data
     try:
         with model_ledger.consumer("graph_updater.second_pass"):
-            return _with_second_pass(cfg, data, second, project_rule, done)
+            return _with_second_pass(cfg, data, second, project_rule, done, strict_chunks)
     except Exception as e:  # noqa: BLE001 — добавка не смеет отнять готовый первый проход
         # Граница добавки целиком: сбой вне цикла кусков (склейка, разбор найденного)
         # оставляет разбор первого (проверка правки по мутантам, Haiku M).
@@ -344,7 +349,7 @@ def _split(transcript: str, size: int, overlap: int, short_tail: bool = True) ->
 
 
 def _with_second_pass(cfg: dict, data: dict, parts: list[str], project_rule: str,
-                      done: int) -> dict:
+                      done: int, strict: bool) -> dict:
     """Дописать в разбор решения второго прохода (№821).
 
     Первый проход авторитетен: люди, сущности, связи, ядра, название и проект —
@@ -388,7 +393,7 @@ def _with_second_pass(cfg: dict, data: dict, parts: list[str], project_rule: str
             break
         _report(n, total)
         try:
-            got = _extract(cfg, part, project_rule, raise_http=True)
+            got = _extract(cfg, part, project_rule, raise_http=True, **({"strict": True} if strict else {}))
         except requests.RequestException as e:
             # Модель не отвечает — следующий кусок ждал бы тот же таймаут
             # (выход n821-out2, Sonnet I2).
@@ -627,12 +632,14 @@ def _yield_to_live() -> None:
 
 
 def _extract_long(cfg: dict, transcript: str, project_rule: str = "",
-                  total: int | None = None) -> dict | None:
+                  total: int | None = None, *, strict: bool = False,
+                  parts: list[str] | None = None) -> dict | None:
     """Разбор по частям со слиянием: длинная встреча целиком, а не её начало.
 
     `total` — частей в статусе на весь разбор, когда за этим проходом идёт
     второй (№821); без него счёт — по частям этого прохода."""
-    parts = _split(transcript, CHUNK_CHARS, CHUNK_OVERLAP)
+    if parts is None:
+        parts = _split(transcript, CHUNK_CHARS, CHUNK_OVERLAP, short_tail=not strict)
     print(f"граф: стенограмма {len(transcript)} знаков — разбираю {len(parts)} частями")
 
     merged: dict = {}
@@ -642,8 +649,11 @@ def _extract_long(cfg: dict, transcript: str, project_rule: str = "",
         _report(n, total or len(parts))
         if n > 1:
             _yield_to_live()
-        got = _answer(cfg, part, project_rule)
+        got = _answer(cfg, part, project_rule, **({"strict": True} if strict else {}))
         if not got:
+            if strict:
+                print(f"граф: часть {n}/{len(parts)} не разобралась — отменяю частичное извлечение")
+                return None
             print(f"граф: часть {n}/{len(parts)} не разобралась — продолжаю")
             continue
         for key, value in got.items():
@@ -740,7 +750,7 @@ def _shaped(got: dict | None) -> dict | None:
 
 
 def _extract(cfg: dict, transcript: str, project_rule: str = "",
-             raise_http: bool = False) -> dict | None:
+             raise_http: bool = False, *, strict: bool = False) -> dict | None:
     # think=false обязателен: у qwen3.6 рассуждение включено по умолчанию
     # и делит бюджет с ответом. На разборе стенограммы модель уходила
     # думать на тысячи знаков — и JSON приходил пустым или обрывался.
@@ -800,7 +810,7 @@ def _extract(cfg: dict, transcript: str, project_rule: str = "",
             system=system,
             model=cfg["llm"]["model"],
             json_format=True, think=False,
-            num_ctx=16384, num_predict=3000,
+            num_ctx=16384, num_predict=3000, **({"strict": True} if strict else {}),
             timeout=LLM_TIMEOUT, revive=True,
             busy_wait=BUSY_WAIT,   # фон: занятую модель ждём, а не роняем разбор
         )
@@ -3808,7 +3818,9 @@ def main():
     # содержание без следа записи в хвосте (строки события канала и итог
     # «запись неполная» — факт о записи, не тема встречи и не факт памяти;
     # Important DS выходного круга по №317)
-    context = meeting_source.content_of(tpath.read_text(encoding="utf-8"))
+    raw_text = tpath.read_text(encoding="utf-8")
+    external_audio = transcript_origin.is_external_audio(tpath, raw_text)
+    context = meeting_source.content_of(raw_text)
     # `speech` — только сказанное: секцию «Ко-мышление» в конце пишет модель
     # по ходу встречи, и цитата, найденная там, получала бы подпись живого
     # человека с его временем (круг-5 по PR #438, GLM Critical 1).
@@ -3828,7 +3840,12 @@ def main():
     # Порог считает СКАЗАННОЕ, без заметок модели: встреча на 250 знаков речи
     # с разделом ко-мышления раньше проходила дальше за счёт заметок, теперь
     # честно считается пустой (круг-6, DS Minor 3).
-    if len(speech) < 300:
+    # A short imported recording can contain real speech. Its H1 alone is not speech.
+    too_short = len(speech) < 300
+    if external_audio:
+        from transcript import speech_of
+        too_short = not speech_of(speech).strip()
+    if too_short:
         # Отдельный код возврата, а не тихий выход: для вызывающего это не
         # ошибка обработки, а факт — в записи нет речи. Разница практическая:
         # ошибку конвейер обязан повторить, а тишину повторять бессмысленно,
@@ -3878,7 +3895,8 @@ def main():
     # post_meeting_hook нужны и без графа — ровно как при молчащей модели
     # ниже. Ранний выход отсюда стоил бы человеку архива и хука (ревью 19.08).
     graph_off = not install_profile.graph_enabled(cfg)
-    data = None if graph_off else extract(cfg, context, _project_rule(known, graph.name))
+    extraction_options = {"strict_chunks": True} if external_audio else {}
+    data = None if graph_off else extract(cfg, context, _project_rule(known, graph.name), **extraction_options)
     if data:
         # переносы строк внутри [[…]] от модели — мёртвые ссылки (tidy_links)
         data = tidy_links_deep(data)
@@ -4173,35 +4191,30 @@ def main():
         # Порядок блоков: речь (окно от КОНЦА РЕЧИ, не файла) → живые тезисы
         # контура отдельным блоком (мысли модели, не речь; DS: 📌 КТ разбору
         # полезны) → минутки → оговорка о записи после всех обрезок (№317)
-        debrief = llm_client.complete(
-            (f"Память прошлых встреч (граф) — ТОЛЬКО для узнавания имён, систем и "
-             f"терминов, НЕ источник задач и рекомендаций:\n{gctx}\n\n" if gctx else "")
-            + f"Стенограмма ЭТОЙ встречи:\n{debrief_excerpt(source.speech, limit=speech_limit)}\n\n"
-            + cothinking_block
-            + minutes_block
-            + llm_client.recording_block(source.recording_note)
-            + "Составь разбор строго по разделам:\n"
-            "# Разбор встречи\n"
-            "## Вопросы встречи и ответы\n(каждый прозвучавший вопрос → ответ, если прозвучал; если нет — «открыт»)\n"
-            "## Задачи\n(список «- **Кто** — что — срок»; только то, что прозвучало на этой встрече)\n"
-            "## Возможные решения открытых вопросов\n(варианты с плюсами/минусами, кратко)\n"
-            "## Рекомендации: что проработать до следующей встречи\n(конкретные шаги по вопросам ЭТОЙ встречи)",
-            system=(
-                # позитивные формулировки вместо «не выдумывай / БЕЗ таблиц»:
-                # локальная модель следует им заметно точнее
-                "Ты аналитик после рабочей встречи. Пиши по-русски, сухо, markdown. "
-                "Опирайся строго на стенограмму этой встречи; память прошлых встреч "
-                "нужна только чтобы правильно называть людей, системы и термины. "
-                "Задачи, решения и рекомендации бери из того, что прозвучало сегодня; "
-                "в разделах решений и рекомендаций помечай свои варианты словом "
-                "«предложение». Оформляй всё списками «- …» с жирным ключом в начале "
-                "пункта: так документ читается в любом plain-тексте."
-            ),
-            model=cfg["llm"]["model"],
-            think=None,  # умолчание модели, как было до рефакторинга
-            num_ctx=8192,  # без него qwen3.6 на 262144 → раздутый KV-кэш
-            timeout=LLM_TIMEOUT, revive=True, busy_wait=BUSY_WAIT,
-        )
+        if not external_audio:
+            debrief = llm_client.complete(
+                (f"Память прошлых встреч (граф) — ТОЛЬКО для узнавания имён, систем и "
+                 f"терминов, НЕ источник задач и рекомендаций:\n{gctx}\n\n" if gctx else "")
+                + f"Стенограмма ЭТОЙ встречи:\n{debrief_excerpt(source.speech, limit=speech_limit)}\n\n"
+                + cothinking_block
+                + minutes_block
+                + llm_client.recording_block(source.recording_note)
+                + DEBRIEF_TASK,
+                system=DEBRIEF_SYSTEM,
+                model=cfg["llm"]["model"],
+                think=None,  # умолчание модели, как было до рефакторинга
+                num_ctx=8192,  # без него qwen3.6 на 262144 → раздутый KV-кэш
+                timeout=LLM_TIMEOUT, revive=True, busy_wait=BUSY_WAIT,
+            )
+        else:
+            debrief = _generate_external_debrief(
+                llm_client,
+                cfg,
+                source=source,
+                gctx=gctx,
+                cothinking_block=cothinking_block,
+                minutes_block=minutes_block,
+            )
         if debrief.strip():
             # шаги после модели — одним входом с ретро-разбором: гейт срока «Задач»
             # (№829) и строка о неполной записи — механически, как у минуток:
@@ -4212,6 +4225,8 @@ def main():
             body = f"<!-- {stamp} · {title or 'встреча'} -->\n{DEBRIEF_NOTE}\n" + debrief
             if not safe_write.write_text(dpath, body, expect=d_before, expect_absent=d_before is None):
                 print(f"разбор: {dpath.name} изменился под рукой — не перезаписываю")
+                if external_audio:
+                    raise RuntimeError("разбор изменился во время обработки")
             else:
                 if not live_sidecar.attest(tpath, "debrief", body, source_sha):
                     print(f"разбор: паспорт не записан — следующий прогон сочтёт {dpath.name} чужим")
@@ -4220,6 +4235,8 @@ def main():
         pass
     except Exception as e:  # noqa: BLE001 — разбор необязателен: отказ в журнал, конвейер идёт дальше
         print(f"разбор не удался: {e}")
+        if external_audio and graph_ok:
+            refinement_errors.append("разбор внешней записи не завершён")
 
     # 4б, 4в) архив встречи, затем копии в vault — канон минуток архива раньше
     # своей копии в «Документации» (№366)
@@ -4680,6 +4697,55 @@ def run_post_hook(cfg: dict, tpath: pathlib.Path, stamp: str) -> None:
         subprocess.run(cmd, shell=True, env=env, timeout=180)
     except Exception as e:  # noqa: BLE001
         print(f"post_meeting_hook: {e}")
+
+
+DEBRIEF_TASK = (
+    "Составь разбор строго по разделам:\n"
+    "# Разбор встречи\n"
+    "## Вопросы встречи и ответы\n(каждый прозвучавший вопрос → ответ, если прозвучал; если нет — «открыт»)\n"
+    "## Задачи\n(список «- **Кто** — что — срок»; только то, что прозвучало на этой встрече)\n"
+    "## Возможные решения открытых вопросов\n(варианты с плюсами/минусами, кратко)\n"
+    "## Рекомендации: что проработать до следующей встречи\n(конкретные шаги по вопросам ЭТОЙ встречи)"
+)
+DEBRIEF_SYSTEM = (
+    "Ты аналитик после рабочей встречи. Пиши по-русски, сухо, markdown. "
+    "Опирайся строго на стенограмму этой встречи; память прошлых встреч "
+    "нужна только чтобы правильно называть людей, системы и термины. "
+    "Задачи, решения и рекомендации бери из того, что прозвучало сегодня; "
+    "в разделах решений и рекомендаций помечай свои варианты словом "
+    "«предложение». Оформляй всё списками «- …» с жирным ключом в начале "
+    "пункта: так документ читается в любом plain-тексте."
+)
+
+
+def _generate_external_debrief(
+    llm_client: LLM,
+    cfg: dict,
+    *,
+    source: meeting_source.MeetingSource,
+    gctx: str,
+    cothinking_block: str,
+    minutes_block: str,
+) -> str:
+    """Generate full-coverage debrief for an external audio recording without dropping its middle."""
+    return external_digest.generate_chunked_artifact(
+        llm_client,
+        cfg,
+        speech=source.speech,
+        system=DEBRIEF_SYSTEM,
+        task=DEBRIEF_TASK,
+        kind="debrief",
+        recording_note=source.recording_note,
+        gctx=gctx,
+        cothinking_block=cothinking_block,
+        minutes_block_text=minutes_block,
+        default_num_ctx=8192,
+        think=False,
+        timeout=LLM_TIMEOUT,
+        revive=True,
+        busy_wait=BUSY_WAIT,
+        before_request=_yield_to_live,
+    )
 
 
 if __name__ == "__main__":

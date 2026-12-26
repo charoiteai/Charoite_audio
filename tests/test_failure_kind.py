@@ -132,18 +132,6 @@ def _p_open_stream(status):
     return provoke
 
 
-def _p_messages_error(tmp_path, monkeypatch, сеть=None):
-    c = llm.LLM(LOCAL)
-    _stream_lines(monkeypatch, c, [b'{"error": "boom"}'])
-    return _raised(lambda: list(c.stream_messages([{"role": "user", "content": "?"}])))
-
-
-def _p_messages_unterminated(tmp_path, monkeypatch, сеть=None):
-    c = llm.LLM(LOCAL)
-    _stream_lines(monkeypatch, c, [b'{"message": {"content": "a"}}'])
-    return _raised(lambda: list(c.stream_messages([{"role": "user", "content": "?"}])))
-
-
 def _p_stream_cloud(tmp_path, monkeypatch, сеть=None):
     c = _cloud(tmp_path, fallback_local=False)
 
@@ -182,10 +170,10 @@ def _p_complete_cloud(tmp_path, monkeypatch, сеть=None):
     return _raised(lambda: c.complete("?"))
 
 
-def _p_checked_body(status, text):
+def _p_checked_body(status, text, *, strict=False):
     def provoke(tmp_path, monkeypatch, сеть=None):
         c = llm.LLM(LOCAL)
-        return _raised(lambda: c._checked_body(_Resp(status, text=text)))
+        return _raised(lambda: c._checked_body(_Resp(status, text=text), strict=strict))
     return provoke
 
 
@@ -251,14 +239,17 @@ CATALOG = [
     ("_json_line", _p_json_not_object, "broken", "неожиданная форма"),
     ("_open_stream", _p_open_stream(404), "http", "отказ"),
     ("_open_stream", _p_open_stream(503), "queue", "отказ"),
-    ("stream_messages", _p_messages_error, "broken", "boom"),
-    ("stream_messages", _p_messages_unterminated, "broken", "стрим оборван"),
     ("_stream_cloud", _p_stream_cloud, "unavailable", "облако недоступно"),
+    ("_sse", _p_sse([b"data: [DONE]"], strict=True), "broken", "without stop"),
     ("_sse", _p_sse([b""] * 5, first_token=30.0), "broken", "шлюз не отдал"),
     ("_sse", _p_sse([b'data: {"error": "boom"}']), "broken", "boom"),
     ("_sse", _p_sse([b"data: [1, 2]"]), "broken", "неожиданная форма"),
+    ("_sse", _p_sse([b'data: {"choices": [{"delta": {"content": "a"}, "finish_reason": "length"}]}', b"data: [DONE]"],
+                    strict=True), "broken", "stream stopped (length)"),
     ("_sse", _p_sse([b'data: {"choices": [{"delta": {"content": "a"}}]}']), "broken", "стрим оборван"),
     ("complete", _p_complete_cloud, "unavailable", "облако недоступно"),
+    ("_checked_body", _p_checked_body(200, '{"done":true,"done_reason":"length"}', strict=True),
+     "broken", "модель не завершила ответ"),
     ("_checked_body", _p_checked_body(500, "сервер упал"), "http", "сервер упал"),
     ("_checked_body", _p_checked_body(429, "лимит"), "queue", "лимит"),
     ("_checked_body", _p_checked_body(200, "[1, 2]"), "broken", "неожиданный ответ модели"),
@@ -297,7 +288,7 @@ def test_каталог_покрывает_каждое_место_отказа(
     per_status = {"_open_stream": 1, "_checked_body": 1, "_iter_local_stream": 8}
     expected_rows = Counter({fn: n + per_status.get(fn, 0) for fn, n in sites.items()})
     assert rows == expected_rows, (dict(sites), dict(rows))
-    assert sum(sites.values()) == 28  # local-feed and grounded_answer share _iter_local_stream; stream uses _iter_ollama_stream
+    assert sum(sites.values()) == 29  # local-feed and grounded_answer share _iter_local_stream; stream uses _iter_ollama_stream
 
 
 def test_явный_вид_только_у_синтетических_отказов():
