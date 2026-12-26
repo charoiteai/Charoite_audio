@@ -73,7 +73,7 @@ import channel_trace  # noqa: E402
 import live_sidecar  # noqa: E402
 import privacy  # noqa: E402
 import transcript_origin  # noqa: E402
-from meeting_processing import MeetingStatusStore, find_meeting_note  # noqa: E402
+from meeting_processing import STALE_PROCESSING, MeetingStatusStore, find_meeting_note  # noqa: E402
 from exit_codes import EXIT_NO_GRAPH, EXIT_NO_SPEECH  # noqa: E402
 
 AUDIO = {".m4a", ".wav", ".mp3", ".aif", ".aiff", ".caf"}
@@ -1112,31 +1112,47 @@ def main() -> None:
     stamp, already = import_stamp(tdir, f"{day}_{hhmm}", src.name,
                                   f"{mt:%S}" if not args.time else "00",
                                   src.stat().st_size)
-    if already is not None:
-        # Код 0, а не sys.exit(строка): выход строкой возвращает 1, скан
-        # считал повтор ОТКАЗОМ и не переносил файл в done/ — тот застревал
-        # в папке импорта навсегда и пересканировался каждые две минуты
-        # (найдено 06.08: три файла с телефона молотились по кругу).
-        # Повтор — это успех: встреча уже в архиве.
+    ext = src.suffix.lower()
+    state = None
+    if already is not None and ext in AUDIO:
+        if not already.is_file() or not already.stat().st_size:
+            sys.exit("стенограмма отсутствует или повреждена, исходная запись сохранена")
+        status = MeetingStatusStore(_root()).read_status(already)
+        state = status.get("state")
+        if state == "processing":
+            try:
+                age = time.time() - float(status.get("updated_at") or 0)
+            except (TypeError, ValueError):
+                sys.exit("не удалось определить время начала обработки записи")
+            if age < STALE_PROCESSING:
+                sys.exit("запись уже обрабатывается, дождитесь завершения")
+
+    if already is not None and (ext not in AUDIO or state in ("ready", "empty")):
+        # Do not register another archive_source on a repeat: pruning the copy
+        # must never remove the original meeting's audio.
         print(f"встреча {already.name} уже импортирована — повтор не нужен")
-        _status("ready", already, _note_for(cfg, already))
-        old_stamp = meeting_stamp.stamp_of(already.stem)
-        # archive_source у повтора не пишем: ретеншн КОПИИ повтора удалял бы
-        # аудио-исходник первой встречи из архива, хотя с ней ничего не случилось
-        # (аудит 13.09, GLM M4); заодно нет глоба от CWD при незаданном graph_dir (GLM M7)
-        note_phone_stop(src, already)    # повтор после обрыва первого прогона — факт не теряется (Minor GLM)
+        if state == "empty":
+            _status("no_speech", already)
+        elif state != "ready":
+            _status("ready", already, _note_for(cfg, already))
+        note_phone_stop(src, already)
         _report(args.result_json, {"kind": "meeting", "source": src.name,
                                    "size": src.stat().st_size, "repeat": True,
-                                   "stamp": old_stamp, "transcript": str(already),
-                                   "archive_source": None})
+                                   "stamp": stamp, "transcript": str(already),
+                                   "archive_source": None,
+                                   **({"no_speech": True} if state == "empty" else {})})
         return
-    if stamp != f"{day}_{hhmm}":
+    if already is None and stamp != f"{day}_{hhmm}":
         print(f"в минуте {day}_{hhmm} уже есть другая встреча — импорт под штампом {stamp}")
     slug = title_slug(args.title)
     tpath = tdir / (f"{stamp}_{slug}.md" if slug else f"{stamp}.md")
 
-    ext = src.suffix.lower()
-    if ext in AUDIO:
+    if already is not None:
+        # A retry must finish the existing transcript, including any manual edits.
+        tpath = already
+        kind = transcript_origin.AUDIO
+        print(f"встреча {already.name} не завершена — повторяю обработку")
+    elif ext in AUDIO:
         kind = transcript_origin.AUDIO
         # транскрибация пишет transcripts/<stamp>.md сама; время отдаём
         # целиком — с секундами и суффиксом у соседки в занятой минуте,
@@ -1196,13 +1212,14 @@ def main() -> None:
     # retro_fill означало бы вторую генерацию (Important DS входного круга); до
     # ветки «пустая запись» — огрызок с причиной обрыва и есть искомый факт
     note_phone_stop(src, tpath)
-    note_origin(src, tpath, kind)
+    if already is None:
+        note_origin(src, tpath, kind)
     # единый хвост: граф → минутки/разбор/тезисы/архив (идемпотентно)
     print("— обновляю граф…")
     _status("processing", tpath, "updating_graph")
     graph_run = subprocess.run(
         [sys.executable, str(CODE / "src" / "graph_updater.py"), str(tpath)])
-    if graph_run.returncode == EXIT_NO_GRAPH:
+    if graph_run.returncode == EXIT_NO_GRAPH and kind != transcript_origin.AUDIO:
         # graph_updater.EXIT_NO_GRAPH: модель не дала разбор — узлов графа нет,
         # архив со стенограммой собран. Хвост (минутки/разбор) всё равно
         # пробуем: retro_fill сам переживёт лежащую модель.
@@ -1214,15 +1231,29 @@ def main() -> None:
         # из-за трёхсекундной пустышки: импорт случайного обрывка стоил
         # минуты полной загрузки машины (найдено 06.08 на тестовом файле).
         print(f"готово: пустая запись {stamp} — стенограмма сохранена, конвейер не нужен")
-        _status("ready", tpath, None)
+        if kind == transcript_origin.AUDIO:
+            _status("no_speech", tpath)
+        else:
+            _status("ready", tpath, None)
         _report(args.result_json, {"kind": "meeting", "source": src.name,
                                    "size": src.stat().st_size, "no_speech": True,
                                    "stamp": stamp, "transcript": str(tpath)})
         return
+    if kind == transcript_origin.AUDIO and graph_run.returncode != 0:
+        if graph_run.returncode == EXIT_NO_GRAPH:
+            msg = "модель не дала разбор — граф не обновлён, повторите обработку"
+        else:
+            msg = f"graph_updater завершился {_exit_word(graph_run.returncode)} — повторите обработку"
+        _status("failed", tpath, msg)
+        sys.exit(msg)
     print("— догенерирую минутки/разбор/тезисы и раскладываю архив…")
     # только своя стенограмма: обход всех 302 звал archive_meeting и переиндексацию
     # архива на каждую (DS I4 по №309); догон чужих пропусков — ручной прогон без аргумента
     tail_run = subprocess.run([sys.executable, str(CODE / "src" / "retro_fill.py"), str(tpath)])
+    if kind == transcript_origin.AUDIO and tail_run.returncode != 0:
+        msg = f"хвост обработки (retro_fill) завершился {_exit_word(tail_run.returncode)} — повторите обработку"
+        _status("failed", tpath, msg)
+        sys.exit(msg)
     # исходник — рядом с материалами встречи (APFS-клон: без лишнего места)
     # без графа в конфиге — не Path("") (это «.», глоб от CWD демона; DS r2 M1 / GLM r2 M5 по #559)
     graph = graphs.graph_dir(cfg)
