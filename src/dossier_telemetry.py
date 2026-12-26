@@ -317,6 +317,14 @@ def begin_attempt():
         topic.detail = None
 
 
+def clear_recovered_failure():
+    """Clear a transient topic failure before a recovery split; keeps stage and run outcomes."""
+    if topic := _topic.get():
+        topic.reason = Reason.UNKNOWN
+        topic.request_failure = None
+        topic.detail = None
+
+
 @contextmanager
 def stage(value: Stage):
     if not isinstance(value, Stage):

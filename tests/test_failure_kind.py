@@ -415,6 +415,7 @@ REPO = SRC.parent
 READERS = {
     ("src/debrief_refinement.py", "local_request"): "статус: лимиты входа/выхода и прочий отказ заменяются закрытыми причинами",
     ("src/dossier_incremental.py", "local_complete"): "статус: закрытая метрика HTTP200 stream_error и HTTP-отказа; текст/тело не читаются",
+    ("src/dossier_incremental.py", "_audit_claims_batch_chunk"): "статус и detail: HTTP 200 stream stopped (length) делит батч аудита пополам; прочий отказ пробрасывается",
     ("src/graph_updater.py", "_extract"): "вид: очередь и недоступность — «повтор подберёт встречу»",
     ("src/graph_updater.py", "_with_second_pass"): "вид: занято/недоступно обрывает второй проход (№821), прочее — пропуск куска",
     ("src/llm.py", "_stream_cloud"): "статус: 4xx шлюза запасом не лечится — решение самой двери",

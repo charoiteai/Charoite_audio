@@ -1383,8 +1383,10 @@ def incremental_input(model: str, num_ctx: int | list | None = None) -> str:
         MAIN_JUDGE_SYSTEM, SEMANTIC_CHECK_ANCHOR_NOTE,
         SEMANTIC_CHECK_INSTRUCTION_PREFIX, SEMANTIC_CHECK_INSTRUCTION_SUFFIX,
         SUPPORT_AUDIT_SYSTEM, TOPIC_AUDIT_SYSTEM,
-        "per-source-batch-v1", SUPPORT_BATCH_AUDIT_SYSTEM, TOPIC_BATCH_AUDIT_SYSTEM,
+        "per-source-batch-v2", SUPPORT_BATCH_AUDIT_SYSTEM, TOPIC_BATCH_AUDIT_SYSTEM,
         MAX_AUDIT_BATCH_CLAIMS,
+        sorted(BATCH_SUPPORT_NO_THINK_MODELS),
+        BATCH_SUPPORT_PREDICT_PER_CLAIM, BATCH_SUPPORT_PREDICT,
         _JUDGE_JSON_OVERFLOW_HINT, _PATCH_QUOTE_MISSING_HINT,
         sorted((k.value, v) for k, v in _APPEND_FEEDBACK_HINTS.items()),
         ADMISSION_CHARS_PER_TOKEN, MIN_AUTO_CONTEXT, MID_AUTO_CONTEXT,
@@ -1514,78 +1516,114 @@ def _audit_batch_prompt(theme: str, loaded: dossier.DossierLoad, claims: list[di
     }, ensure_ascii=False)
 
 
-# Singletons use audit_claim. All larger batches reserve two claim windows, capped at the large judge limit.
+# Singletons use audit_claim. Unmeasured models keep think=True with two claim windows capped at the large judge limit.
 BATCH_SUPPORT_PREDICT = min(2 * AUDIT_PREDICT, MAIN_JUDGE_LARGE_PREDICT)
 MAX_AUDIT_BATCH_CLAIMS = 8
+# Models verified on the synthetic claim-audit battery to hold 0 false accepts in batch support with think=False.
+BATCH_SUPPORT_NO_THINK_MODELS = frozenset({"qwen4:35b-a3b"})
+BATCH_SUPPORT_PREDICT_PER_CLAIM = 400
+
+
+def _batch_support_profile(c: dict, count: int) -> tuple[bool, int]:
+    raw_model = (c.get("llm") or {}).get("model") if isinstance(c, dict) else None
+    model_name = raw_model.strip().casefold() if isinstance(raw_model, str) else ""
+    if model_name.endswith(":local"):
+        model_name = model_name[:-6]
+    if model_name in BATCH_SUPPORT_NO_THINK_MODELS:
+        return False, min(BATCH_SUPPORT_PREDICT_PER_CLAIM * count, AUDIT_PREDICT)
+    return True, BATCH_SUPPORT_PREDICT
 
 
 def _audit_batch_config(c: dict, prompt: str) -> dict:
     longest_system = max(len(SUPPORT_BATCH_AUDIT_SYSTEM), len(TOPIC_BATCH_AUDIT_SYSTEM))
-    return _stage_config(c, longest_system, prompt, BATCH_SUPPORT_PREDICT, strict_cap=True)
+    support_think, _ = _batch_support_profile(c, MAX_AUDIT_BATCH_CLAIMS)
+    # Reserve at least AUDIT_PREDICT so split-on-length into singleton audit_claim never reloads or hits CONTEXT_BUDGET.
+    reserve = BATCH_SUPPORT_PREDICT if support_think else AUDIT_PREDICT
+    return _stage_config(c, longest_system, prompt, reserve, strict_cap=True)
 
 
 def _audit_claims_batch_chunk(theme: str, loaded: dossier.DossierLoad, claims: list[dict], c: dict, *,
                               quote_context: str, prompt: str | None = None) -> None:
     if not isinstance(quote_context, str) or not quote_context.strip():
         raise Refused("complete source context is required for claim audits")
+    from llm import LLMHTTPError  # noqa: PLC0415
+
     chunk_prompt = prompt if prompt is not None else _audit_batch_prompt(theme, loaded, claims, quote_context)
     audit_config = _audit_batch_config(c, chunk_prompt)
+    support_think, support_predict = _batch_support_profile(c, len(claims))
     topic_predict = min(350 * len(claims), AUDIT_PREDICT)
     for field, system, think, num_predict, st, fail_detail in (
-            ("supported", SUPPORT_BATCH_AUDIT_SYSTEM, True, BATCH_SUPPORT_PREDICT,
+            ("supported", SUPPORT_BATCH_AUDIT_SYSTEM, support_think, support_predict,
              telemetry.Stage.AUDIT_SUPPORT, telemetry.Detail.AUDIT_SUPPORT_REJECTED),
             ("relevant", TOPIC_BATCH_AUDIT_SYSTEM, False, topic_predict,
              telemetry.Stage.AUDIT_TOPIC, telemetry.Detail.AUDIT_TOPIC_REJECTED)):
         schema = _audit_batch_schema(field, len(claims))
+        split_on_length = False
         with telemetry.stage(st):
-            verdict = _json(
-                local_complete(chunk_prompt, audit_config, system=system, num_predict=num_predict,
-                               think=think, output_schema=schema),
-                {"items"},
-                fenced=True,
-            )
-            items = verdict.get("items")
-            if not isinstance(items, list) or len(items) != len(claims):
-                telemetry.detail(fail_detail)
-                raise Refused(
-                    f"independent batch claim audit returned incomplete verdicts ({field})",
-                    detail=fail_detail,
-                    rejected_claims=tuple(cl["text"] for cl in claims),
-                )
-            seen_idx: set[int] = set()
-            rejected_texts: list[str] = []
-            rejected_notes: list[tuple[str, str]] = []
-            first_note = ""
-            for item in items:
-                if (not isinstance(item, dict)
-                        or set(item) != {"idx", "verdict", field, "reason"}
-                        or type(item["idx"]) is not int
-                        or not (0 <= item["idx"] < len(claims))
-                        or item["idx"] in seen_idx):
+            try:
+                raw = local_complete(chunk_prompt, audit_config, system=system, num_predict=num_predict,
+                                     think=think, output_schema=schema)
+            except LLMHTTPError as exc:
+                if len(claims) > 1 and exc.status == 200 and exc.detail == "stream stopped (length)":
+                    telemetry.clear_recovered_failure()
+                    split_on_length = True
+                else:
+                    raise
+            if not split_on_length:
+                verdict = _json(raw, {"items"}, fenced=True)
+                items = verdict.get("items")
+                if not isinstance(items, list) or len(items) != len(claims):
                     telemetry.detail(fail_detail)
                     raise Refused(
-                        f"independent batch claim audit returned malformed item ({field})",
+                        f"independent batch claim audit returned incomplete verdicts ({field})",
                         detail=fail_detail,
                         rejected_claims=tuple(cl["text"] for cl in claims),
                     )
-                seen_idx.add(item["idx"])
-                cl_text = claims[item["idx"]]["text"]
-                reason = item["reason"] if isinstance(item["reason"], str) else ""
-                if item["verdict"] != "accept" or item[field] is not True or not reason.strip():
-                    rejected_texts.append(cl_text)
-                    if reason.strip():
-                        rejected_notes.append((cl_text, reason))
-                        if not first_note:
-                            first_note = reason
-            if rejected_texts:
-                telemetry.detail(fail_detail)
-                raise Refused(
-                    f"independent claim audit was not accepted ({field})",
-                    detail=fail_detail,
-                    rejected_claims=tuple(rejected_texts),
-                    validator_note=first_note,
-                    rejected_claim_notes=tuple(rejected_notes),
-                )
+                seen_idx: set[int] = set()
+                rejected_texts: list[str] = []
+                rejected_notes: list[tuple[str, str]] = []
+                first_note = ""
+                for item in items:
+                    if (not isinstance(item, dict)
+                            or set(item) != {"idx", "verdict", field, "reason"}
+                            or type(item["idx"]) is not int
+                            or not (0 <= item["idx"] < len(claims))
+                            or item["idx"] in seen_idx):
+                        telemetry.detail(fail_detail)
+                        raise Refused(
+                            f"independent batch claim audit returned malformed item ({field})",
+                            detail=fail_detail,
+                            rejected_claims=tuple(cl["text"] for cl in claims),
+                        )
+                    seen_idx.add(item["idx"])
+                    cl_text = claims[item["idx"]]["text"]
+                    reason = item["reason"] if isinstance(item["reason"], str) else ""
+                    if item["verdict"] != "accept" or item[field] is not True or not reason.strip():
+                        rejected_texts.append(cl_text)
+                        if reason.strip():
+                            rejected_notes.append((cl_text, reason))
+                            if not first_note:
+                                first_note = reason
+                if rejected_texts:
+                    telemetry.detail(fail_detail)
+                    raise Refused(
+                        f"independent claim audit was not accepted ({field})",
+                        detail=fail_detail,
+                        rejected_claims=tuple(rejected_texts),
+                        validator_note=first_note,
+                        rejected_claim_notes=tuple(rejected_notes),
+                    )
+        if split_on_length:
+            # A truncated batch splits recursively down to singleton audit_claim without relaxing strictness.
+            # On rare topic-stage truncation both halves re-verify support+topic cleanly to keep the critical path small.
+            mid = len(claims) // 2
+            for half in (claims[:mid], claims[mid:]):
+                if len(half) == 1:
+                    audit_claim(theme, loaded, half[0], audit_config, quote_context=quote_context)
+                else:
+                    _audit_claims_batch_chunk(theme, loaded, half, audit_config,
+                                              quote_context=quote_context, prompt=None)
+            return
 
 
 def audit_claims_batch(theme: str, loaded: dossier.DossierLoad, claims: list[dict], c: dict, *,

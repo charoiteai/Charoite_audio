@@ -104,7 +104,7 @@ def test_audit_claims_batch_uses_two_calls_for_multiple_claims(monkeypatch):
         assert cfg["llm"]["num_ctx"] >= num_predict
         assert "Решили X" in prompt
         calls.append((think, num_predict))
-        field = "supported" if think else "relevant"
+        field = "supported" if system == inc.SUPPORT_BATCH_AUDIT_SYSTEM else "relevant"
         schema = output_schema["properties"]["items"]
         assert schema["minItems"] == schema["maxItems"] == len(claims)
         item_schema = schema["items"]
@@ -117,7 +117,7 @@ def test_audit_claims_batch_uses_two_calls_for_multiple_claims(monkeypatch):
     monkeypatch.setattr(inc, "local_complete", fake_complete)
     inc.audit_claims_batch("Альфа", loaded, claims, LOCAL_CFG, quote_context="Решили X\nРешили Y\nРешили Z")
 
-    assert calls == [(True, 6144), (False, 1050)]
+    assert calls == [(False, 1200), (False, 1050)]
 
 
 def test_audit_claims_batch_rejects_any_failed_or_missing_claim(monkeypatch):
@@ -226,9 +226,10 @@ def test_audit_claims_batch_chunks_above_cap(monkeypatch):
     def fake_complete(prompt, cfg, *, system, think=False, **kw):
         payload = json.loads(prompt)
         n = len(payload["claims"])
-        if think:
+        is_support = system == inc.SUPPORT_BATCH_AUDIT_SYSTEM
+        if is_support:
             batch_sizes.append(n)
-        field = "supported" if think else "relevant"
+        field = "supported" if is_support else "relevant"
         return json.dumps({"items": [{"idx": i, "verdict": "accept", field: True, "reason": "ok"} for i in range(n)]})
 
     monkeypatch.setattr(inc, "local_complete", fake_complete)
@@ -321,10 +322,11 @@ def test_batch_refuses_incomplete_or_ambiguous_evidence(monkeypatch, bad):
 def test_batch_maps_rejections_by_index_and_keeps_the_first_reason(monkeypatch):
     claims = [{"text": s, "quote": s, "source": "m"} for s in ("first", "second")]
 
-    def judge(prompt, cfg, *, think, **kwargs):
-        field = "supported" if think else "relevant"
+    def judge(prompt, cfg, *, system, think, **kwargs):
+        is_support = system == inc.SUPPORT_BATCH_AUDIT_SYSTEM
+        field = "supported" if is_support else "relevant"
         return json.dumps({"items": [
-            {"idx": idx, "verdict": "accept", field: think, "reason": note}
+            {"idx": idx, "verdict": "accept", field: is_support, "reason": note}
             for idx, note in [(1, "unrelated"), (0, "off topic")]
         ]})
 
@@ -407,3 +409,244 @@ def test_batch_rejects_configured_window_above_cap_before_inference(monkeypatch)
     config = {"llm": {**LOCAL_CFG["llm"], "num_ctx": inc.MAX_AUDIT_CONTEXT + 1}}
     with pytest.raises(inc.Refused, match="maximum context budget"):
         inc.audit_claims_batch("Topic", _old_dossier(), claims, config, quote_context="one two")
+
+
+@pytest.mark.parametrize("model_name", ["qwen4:35b-a3b", "qwen4:35b-a3b:local", "  QWEN4:35B-A3B:local  "])
+def test_batch_support_disables_thinking_for_measured_qwen4_and_scales_predict(monkeypatch, model_name):
+    cfg = {"llm": {**LOCAL_CFG["llm"], "model": model_name}}
+    loaded = _old_dossier()
+    for n, exp_support, exp_topic in [(2, 800, 700), (3, 1200, 1050), (8, 3200, 2800)]:
+        claims = [{"text": f"- Факт {i} [[m1]].", "quote": f"Факт {i}", "source": "m1"} for i in range(n)]
+        seen: list[tuple[str, bool, int]] = []
+
+        def fake_complete(prompt, call_cfg, *, system, num_predict=1800, think=False, output_schema=None, **kw):
+            seen.append((system, think, num_predict))
+            field = "supported" if system == inc.SUPPORT_BATCH_AUDIT_SYSTEM else "relevant"
+            assert output_schema["properties"]["items"]["minItems"] == n
+            assert output_schema["properties"]["items"]["maxItems"] == n
+            return json.dumps({"items": [{"idx": i, "verdict": "accept", field: True, "reason": "ok"} for i in range(n)]})
+
+        monkeypatch.setattr(inc, "local_complete", fake_complete)
+        inc.audit_claims_batch("Альфа", loaded, claims, cfg, quote_context="\n".join(f"Факт {i}" for i in range(n)))
+        assert seen == [
+            (inc.SUPPORT_BATCH_AUDIT_SYSTEM, False, exp_support),
+            (inc.TOPIC_BATCH_AUDIT_SYSTEM, False, exp_topic),
+        ]
+
+
+def test_batch_support_profile_conservatively_keeps_think_for_unmeasured_models():
+    assert inc.BATCH_SUPPORT_PREDICT == 6144
+    assert inc.BATCH_SUPPORT_PREDICT_PER_CLAIM == 400
+    assert inc._batch_support_profile({"llm": {"model": "qwen3.6:35b-mlx"}}, 8) == (True, 6144)
+    assert inc._batch_support_profile({"llm": {"model": "qwen4:35b-a3b"}}, 8) == (False, 3200)
+    assert inc._batch_support_profile({"llm": {"model": "qwen4:35b-a3b"}}, 20) == (False, 4096)
+    assert inc._batch_support_profile({"llm": {}}, 4) == (True, 6144)
+    assert inc._batch_support_profile({}, 4) == (True, 6144)
+    assert inc._batch_support_profile(None, 4) == (True, 6144)
+
+
+def test_audit_batch_config_reserves_audit_predict_for_qwen4_and_batch_predict_for_unmeasured():
+    longest = max(len(inc.SUPPORT_BATCH_AUDIT_SYSTEM), len(inc.TOPIC_BATCH_AUDIT_SYSTEM))
+    q4_cfg = {"llm": {"engine": "ollama", "url": "http://127.0.0.1:11434", "model": "qwen4:35b-a3b", "num_ctx": 8192}}
+    q36_cfg = {"llm": {"engine": "ollama", "url": "http://127.0.0.1:11434", "model": "qwen3.6:35b-mlx", "num_ctx": 8192}}
+    # Boundary at MIN_AUTO_CONTEXT=8192 for AUDIT_PREDICT=4096: fits for qwen4 (reserve 4096), escalates for qwen3.6 (reserve 6144).
+    q4_max_prompt = "x" * ((inc.MIN_AUTO_CONTEXT - inc.AUDIT_PREDICT - inc.CONTEXT_RESERVE) * inc.ADMISSION_CHARS_PER_TOKEN - longest)
+    assert inc._audit_batch_config(q4_cfg, q4_max_prompt)["llm"]["num_ctx"] == inc.MIN_AUTO_CONTEXT
+    assert inc._audit_batch_config(q4_cfg, q4_max_prompt + "x")["llm"]["num_ctx"] == inc.MID_AUTO_CONTEXT
+    assert inc._audit_batch_config(q36_cfg, q4_max_prompt)["llm"]["num_ctx"] == inc.MID_AUTO_CONTEXT
+    # Exact MAX_AUDIT_CONTEXT boundary for qwen4 still leaves full AUDIT_PREDICT room for singleton fallback.
+    max_prompt = "x" * ((inc.MAX_AUDIT_CONTEXT - inc.AUDIT_PREDICT - inc.CONTEXT_RESERVE) * inc.ADMISSION_CHARS_PER_TOKEN - longest)
+    assert inc._audit_batch_config(q4_cfg, max_prompt)["llm"]["num_ctx"] == inc.MAX_AUDIT_CONTEXT
+    with pytest.raises(inc.Refused, match="maximum context budget"):
+        inc._audit_batch_config(q4_cfg, max_prompt + "x")
+
+
+@pytest.mark.parametrize("n,expected_halves", [
+    (2, [["c0"], ["c1"]]),
+    (3, [["c0"], ["c1", "c2"]]),
+    (4, [["c0", "c1"], ["c2", "c3"]]),
+])
+def test_batch_splits_on_http_200_stream_length_and_skips_full_topic_stage(monkeypatch, n, expected_halves):
+    import llm
+
+    loaded = _old_dossier()
+    claims = [{"text": f"c{i}", "quote": f"c{i}", "source": "m1"} for i in range(n)]
+    cfg = {"llm": {**LOCAL_CFG["llm"], "model": "qwen4:35b-a3b", "num_ctx": 16384}}
+    calls: list[tuple[str, list[str], int]] = []
+    truncated_once = False
+
+    def fake_complete(prompt, call_cfg, *, system, output_schema=None, **kw):
+        nonlocal truncated_once
+        payload = json.loads(prompt)
+        if "claims" in payload:
+            texts = [c["candidate_text"] for c in payload["claims"]]
+            calls.append((system, texts, call_cfg["llm"]["num_ctx"]))
+            assert [c["idx"] for c in payload["claims"]] == list(range(len(texts)))
+            assert output_schema["properties"]["items"]["minItems"] == len(texts)
+            assert output_schema["properties"]["items"]["maxItems"] == len(texts)
+            if not truncated_once:
+                truncated_once = True
+                raise llm.LLMHTTPError(200, "stream stopped (length)")
+            field = "supported" if system == inc.SUPPORT_BATCH_AUDIT_SYSTEM else "relevant"
+            return json.dumps({"items": [{"idx": i, "verdict": "accept", field: True, "reason": "ok"} for i in range(len(texts))]})
+        calls.append((system, [payload["candidate_text"]], call_cfg["llm"]["num_ctx"]))
+        field = "supported" if system == inc.SUPPORT_AUDIT_SYSTEM else "relevant"
+        return json.dumps({"verdict": "accept", field: True, "reason": "ok"})
+
+    monkeypatch.setattr(inc, "local_complete", fake_complete)
+    inc.audit_claims_batch("Альфа", loaded, claims, cfg, quote_context=" ".join(f"c{i}" for i in range(n)))
+
+    # First call was the full batch support that hit length; no full-batch topic call may follow it.
+    assert calls[0] == (inc.SUPPORT_BATCH_AUDIT_SYSTEM, [f"c{i}" for i in range(n)], 16384)
+    assert not any(sys == inc.TOPIC_BATCH_AUDIT_SYSTEM and len(ts) == n for sys, ts, _ in calls)
+    # Each split half completed both support and topic with pinned num_ctx=16384.
+    expected_tail: list[tuple[str, list[str], int]] = []
+    for half in expected_halves:
+        if len(half) == 1:
+            expected_tail.append((inc.SUPPORT_AUDIT_SYSTEM, half, 16384))
+            expected_tail.append((inc.TOPIC_AUDIT_SYSTEM, half, 16384))
+        else:
+            expected_tail.append((inc.SUPPORT_BATCH_AUDIT_SYSTEM, half, 16384))
+            expected_tail.append((inc.TOPIC_BATCH_AUDIT_SYSTEM, half, 16384))
+    assert calls[1:] == expected_tail
+
+
+def test_batch_chunk_singleton_length_error_propagates_without_infinite_recursion(monkeypatch):
+    import llm
+
+    claims = [{"text": "only", "quote": "only", "source": "m1"}]
+    count = 0
+
+    def fail_length(*args, **kwargs):
+        nonlocal count
+        count += 1
+        raise llm.LLMHTTPError(200, "stream stopped (length)")
+
+    monkeypatch.setattr(inc, "local_complete", fail_length)
+    with pytest.raises(llm.LLMHTTPError, match="stream stopped"):
+        inc._audit_claims_batch_chunk("Альфа", _old_dossier(), claims, LOCAL_CFG, quote_context="only")
+    assert count == 1
+
+
+@pytest.mark.parametrize("exc_factory", [
+    lambda llm: llm.LLMHTTPError(500, "stream stopped (length)"),
+    lambda llm: llm.LLMHTTPError(200, "stream stopped (unload)"),
+    lambda llm: llm.LLMHTTPError(200, "стрим оборван без завершения"),
+    lambda _llm: inc.BudgetExhausted("бюджет вышел"),
+    lambda _llm: inc.Refused("bad", detail=telemetry.Detail.AUDIT_SUPPORT_REJECTED),
+])
+def test_batch_does_not_split_on_non_length_errors(monkeypatch, exc_factory):
+    import llm
+
+    claims = [{"text": "c0", "quote": "c0", "source": "m1"}, {"text": "c1", "quote": "c1", "source": "m1"}]
+    exc = exc_factory(llm)
+    calls = 0
+
+    def fail(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        raise exc
+
+    monkeypatch.setattr(inc, "local_complete", fail)
+    with pytest.raises(type(exc)):
+        inc.audit_claims_batch("Альфа", _old_dossier(), claims, LOCAL_CFG, quote_context="c0 c1")
+    assert calls == 1
+
+
+def test_split_on_length_clears_transient_stream_error_from_topic_telemetry(monkeypatch):
+    import llm
+
+    loaded = _old_dossier()
+    claims = [{"text": "c0", "quote": "c0", "source": "m1"}, {"text": "c1", "quote": "c1", "source": "m1"}]
+    cfg = {"llm": {**LOCAL_CFG["llm"], "model": "qwen4:35b-a3b"}}
+    step = 0
+
+    class FakeAdapter:
+        cloud_ready = False
+        engine = "ollama"
+        base = LOCAL_CFG["llm"]["url"]
+        _fell_back_local = False
+
+        def require_local_ollama_model(self, model):
+            return model + ":local"
+
+        def stream(self, prompt, *, system, **kwargs):
+            nonlocal step
+            step += 1
+            if step == 1:
+                raise llm.LLMHTTPError(200, "stream stopped (length)")
+            if system == inc.SUPPORT_AUDIT_SYSTEM:
+                payload = json.loads(prompt)
+                if payload["candidate_text"] == "c1":
+                    yield json.dumps({"verdict": "reject", "supported": False, "reason": "not supported"})
+                    return
+                yield json.dumps({"verdict": "accept", "supported": True, "reason": "ok"})
+                return
+            yield json.dumps({"verdict": "accept", "relevant": True, "reason": "ok"})
+
+    monkeypatch.setattr(llm, "LLM", lambda _cfg: FakeAdapter())
+    collector = telemetry.Collector()
+    with collector.activate(), collector.topic():
+        with telemetry.stage(telemetry.Stage.SEMANTIC):
+            with pytest.raises(inc.Refused) as exc_info:
+                inc.audit_claims_batch("Альфа", loaded, claims, cfg, quote_context="c0 c1")
+            assert exc_info.value.detail == telemetry.Detail.AUDIT_SUPPORT_REJECTED
+            telemetry.request_refusal(telemetry.Reason.VALIDATION)
+        collector.complete_topic(attempted=True, committed=0, refused=1)
+    snap = collector.snapshot()
+    # Physical stream_error is preserved in request_outcomes, while topic verdict reflects the real validation refusal.
+    assert snap["request_outcomes"]["stream"]["stream_error"] == 1
+    assert snap["final_reasons"] == {"validation_refused": 1}
+    assert snap["stage_refusals"] == {"audit_support": {"audit_support_rejected": 1}}
+
+
+def test_split_on_length_restores_outer_stage_when_both_halves_succeed(monkeypatch):
+    import llm
+
+    loaded = _old_dossier()
+    claims = [{"text": "c0", "quote": "c0", "source": "m1"}, {"text": "c1", "quote": "c1", "source": "m1"}]
+    cfg = {"llm": {**LOCAL_CFG["llm"], "model": "qwen4:35b-a3b"}}
+    first = True
+
+    class FakeAdapter:
+        cloud_ready = False
+        engine = "ollama"
+        base = LOCAL_CFG["llm"]["url"]
+        _fell_back_local = False
+
+        def require_local_ollama_model(self, model):
+            return model + ":local"
+
+        def stream(self, prompt, *, system, **kwargs):
+            nonlocal first
+            if first:
+                first = False
+                raise llm.LLMHTTPError(200, "stream stopped (length)")
+            field = "supported" if system == inc.SUPPORT_AUDIT_SYSTEM else "relevant"
+            yield json.dumps({"verdict": "accept", field: True, "reason": "ok"})
+
+    monkeypatch.setattr(llm, "LLM", lambda _cfg: FakeAdapter())
+    collector = telemetry.Collector()
+    with collector.activate(), collector.topic():
+        with telemetry.stage(telemetry.Stage.SEMANTIC):
+            inc.audit_claims_batch("Альфа", loaded, claims, cfg, quote_context="c0 c1")
+            # Simulate a subsequent semantic failure after successful split recovery.
+            telemetry.detail(telemetry.Detail.RENDER_INVALID)
+            telemetry.request_refusal(telemetry.Reason.VALIDATION)
+        collector.complete_topic(attempted=True, committed=0, refused=1)
+    snap = collector.snapshot()
+    assert snap["request_outcomes"]["stream"]["stream_error"] == 1
+    assert snap["final_reasons"] == {"validation_refused": 1}
+    assert snap["stage_refusals"] == {"semantic_check": {"render_invalid": 1}}
+
+
+def test_incremental_input_tracks_batch_support_constants(monkeypatch):
+    base = inc.incremental_input("qwen4:35b-a3b", 16384)
+    monkeypatch.setattr(inc, "BATCH_SUPPORT_PREDICT_PER_CLAIM", inc.BATCH_SUPPORT_PREDICT_PER_CLAIM + 1)
+    assert inc.incremental_input("qwen4:35b-a3b", 16384) != base
+    monkeypatch.undo()
+    monkeypatch.setattr(inc, "BATCH_SUPPORT_NO_THINK_MODELS", frozenset())
+    assert inc.incremental_input("qwen4:35b-a3b", 16384) != base
+    monkeypatch.undo()
+    monkeypatch.setattr(inc, "BATCH_SUPPORT_PREDICT", inc.BATCH_SUPPORT_PREDICT + 1)
+    assert inc.incremental_input("qwen4:35b-a3b", 16384) != base
