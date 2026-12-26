@@ -538,6 +538,25 @@ class DuplexStateMachine:
             self._duck_started_ts = None
             return Transition(prev, VoiceState.INTERRUPTED, self._epoch, action=BargeInAction.INTERRUPT, reason="hard_interrupt")
 
+    def resume_ducking(self) -> Transition:
+        """Resume full-volume speaking when a short acoustic backchannel ends in silence.
+
+        Only transitions ``DUCKING -> SPEAKING`` and can never escalate into ``INTERRUPT``.
+        """
+        with self._lock:
+            prev = self._state
+            if prev is not VoiceState.DUCKING:
+                return Transition(prev, prev, self._epoch, reason="not_ducking")
+            self._state = VoiceState.SPEAKING
+            self._duck_started_ts = None
+            return Transition(
+                prev,
+                VoiceState.SPEAKING,
+                self._epoch,
+                action=BargeInAction.BACKCHANNEL,
+                reason="backchannel_resume",
+            )
+
     def force_interrupt(self, reason: str = "manual_interrupt") -> Transition:
         with self._lock:
             prev = self._state

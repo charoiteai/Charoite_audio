@@ -245,6 +245,7 @@ final class VoicePCMBuffer: @unchecked Sendable {
     private var fallbackSampleRemainder: Double = 0
     private var selectedChannel: Int?
     private var endpoint: VoiceSpeechEndpoint?
+    private var bargeInDetector: VoiceBargeInDetector?
     private var endpointCursor = 0
     private var limitFired = false
     private var onLimitReached: (@Sendable () -> Void)?
@@ -252,24 +253,29 @@ final class VoicePCMBuffer: @unchecked Sendable {
     private var onIdleTimeout: (@Sendable () -> Void)?
     private var onSpeechDetected: (@Sendable (Bool) -> Void)?
     private var onLevel: (@Sendable (Double) -> Void)?
+    private var onBargeInEvent: (@Sendable (VoiceBargeInDetector.Event) -> Void)?
     private var lastLevelReportUptime: TimeInterval = 0
 
     init(
         maxSamples: Int = VoicePCMBuffer.maxSamples,
         endpointConfig: VoiceSpeechEndpoint.Config? = nil,
+        bargeInConfig: VoiceBargeInDetector.Config? = nil,
         onLimitReached: (@Sendable () -> Void)? = nil,
         onAutoCommit: (@Sendable (Int) -> Void)? = nil,
         onIdleTimeout: (@Sendable () -> Void)? = nil,
         onSpeechDetected: (@Sendable (Bool) -> Void)? = nil,
-        onLevel: (@Sendable (Double) -> Void)? = nil
+        onLevel: (@Sendable (Double) -> Void)? = nil,
+        onBargeInEvent: (@Sendable (VoiceBargeInDetector.Event) -> Void)? = nil
     ) {
         self.maxSamplesLimit = max(1, maxSamples)
         self.endpoint = endpointConfig.map { VoiceSpeechEndpoint(config: $0) }
+        self.bargeInDetector = bargeInConfig.map { VoiceBargeInDetector(config: $0) }
         self.onLimitReached = onLimitReached
         self.onAutoCommit = onAutoCommit
         self.onIdleTimeout = onIdleTimeout
         self.onSpeechDetected = onSpeechDetected
         self.onLevel = onLevel
+        self.onBargeInEvent = onBargeInEvent
     }
 
     /// Converts an `AVAudioPCMBuffer` to mono 16 kHz s16le in memory and updates VAD/level callbacks.
@@ -283,6 +289,7 @@ final class VoicePCMBuffer: @unchecked Sendable {
         var notifyIdle: (@Sendable () -> Void)?
         var notifySpeech: ((@Sendable (Bool) -> Void), Bool)?
         var notifyLevel: ((@Sendable (Double) -> Void), Double)?
+        var notifyBargeIn: ((@Sendable (VoiceBargeInDetector.Event) -> Void), VoiceBargeInDetector.Event)?
 
         lock.lock()
         if sampleCount < maxSamplesLimit {
@@ -301,7 +308,16 @@ final class VoicePCMBuffer: @unchecked Sendable {
                     }
                 }
 
-                if converted, added > 0, var ep = endpoint {
+                if converted, added > 0, var bi = bargeInDetector {
+                    let event = bi.ingestInt16Stream(storage: &storage, sampleCount: &sampleCount, cursor: &endpointCursor)
+                    bargeInDetector = bi
+                    if event != .none, let cb = onBargeInEvent {
+                        notifyBargeIn = (cb, event)
+                        if case .interrupt = event {
+                            onBargeInEvent = nil
+                        }
+                    }
+                } else if converted, added > 0, var ep = endpoint {
                     let event = updateEndpointLocked(&ep)
                     endpoint = ep
                     switch event {
@@ -341,6 +357,12 @@ final class VoicePCMBuffer: @unchecked Sendable {
         lock.unlock()
 
         if let (cb, lvl) = notifyLevel { cb(lvl) }
+        if let (cb, event) = notifyBargeIn {
+            cb(event)
+            if case .interrupt = event {
+                return
+            }
+        }
         if let (cb, active) = notifySpeech { cb(active) }
         if let (cb, startSample) = notifyCommit {
             cb(startSample)
@@ -711,6 +733,7 @@ final class VoicePCMBuffer: @unchecked Sendable {
         fallbackSampleRemainder = 0
         selectedChannel = nil
         endpoint = nil
+        bargeInDetector = nil
         endpointCursor = 0
         limitFired = false
         onLimitReached = nil
@@ -718,6 +741,7 @@ final class VoicePCMBuffer: @unchecked Sendable {
         onIdleTimeout = nil
         onSpeechDetected = nil
         onLevel = nil
+        onBargeInEvent = nil
         lastLevelReportUptime = 0
     }
 }
@@ -729,6 +753,9 @@ struct VoiceCaptureCallbacks {
     var onIdleTimeout: (@MainActor () -> Void)?
     var onSpeechDetected: (@MainActor (Bool) -> Void)?
     var onLevel: (@MainActor (Double) -> Void)?
+    var requireAEC: Bool = false
+    var bargeInConfig: VoiceBargeInDetector.Config?
+    var onBargeInEvent: (@MainActor (VoiceBargeInDetector.Event) -> Void)?
 }
 
 /// Testable microphone capture seam for Charoite Voice.
@@ -792,6 +819,9 @@ final class AVEngineVoiceAudioCapture: VoiceAudioCapturing {
         } catch {
             // Must discard the failed AVAudioEngine completely before fallback.
             teardownEngine()
+            if callbacks.requireAEC {
+                throw error
+            }
         }
 
         // Second attempt: clean AVAudioEngine without VoiceProcessingIO (half-duplex safe).
@@ -839,7 +869,8 @@ final class AVEngineVoiceAudioCapture: VoiceAudioCapturing {
         }
 
         let accumulator = VoicePCMBuffer(
-            endpointConfig: epConfig,
+            endpointConfig: callbacks.bargeInConfig == nil ? epConfig : nil,
+            bargeInConfig: callbacks.bargeInConfig,
             onLimitReached: { [weak self] in
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
@@ -884,6 +915,16 @@ final class AVEngineVoiceAudioCapture: VoiceAudioCapturing {
                         MainActor.assumeIsolated {
                             guard let self, self.captureToken == token, self.isCapturing else { return }
                             cb(level)
+                        }
+                    }
+                }
+            },
+            onBargeInEvent: callbacks.onBargeInEvent.map { cb -> (@Sendable (VoiceBargeInDetector.Event) -> Void) in
+                { [weak self] event in
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            guard let self, self.captureToken == token, self.isCapturing else { return }
+                            cb(event)
                         }
                     }
                 }

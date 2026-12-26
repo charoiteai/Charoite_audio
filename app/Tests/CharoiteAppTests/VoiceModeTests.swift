@@ -836,6 +836,134 @@ final class VoiceModeTests: XCTestCase {
         service.closeSession()
     }
 
+    func testVoiceBargeInDucksAndInterruptsWithAECAndStaysOffWithoutAEC() throws {
+        // 1. With hardware AEC enabled: speech_state(true) starts barge-in monitor,
+        //    duck/backchannel send cmd=barge_in, sustained speech interrupts and re-opens mic.
+        let transport = FakeTransport()
+        let mainCapture = FakeCapture()
+        let bargeInCapture = FakeCapture()
+        let service = VoiceModeService(
+            reserveCapture: { .nullDevice },
+            reserveBargeInCapture: { .nullDevice },
+            makeTransport: { transport },
+            makeCapture: { mainCapture },
+            makeBargeInCapture: { bargeInCapture },
+            requestMicPermission: { $0(true) },
+            isMeetingActive: { false }
+        )
+        service.setHostVisible(UUID(), visible: true)
+
+        service.toggleRecordOrSend()
+        transport.emitLine(#"{"type":"ready","state":"idle","meeting_active":false}"#)
+        XCTAssertEqual(service.phase, .recording)
+        service.toggleRecordOrSend()
+        XCTAssertEqual(service.phase, .processing)
+        XCTAssertFalse(mainCapture.isCapturing)
+        XCTAssertEqual(bargeInCapture.startCount, 0)
+
+        transport.emitLine(#"{"type":"speech_state","speaking":true}"#)
+        XCTAssertEqual(bargeInCapture.startCount, 1)
+        XCTAssertTrue(bargeInCapture.isCapturing)
+        XCTAssertEqual(bargeInCapture.callbacks?.requireAEC, true)
+
+        bargeInCapture.callbacks?.onBargeInEvent?(.duck(rms: 0.16, durationSeconds: 0.12))
+        let duckPayload = try decodeCommand(try XCTUnwrap(transport.sentLines.last))
+        XCTAssertEqual(duckPayload["cmd"] as? String, "barge_in")
+        XCTAssertEqual(duckPayload["ended"] as? Bool, false)
+
+        bargeInCapture.callbacks?.onBargeInEvent?(.backchannelEnded(durationSeconds: 0.15))
+        let resumePayload = try decodeCommand(try XCTUnwrap(transport.sentLines.last))
+        XCTAssertEqual(resumePayload["cmd"] as? String, "barge_in")
+        XCTAssertEqual(resumePayload["ended"] as? Bool, true)
+
+        bargeInCapture.callbacks?.onBargeInEvent?(.interrupt(rms: 0.20, durationSeconds: 0.38))
+        XCTAssertFalse(bargeInCapture.isCapturing, "barge-in monitor must close immediately on interrupt")
+        let cancelPayload = try decodeCommand(try XCTUnwrap(transport.sentLines.last))
+        XCTAssertEqual(cancelPayload["cmd"] as? String, "cancel")
+        let cancelId = try XCTUnwrap(cancelPayload["cancel_id"] as? String)
+
+        transport.emitLine("{\"type\":\"cancelled\",\"cancel_id\":\"\(cancelId)\",\"audio_stopped\":true,\"session_no_lookup\":false}")
+        XCTAssertEqual(service.phase, .recording)
+        XCTAssertTrue(mainCapture.isCapturing)
+
+        // Server-side barge_in interrupt event must also close monitor and transition to cancel+listen.
+        service.toggleRecordOrSend()
+        XCTAssertEqual(service.phase, .processing)
+        XCTAssertFalse(mainCapture.isCapturing)
+        transport.emitLine(#"{"type":"speech_state","speaking":true}"#)
+        XCTAssertTrue(bargeInCapture.isCapturing)
+        transport.emitLine(#"{"type":"barge_in","action":"interrupt","state":"interrupted","epoch":3}"#)
+        XCTAssertFalse(bargeInCapture.isCapturing)
+        let srvCancel = try decodeCommand(try XCTUnwrap(transport.sentLines.last))
+        XCTAssertEqual(srvCancel["cmd"] as? String, "cancel")
+        let srvCancelId = try XCTUnwrap(srvCancel["cancel_id"] as? String)
+        XCTAssertNotEqual(srvCancelId, cancelId)
+        transport.emitLine("{\"type\":\"cancelled\",\"cancel_id\":\"\(srvCancelId)\",\"audio_stopped\":true,\"session_no_lookup\":false}")
+        XCTAssertEqual(service.phase, .recording)
+        XCTAssertTrue(mainCapture.isCapturing)
+
+        // speech_state(false) and meeting_paused must both close an active barge-in monitor.
+        service.toggleRecordOrSend()
+        transport.emitLine(#"{"type":"speech_state","speaking":true}"#)
+        XCTAssertTrue(bargeInCapture.isCapturing)
+        transport.emitLine(#"{"type":"speech_state","speaking":false}"#)
+        XCTAssertFalse(bargeInCapture.isCapturing)
+        transport.emitLine(#"{"type":"speech_state","speaking":true}"#)
+        XCTAssertTrue(bargeInCapture.isCapturing)
+        transport.emitLine(#"{"type":"meeting_paused","reason":"live_meeting_active"}"#)
+        XCTAssertFalse(bargeInCapture.isCapturing)
+        XCTAssertEqual(service.phase, .pausedForMeeting)
+
+        // 2. Without AEC (half-duplex fallback): barge-in monitor must never start during TTS.
+        let halfTransport = FakeTransport()
+        let halfCapture = FakeCapture()
+        halfCapture.aecEnabled = false
+        let halfBargeIn = FakeCapture()
+        let halfService = VoiceModeService(
+            reserveCapture: { .nullDevice },
+            reserveBargeInCapture: { .nullDevice },
+            makeTransport: { halfTransport },
+            makeCapture: { halfCapture },
+            makeBargeInCapture: { halfBargeIn },
+            requestMicPermission: { $0(true) },
+            isMeetingActive: { false }
+        )
+        halfService.setHostVisible(UUID(), visible: true)
+        halfService.toggleRecordOrSend()
+        halfTransport.emitLine(#"{"type":"ready","state":"idle","meeting_active":false}"#)
+        halfService.toggleRecordOrSend()
+        halfTransport.emitLine(#"{"type":"speech_state","speaking":true}"#)
+        XCTAssertEqual(halfBargeIn.startCount, 0, "voice barge-in must stay off when AEC is unavailable")
+        halfService.closeSession()
+
+        // 3. Fail-closed if barge-in capture itself reports aecEnabled == false on start.
+        let nonAecBargeIn = FakeCapture()
+        nonAecBargeIn.aecEnabled = false
+        let nonAecMain = FakeCapture()
+        let nonAecTransport = FakeTransport()
+        let nonAecService = VoiceModeService(
+            reserveCapture: { .nullDevice },
+            reserveBargeInCapture: { .nullDevice },
+            makeTransport: { nonAecTransport },
+            makeCapture: { nonAecMain },
+            makeBargeInCapture: { nonAecBargeIn },
+            requestMicPermission: { $0(true) },
+            isMeetingActive: { false }
+        )
+        nonAecService.setHostVisible(UUID(), visible: true)
+        nonAecService.toggleRecordOrSend()
+        nonAecTransport.emitLine(#"{"type":"ready","state":"idle","meeting_active":false}"#)
+        nonAecService.toggleRecordOrSend()
+        nonAecTransport.emitLine(#"{"type":"speech_state","speaking":true}"#)
+        XCTAssertFalse(nonAecBargeIn.isCapturing, "barge-in monitor must immediately tear down if capture lacks AEC")
+        XCTAssertFalse(nonAecService.aecEnabled, "failed AEC barge-in must latch half-duplex mode for the session")
+        let startsAfterFallback = nonAecBargeIn.startCount
+        nonAecTransport.emitLine(#"{"type":"speech_state","speaking":false}"#)
+        nonAecTransport.emitLine(#"{"type":"speech_state","speaking":true}"#)
+        XCTAssertEqual(nonAecBargeIn.startCount, startsAfterFallback, "must not retry AVAudioEngine on every speech_state")
+        nonAecService.closeSession()
+    }
+
     // MARK: - Helpers
 
     private func decodeCommand(_ data: Data) throws -> [String: Any] {

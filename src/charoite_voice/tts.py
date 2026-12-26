@@ -631,6 +631,7 @@ class SpeechOutput:
         with self._state_lock:
             if epoch > self._epoch:
                 self._epoch = epoch
+                self._ducked = False
 
     def set_meeting_paused(self, paused: bool) -> float | None:
         """Pause (with immediate hard stop) or resume output around live meetings."""

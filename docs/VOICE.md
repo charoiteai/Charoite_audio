@@ -4,7 +4,7 @@
 
 Click **Talk** on **Today**, or **Voice** in local chat. Grant microphone access on first use. Wait for **Listening** and say “О чём поговорим?” (What shall we talk about?). Charoite sends the turn when you pause. You can also click **Send** to finish sooner.
 
-The microphone is off during playback. Before listening, the app checks that all speech players have released the output lock. It keeps the lock while capturing audio to prevent late playback. If the output is still busy, resume manually when playback ends. Click the orb or **Interrupt** to cut the reply short. After a short pause, Charoite listens again. You can switch sections while keeping the conversation open.
+When hardware echo cancellation (VoiceProcessingIO) is active on your microphone, you can interrupt the assistant naturally with your voice: speaking briefly ducks playback, and sustained speech cuts the reply short and opens the microphone for your next question. When VoiceProcessingIO is unavailable, the microphone stays off during playback and you can still click the orb or **Interrupt** to cut the reply short. Before listening, the app checks that all speech players have released the output lock (holding a shared lock only during AEC barge-in monitoring, which still yields to an exclusive meeting recording lock). If the output is still busy, resume manually when playback ends. After a short pause, Charoite listens again. You can switch sections while keeping the conversation open.
 
 Click **Pause** while listening, or say “Стоп” (Stop) or “Пока” (Bye). Use the button if your words are misheard. Click **Listen** to resume. **Close** ends the session and clears the last exchange from the screen. Hiding or closing the last window with voice controls stops capture. Opening the window again does not start the microphone. Starting a meeting recording stops voice mode. Reopen it manually to continue.
 
@@ -43,7 +43,7 @@ Voice questions and replies stay out of chat history. The last exchange remains 
 
 ## During a meeting recording
 
-Both voice backends hold a shared lock on the empty `logs/voice-output.lock` file during playback. A meeting recording requires an exclusive lock for its entire duration. If a reply is still playing after a restart, the app waits for silence or asks you to try starting the recording again.
+Both voice backends and full-duplex AEC barge-in monitoring hold only a shared lock (`O_SHLOCK`) on the empty `logs/voice-output.lock` file during playback. A meeting recording requires an exclusive lock (`O_EXLOCK`) for its entire duration, so barge-in monitoring always yields to meetings. If a reply is still playing after a restart, the app waits for silence or asks you to try starting the recording again.
 
 ## Neural speech on Apple Silicon
 
