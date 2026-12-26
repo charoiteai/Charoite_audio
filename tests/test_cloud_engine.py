@@ -346,8 +346,12 @@ def test_digests_from_the_local_reserve_of_complete_are_not_cached_either(tmp_pa
     assert len(posts) == 5 and not llm._fit_cache, "свёртка запаса complete() не легла в кэш"
 
     monkeypatch.setattr(client, "_post_busy", lambda *_a, **_kw: posts.append(1))
-    monkeypatch.setattr(client, "_checked_body",
-                        lambda _r: {"choices": [{"message": {"content": "облачная сводка"}}]})
+
+    def cloud_response(_r, *, strict=False):
+        assert not strict
+        return {"choices": [{"message": {"content": "облачная сводка"}}]}
+
+    monkeypatch.setattr(client, "_checked_body", cloud_response)
     assert "облачная сводка" in client.fit(speech), "повтор спросил облако"
     assert len(posts) == 10
     client.fit(speech)

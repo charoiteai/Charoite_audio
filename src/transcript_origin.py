@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
 
 import live_sidecar
 
@@ -30,6 +31,11 @@ AUDIO = "audio"
 SUBS = "subs"
 TEXT = "text"
 KINDS = (AUDIO, SUBS, TEXT)
+
+_EXTERNAL_AUDIO_HEAD_RE = re.compile(
+    r"^# Встреча .+ — запись .+\.(?:m4a|wav|mp3|aif|aiff|caf)(?: \(\d+ Б\))?\s*$",
+    re.IGNORECASE,
+)
 
 
 def remember(tpath: pathlib.Path, name: str, size: int, kind: str) -> bool:
@@ -60,6 +66,11 @@ def of(tpath: pathlib.Path, sidecars: set[str]) -> tuple[str, int, str] | None:
     импортировалась бы (DS I1 круга 1 по PR №629)."""
     if tpath.name + ".live.json" not in sidecars:
         return None
+    return _direct_origin(tpath)
+
+
+def _direct_origin(tpath: pathlib.Path) -> tuple[str, int, str] | None:
+    """Read only the exact sidecar, without looking up another meeting in this minute."""
     meta = live_sidecar.read_direct(tpath) or {}
     raw = meta.get(SIDECAR_KEY)
     if not isinstance(raw, str):
@@ -82,3 +93,19 @@ def sidecars_in(tdir: pathlib.Path, prefix: str = "") -> set[str]:
     """Имена сайдкаров стенограмм каталога (с общим началом `prefix`) — один
     `glob` на обход вместо проверки существования на каждого кандидата."""
     return {p.name for p in tdir.glob(f"{prefix}*{live_sidecar.TAIL}")}
+
+
+def is_external_audio(tpath: pathlib.Path, text: str | None = None) -> bool:
+    """Return True when transcript belongs to an imported external audio recording."""
+    origin = _direct_origin(tpath)
+    if origin is not None:
+        return origin[2] == AUDIO
+    if text is None:
+        try:
+            with tpath.open(encoding="utf-8", errors="replace") as fh:
+                head = fh.readline()
+        except OSError:
+            return False
+    else:
+        head = text.partition("\n")[0]
+    return bool(_EXTERNAL_AUDIO_HEAD_RE.match(head.strip()))

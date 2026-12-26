@@ -340,7 +340,8 @@ def test_every_prompt_builder_puts_the_note_after_its_own_cut():
     assert gen.index("</материалы>") < gen.index("client.recording_block(recording_note)") < gen.index("Составь саммари")
     assert "text = meeting_source.with_note(text, recording_note)" in gen
     assert "context = meeting_source.content_of(" in gu2, "извлечение — по содержанию без следа записи"
-    assert "LLM(cfg).minutes(speech, recording_note=source.recording_note)" in fin
+    assert "LLM(cfg).minutes(speech, recording_note=source.recording_note, **options)" in fin
+    assert "LLM(cfg).minutes(speech, recording_note=source.recording_note, bookmarks=source.bookmarks, **options)" in fin
     assert "meeting_source.finish_minutes(\n        doc, source, owner=user_name" in fin
     passport = rt[rt.index("def record_minutes_passport("):rt.index("\ndef ", rt.index("def record_minutes_passport(") + 1)]
     assert "source = meeting_source.of(live, final_text)" in passport, "паспорт — тем же объектом, что fresh-проверка"
