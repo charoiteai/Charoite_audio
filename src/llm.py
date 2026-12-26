@@ -885,7 +885,8 @@ class LLM:
                timeout: tuple[float, float] = STREAM_TIMEOUT,
                _method: str = "stream", *, truncate: bool | None = None,
                shift: bool | None = None,
-               output_schema: dict | None = None) -> Iterator[str]:
+               output_schema: dict | None = None,
+               strict: bool = False) -> Iterator[str]:
         for name, value in (("truncate", truncate), ("shift", shift)):
             if value is not None and type(value) is not bool:
                 raise ValueError(f"{name} must be a boolean or None")
@@ -928,14 +929,16 @@ class LLM:
                                         num_predict=num_predict,
                                         temperature=temperature,
                                         busy_wait=busy_wait, timeout=timeout,
-                                        method=_method)
+                                        method=_method, strict=strict)
             return
         if self.cloud_ready:
             yield from self._stream_cloud(messages, num_predict=num_predict,
                                           temperature=temperature,
                                           busy_wait=busy_wait, timeout=timeout,
-                                          method=_method)
+                                          method=_method, strict=strict)
             return
+        if strict:
+            truncate = shift = False
         options: dict = {
             "temperature": self.temperature if temperature is None else temperature,
             "num_ctx": self.num_ctx,
@@ -963,7 +966,7 @@ class LLM:
         yield from self._iter_strict_stream(
             f"{self.base}/api/chat", payload, strict_key=strict_key, selected=sent,
             busy_wait=busy_wait, timeout=timeout, method=_method,
-            iter_fn=lambda r: self._iter_ollama_stream(r, require_natural_stop=output_schema is not None),
+            iter_fn=lambda r: self._iter_ollama_stream(r, require_natural_stop=output_schema is not None or shift is False),
         )
 
     def _iter_ollama_stream(self, r, *, require_natural_stop: bool) -> Iterator[str]:
@@ -981,7 +984,7 @@ class LLM:
             chunk = self._ndjson_chunk(r, data, line)
             if data.get("done"):
                 done_reason = data.get("done_reason")
-                if require_natural_stop and done_reason not in (None, "stop"):
+                if require_natural_stop and (data["done"] is not True or done_reason not in (None, "stop")):
                     raise self._fail(r.status_code, f"stream stopped ({done_reason})")
                 if chunk:
                     self._ledger_first(r)
@@ -1558,7 +1561,8 @@ class LLM:
                         temperature: float | None = None,
                         busy_wait: float = BUSY_WAIT_LIVE,
                         timeout: tuple[float, float] = STREAM_TIMEOUT,
-                        _method: str = "stream_messages") -> Iterator[str]:
+                        _method: str = "stream_messages",
+                        strict: bool = False) -> Iterator[str]:
         """Стрим по готовым messages — путь для локального запаса облака.
 
         stream() собирает messages из prompt+system; здесь они уже собраны,
@@ -1570,12 +1574,12 @@ class LLM:
             # отправить его шлюзу (круг-1 DS, Minor).
             yield from self._stream_cloud(messages, num_predict=num_predict,
                                           temperature=temperature, busy_wait=busy_wait,
-                                          timeout=timeout, method=_method)
+                                          timeout=timeout, method=_method, strict=strict)
             return
         if self.engine == "mlx-server":
             yield from self._stream_mlx(messages, think=False, num_predict=num_predict,
                                         temperature=temperature, busy_wait=busy_wait,
-                                        timeout=timeout, method=_method)
+                                        timeout=timeout, method=_method, strict=strict)
             return
         options: dict = {
             "temperature": self.temperature if temperature is None else temperature,
@@ -1588,22 +1592,11 @@ class LLM:
         payload = {"model": sent, "messages": messages,
                    "stream": True, "think": False, "keep_alive": self._chat_keep_alive(),
                    "options": options}
+        if strict:
+            payload.update(truncate=False, shift=False)
         with self._open_stream(f"{self.base}/api/chat", payload, busy_wait,
                                timeout=timeout, method=_method) as r:
-            for line in r.iter_lines():
-                if not line:
-                    continue
-                data = self._json_line(r, line)
-                if data.get("error"):
-                    raise self._fail(r.status_code, str(data["error"]))
-                chunk = self._ndjson_chunk(r, data, line)
-                if chunk:
-                    self._ledger_first(r)
-                    yield chunk
-                if data.get("done"):
-                    self._ledger_note(r, data)
-                    return
-            raise self._fail(r.status_code, "стрим оборван без завершения")
+            yield from self._iter_ollama_stream(r, require_natural_stop=strict)
 
     def _cloud_payload(self, messages: list[dict], *, num_predict: int | None,
                        temperature: float | None, stream: bool) -> dict:
@@ -1628,7 +1621,7 @@ class LLM:
     def _stream_cloud(self, messages: list[dict], *, num_predict: int | None,
                       temperature: float | None, busy_wait: float,
                       timeout: float | tuple = CLOUD_TIMEOUT,
-                      method: str = "stream") -> Iterator[str]:
+                      method: str = "stream", strict: bool = False) -> Iterator[str]:
         """Стрим облачного шлюза с падением обратно на локальную модель.
 
         Фолбэк разрешён СТРОГО до первого отданного токена: подсказка,
@@ -1655,7 +1648,7 @@ class LLM:
         try:
             for chunk in self._sse(f"{self.base}/chat/completions", payload, wait,
                                    timeout=(CLOUD_TIMEOUT[0], max(CLOUD_TIMEOUT[1], read)),
-                                   first_token=CLOUD_FIRST_TOKEN, method=method):
+                                   first_token=CLOUD_FIRST_TOKEN, method=method, strict=strict):
                 emitted = True
                 yield chunk
             return
@@ -1696,25 +1689,25 @@ class LLM:
         yield from local.stream_messages(messages, num_predict=num_predict,
                                          temperature=temperature,
                                          busy_wait=busy_wait, timeout=local_timeout,
-                                         _method=method)
+                                         _method=method, strict=strict)
 
     def _stream_mlx(self, messages: list[dict], *, think: bool | None,
                     num_predict: int | None,
                     temperature: float | None,
                     busy_wait: float = BUSY_WAIT_LIVE,
                     timeout: tuple[float, float] = STREAM_TIMEOUT,
-                    method: str = "stream") -> Iterator[str]:
+                    method: str = "stream", strict: bool = False) -> Iterator[str]:
         payload = self._mlx_payload(messages, think=think, num_predict=num_predict,
                                     temperature=temperature, stream=True)
         # тот же потолок, что у Ollama-стрима: mlx-server держал hint_lock 300 с
         # на молчащей генерации (GLM r1 M2 по #558)
         yield from self._sse(f"{self.base}/v1/chat/completions", payload, busy_wait,
-                             timeout=timeout, method=method)
+                             timeout=timeout, method=method, strict=strict)
 
     def _sse(self, url: str, payload: dict, busy_wait: float,
              timeout: float | tuple = 300,
              first_token: float | None = None,
-             method: str = "stream") -> Iterator[str]:
+             method: str = "stream", strict: bool = False) -> Iterator[str]:
         """Разбор SSE-ответа OpenAI-совместимого сервера. Общий для mlx и облака.
 
         `first_token` — сколько ждём ПЕРВЫЙ содержательный чанк. Проверять это
@@ -1757,7 +1750,6 @@ class LLM:
                 if not line:
                     continue        # пустое поле data: — keepalive у части шлюзов (круг-1 по #562)
                 if line.strip() == b"[DONE]":
-                    self._ledger_note(r, usage)
                     done = True
                     break
                 data = self._json_line(r, line)
@@ -1765,12 +1757,14 @@ class LLM:
                     raise self._fail(r.status_code, str(data["error"]))
                 if isinstance(data, dict) and isinstance(data.get("usage"), dict):
                     usage["usage"] = data["usage"]
-                if isinstance(data, dict) and isinstance(data.get("choices"), list) and data["choices"] \
-                        and isinstance(data["choices"][0], dict) and data["choices"][0].get("finish_reason"):
-                    usage["finish_reason"] = data["choices"][0]["finish_reason"]
                 try:
-                    chunk = (((data.get("choices") or [{}])[0].get("delta") or {})
-                             .get("content") or "")
+                    choice = (data.get("choices") or [{}])[0]
+                    reason = choice.get("finish_reason")
+                    if reason is not None:
+                        usage["finish_reason"] = reason
+                    chunk = (choice.get("delta") or {}).get("content") or ""
+                    if not isinstance(chunk, str):
+                        raise TypeError("SSE content must be str")
                 except (AttributeError, TypeError, IndexError, KeyError):
                     raise self._fail(r.status_code,
                                      f"неожиданная форма SSE: {line[:120]!r}") from None
@@ -1778,8 +1772,13 @@ class LLM:
                     silence = active = None      # ответ пошёл — дедлайн снят
                     self._ledger_first(r)
                     yield chunk
+                if strict and reason not in (None, "stop"):
+                    raise self._fail(r.status_code, f"stream stopped ({reason})")
             if not done:
                 raise self._fail(r.status_code, "стрим оборван без завершения")
+            if strict and usage.get("finish_reason") != "stop":
+                raise self._fail(r.status_code, "stream ended without stop")
+            self._ledger_note(r, usage)
 
     def warmup(self, model: str | None = None):
         """Гоним модель в память заранее — иначе первая подсказка ждёт ~20с загрузки."""
@@ -1810,7 +1809,7 @@ class LLM:
                  json_format: bool = False, num_predict: int | None = None,
                  num_ctx: int | None = None, temperature: float | None = None,
                  timeout: float = 300, revive: bool = False,
-                 busy_wait: float | None = None) -> str:
+                 busy_wait: float | None = None, strict: bool = False) -> str:
         """Не-стриминговый чат: документы, разборы, классификация.
 
         Возвращает текст ответа модели («» — модель промолчала).
@@ -1858,7 +1857,7 @@ class LLM:
                     r = self._post_busy(f"{self.base}/chat/completions", payload,
                                         (CLOUD_TIMEOUT[0], max(CLOUD_TIMEOUT[1], float(timeout))),
                                         wait, call=call)
-                    body = self._checked_body(r)
+                    body = self._checked_body(r, strict=strict)
                     call.note(body)
                     msg = ((body.get("choices") or [{}])[0].get("message") or {})
                 return (msg.get("content") or "").strip()
@@ -1885,7 +1884,7 @@ class LLM:
                                       json_format=json_format, num_predict=num_predict,
                                       num_ctx=num_ctx, temperature=temperature,
                                       timeout=timeout, revive=revive,
-                                      busy_wait=busy_wait)
+                                      busy_wait=busy_wait, strict=strict)
         if self.engine == "mlx-server":
             # Строгого JSON-режима у mlx-server нет: json_format здесь
             # полагается на промпт и разбор текста вызывающим (докстринг
@@ -1896,7 +1895,7 @@ class LLM:
             with self._complete_call(payload.get("model")) as call:
                 r = self._post_with_revive(f"{self.base}/v1/chat/completions",
                                            payload, timeout, revive, busy_wait, call=call)
-                body = self._checked_body(r)
+                body = self._checked_body(r, strict=strict)
                 call.note(body)
                 msg = ((body.get("choices") or [{}])[0].get("message") or {})
             return (msg.get("content") or "").strip()
@@ -1918,6 +1917,8 @@ class LLM:
             "keep_alive": self._chat_keep_alive(),
             "options": options,
         }
+        if strict:
+            payload.update(truncate=False, shift=False)
         if think is not None:
             payload["think"] = think
         # format кладём, только если эта пара ещё не проваливала строгий JSON:
@@ -1932,7 +1933,7 @@ class LLM:
             with self._complete_call(sent) as call:
                 r = self._post_with_revive(f"{self.base}/api/chat", payload, timeout, revive,
                                            busy_wait, call=call)
-                body = self._checked_body(r)
+                body = self._checked_body(r, strict=strict)
                 call.note(body)
             if sends_format:
                 _strict_json_restored(strict_key)
@@ -1949,7 +1950,7 @@ class LLM:
             with self._complete_call(sent) as call:
                 r = self._post_with_revive(f"{self.base}/api/chat", payload, timeout, revive,
                                            busy_wait, call=call)
-                body = self._checked_body(r)
+                body = self._checked_body(r, strict=strict)
                 call.note(body)
         return ((body.get("message") or {}).get("content") or "").strip()
 
@@ -1993,7 +1994,7 @@ class LLM:
                 raise
             return self._post_busy(url, payload, timeout, busy_wait, call=call)
 
-    def _checked_body(self, r) -> dict:
+    def _checked_body(self, r, *, strict: bool = False) -> dict:
         """Тело ответа или LLMHTTPError — общая часть всех движков.
 
         Не @staticmethod: тело ошибки чужого шлюза может содержать ключ
@@ -2010,6 +2011,15 @@ class LLM:
                              body=r.text)
         if body.get("error"):
             raise self._fail(r.status_code, str(body["error"]), body=r.text)
+        if strict:
+            if "choices" in body:
+                choices = body.get("choices")
+                first = choices[0] if isinstance(choices, list) and choices else None
+                complete_ok = isinstance(first, dict) and first.get("finish_reason") == "stop"
+            else:
+                complete_ok = body.get("done") is True and body.get("done_reason") in (None, "stop")
+            if not complete_ok:
+                raise self._fail(r.status_code, "модель не завершила ответ")
         return body
 
     # Формат подсказки живёт в коде, а не в роли из конфига. Роль отвечает на
@@ -2219,7 +2229,7 @@ class LLM:
         "每个标题后空一行。简洁，不说废话。"
     )
 
-    def summary(self, transcript: str, busy_wait: float = BUSY_WAIT_LIVE) -> Iterator[str]:
+    def summary(self, transcript: str, busy_wait: float = BUSY_WAIT_LIVE, *, strict: bool = False) -> Iterator[str]:
         if self.lang == "zh":
             return self._doc_stream(
                 f"会议记录：\n\n{transcript}\n\n"
@@ -2231,7 +2241,7 @@ class LLM:
                 num_predict=320,
                 temperature=0.0,
                 busy_wait=busy_wait,
-                _method="summary",
+                _method="summary", strict=strict,
             )
         if self.lang == "en":
             return self._doc_stream(
@@ -2244,7 +2254,7 @@ class LLM:
                 num_predict=320,
                 temperature=0.0,
                 busy_wait=busy_wait,
-                _method="summary",
+                _method="summary", strict=strict,
             )
         return self._doc_stream(
             f"Стенограмма встречи:\n\n{transcript}\n\n"
@@ -2256,13 +2266,15 @@ class LLM:
             num_predict=320,
             temperature=0.0,  # см. minutes(): документ — не творческая задача
             busy_wait=busy_wait,
-            _method="summary",
+            _method="summary", strict=strict,
         )
 
     def _doc_stream(self, *args, **kwargs) -> Iterator[str]:
         """Стрим документа (протокол, минутки): тот же stream(), но с потолком
         DOC_STREAM_TIMEOUT — префилл большого куска на холодной модели молчит
         дольше двух минут живого потолка (DS/GLM r1 по #558)."""
+        if not kwargs.get("strict"):
+            kwargs.pop("strict", None)
         kwargs.setdefault("timeout", DOC_STREAM_TIMEOUT)
         return self.stream(*args, **kwargs)
 
@@ -2355,12 +2367,17 @@ class LLM:
         return BOOKMARKS_BLOCK.get(self.lang, BOOKMARKS_BLOCK["ru"]).format(marks=marks)
 
     def minutes(self, transcript: str, recording_note: str | None = None, *,
-                bookmarks: tuple[str, ...] = ()) -> Iterator[str]:
+                bookmarks: tuple[str, ...] = (), strict: bool = False) -> Iterator[str]:
         """Полноценные минутки встречи (markdown, сохраняются файлом)."""
         # без кэша: он для повтора MCP-минуток (fit), а демон живёт днями, и
         # сводки его встреч держать в памяти незачем — PRIVACY обещает только MCP
-        transcript = self._fit(transcript, cache=False)
-        block = self.recording_block(recording_note) + self.bookmarks_block(bookmarks)   # после _fit — свёртка не трогает
+        block = self.recording_block(recording_note) + self.bookmarks_block(bookmarks)
+        if strict:
+            from external_digest import fit_minutes
+            transcript = fit_minutes(self, transcript, extra_chars=len(block) + len(self.minutes_template or ""),
+                                     busy_wait=FIT_PART_BUSY_WAIT)
+        else:
+            transcript = self._fit(transcript, cache=False)
         if self.lang == "zh":
             return self._doc_stream(
                 f"<transcript>\n{transcript}\n</transcript>\n\n" + block +
@@ -2383,7 +2400,7 @@ class LLM:
                 system="你是会议记录员。准确、简练的中文会议纪要。" + self.STYLE_ZH,
                 num_predict=420,
                 temperature=0.0,
-                _method="minutes",
+                _method="minutes", strict=strict,
             )
         if self.lang == "en":
             return self._doc_stream(
@@ -2409,7 +2426,7 @@ class LLM:
                 system="You are the meeting secretary. Precise, dry minutes in English. " + self.STYLE_EN,
                 num_predict=420,
                 temperature=0.0,
-                _method="minutes",
+                _method="minutes", strict=strict,
             )
         return self._doc_stream(
             # Данные отделены тегами от инструкций, правила — позитивные
@@ -2451,5 +2468,5 @@ class LLM:
             # останется стабильной — на это работает сверка в
             # fact_check, а не температура.
             temperature=0.0,
-            _method="minutes",
+            _method="minutes", strict=strict,
         )
