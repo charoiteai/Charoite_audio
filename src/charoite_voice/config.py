@@ -81,14 +81,21 @@ def validate_local_model_tag(raw: object, *, field_name: str) -> str:
         raise VoiceConfigError(f"{field_name}: {exc}") from exc
 
 
-def _non_neg_float(raw: object, default: float, *, field_name: str, max_val: float | None = None) -> float:
+def _non_neg_float(
+    raw: object,
+    default: float,
+    *,
+    field_name: str,
+    min_val: float = 0.0,
+    max_val: float | None = None,
+) -> float:
     if raw is None:
         return default
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         raise VoiceConfigError(f"{field_name} must be a finite number")
     val = float(raw)
-    if not math.isfinite(val) or val < 0.0:
-        raise VoiceConfigError(f"{field_name} must be >= 0.0")
+    if not math.isfinite(val) or val < min_val:
+        raise VoiceConfigError(f"{field_name} must be >= {min_val}")
     if max_val is not None and val > max_val:
         raise VoiceConfigError(f"{field_name} must be <= {max_val}")
     return val
@@ -164,6 +171,8 @@ class VoiceConfig:
     grounded_synthesis: bool = False
     work_followup_carryover: bool = False
     projection_sync_interval_s: float | None = None
+    web_search_enabled: bool = False
+    web_search_timeout_s: float = 4.0
 
 
 def load_voice_config(cfg: dict | None) -> VoiceConfig:
@@ -310,5 +319,13 @@ def load_voice_config(cfg: dict | None) -> VoiceConfig:
                 field_name="voice.projection_sync_interval_s",
                 max_val=3600.0,
             )
+        ),
+        web_search_enabled=privacy.voice_web_search_enabled(root_cfg),
+        web_search_timeout_s=_non_neg_float(
+            raw_voice.get("web_search_timeout_s"),
+            4.0,
+            field_name="voice.web_search_timeout_s",
+            min_val=0.5,
+            max_val=8.0,
         ),
     )
