@@ -25,6 +25,7 @@ import sqlite3
 import stat
 import threading
 import time
+import unicodedata
 from collections.abc import Collection
 from functools import lru_cache
 from typing import Literal
@@ -1403,7 +1404,8 @@ def extract_vocabulary_terms(cfg: dict | None) -> frozenset[str]:
     terms: set[str] = set()
     for raw_key, raw_val in vocab.items():
         for raw in (raw_key, raw_val):
-            tokens = [w.replace("ё", "е") for w in tokenize_words(str(raw or ""))]
+            norm = unicodedata.normalize("NFC", str(raw or ""))
+            tokens = [w.replace("ё", "е") for w in tokenize_words(norm)]
             if not tokens:
                 continue
             phrase = " ".join(tokens)
@@ -1414,7 +1416,7 @@ def extract_vocabulary_terms(cfg: dict | None) -> frozenset[str]:
                     stem = _ru_stem(tok)
                     if len(stem) >= 4 and stem not in _STOPWORDS:
                         terms.add(stem)
-            elif len(tokens) <= 4 and len(phrase) >= 5:
+            elif len(phrase) >= 5:
                 terms.add(phrase)
     return frozenset(terms)
 
@@ -1787,6 +1789,7 @@ class ReadOnlyMemoryBridge:
         self,
         *,
         graph_dir: pathlib.Path | None,
+        graph_configured: bool | None = None,
         cache_dir: pathlib.Path | None = None,
         schema: graph_schema.GraphSchema | None = None,
         max_items: int = 6,
@@ -1795,6 +1798,7 @@ class ReadOnlyMemoryBridge:
         extra_entity_terms: Collection[str] = (),
     ) -> None:
         self._graph_dir = graph_dir
+        self._graph_configured = (graph_dir is not None) if graph_configured is None else bool(graph_configured)
         self._cache_dir = cache_dir
         self._schema = schema or charoite_schema.CHAROITE
         self._max_items = max(1, int(max_items))
@@ -1802,8 +1806,56 @@ class ReadOnlyMemoryBridge:
         self._allow_stale_on_busy = bool(allow_stale_on_busy)
         self._extra_entity_terms = frozenset(str(t) for t in extra_entity_terms if str(t).strip())
         self._entity_cache: tuple[float, frozenset[str]] | None = None
+        self._web_entity_cache: tuple[float, frozenset[str]] | None = None
         self._proj_lock = threading.Lock()
         self._projection: graph_projection.GraphProjection | None = None
+
+    def _scan_node_folder_stems_checked(self, limit: int | None = None) -> tuple[set[str], bool]:
+        """Recursive filename-only scan of the graph vault returning ``(terms, complete_ok)``.
+
+        Matches the file scope of ``graph_projection._walk_markdown`` (all non-hidden,
+        non-raw, non-service Markdown files across node folders, notes, dossiers,
+        archives, and meetings) and fails closed on any symlink or ``OSError``.
+        """
+        graph = self._graph_dir
+        if graph is None or not graph.is_dir() or graph.is_symlink():
+            return set(), False
+        terms: set[str] = set()
+
+        def _scan_dir(directory: pathlib.Path, rel_dir: str) -> bool:
+            try:
+                if directory.is_symlink():
+                    return False
+                with os.scandir(directory) as it:
+                    for entry in it:
+                        name = entry.name
+                        if name.startswith("."):
+                            continue
+                        if entry.is_symlink():
+                            return False
+                        rel = f"{rel_dir}/{name}" if rel_dir else name
+                        if entry.is_dir(follow_symlinks=False):
+                            if not _scan_dir(pathlib.Path(entry.path), rel):
+                                return False
+                            continue
+                        if not name.lower().endswith(".md"):
+                            continue
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        if self._schema.is_service_name(name) or self._schema.is_raw(rel):
+                            continue
+                        stem = unicodedata.normalize("NFC", name[:-3]).strip()
+                        if len(stem) < 3 or self._schema.is_service_name(stem):
+                            continue
+                        if limit is not None and len(terms) >= limit:
+                            return False
+                        terms.add(stem)
+            except OSError:
+                return False
+            return True
+
+        ok = _scan_dir(graph, "")
+        return terms, ok
 
     def _scan_node_folder_stems(self, limit: int = 1500) -> set[str]:
         """Lightweight filename-only scan of graph entity folders when projection DB has not synced yet."""
@@ -1913,6 +1965,61 @@ class ReadOnlyMemoryBridge:
             self._entity_cache = (now, frozen)
         return frozen
 
+    def entity_index_snapshot(self, *, ttl_s: float = 60.0) -> tuple[frozenset[str], bool]:
+        """Return ``(entity_terms, ready)`` fail-closed for outbound privacy filtering.
+
+        Never truncates the node list silently, never caches an incomplete or failed read,
+        and returns ``ready=False`` if a configured graph is unmounted or unreadable.
+        """
+        if self._graph_dir is None:
+            return frozenset(self._extra_entity_terms), not self._graph_configured
+        if not self._graph_dir.is_dir() or self._graph_dir.is_symlink():
+            return frozenset(self._extra_entity_terms), False
+
+        now = time.monotonic()
+        with self._proj_lock:
+            cached = self._web_entity_cache
+            if cached is not None and (now - cached[0]) < ttl_s:
+                return cached[1], True
+
+        terms: set[str] = set(self._extra_entity_terms)
+        db_ok = False
+        try:
+            found = self._existing_projection_db()
+            if found is not None:
+                db_path, expected_sig = found
+                uri = f"{db_path.absolute().as_uri()}?mode=ro"
+                conn = sqlite3.connect(uri, uri=True, timeout=0.05)
+                try:
+                    conn.row_factory = sqlite3.Row
+                    sig_row = conn.execute("SELECT value FROM meta WHERE key = 'schema_sig'").fetchone()
+                    if sig_row is not None and str(sig_row["value"]) == expected_sig:
+                        rows = conn.execute(
+                            "SELECT title, stem FROM files ORDER BY rel"
+                        ).fetchall()
+                        if rows:
+                            for row in rows:
+                                for raw in (row["title"], row["stem"]):
+                                    cleaned = unicodedata.normalize("NFC", str(raw or "")).strip()
+                                    if len(cleaned) >= 3 and not self._schema.is_service_name(cleaned):
+                                        terms.add(cleaned)
+                            db_ok = True
+                finally:
+                    conn.close()
+        except (OSError, ValueError, sqlite3.Error):
+            db_ok = False
+
+        if not db_ok:
+            scanned, scan_ok = self._scan_node_folder_stems_checked(limit=None)
+            if not scan_ok:
+                return frozenset(self._extra_entity_terms), False
+            terms.update(scanned)
+
+        frozen = frozenset(terms)
+        with self._proj_lock:
+            self._web_entity_cache = (now, frozen)
+        return frozen, True
+
     def _has_cached_files_fast(self) -> bool:
         """Bounded 50 ms read-only check that the matching projection snapshot is non-empty."""
         found = self._existing_projection_db()
@@ -2003,6 +2110,7 @@ class ReadOnlyMemoryBridge:
             if getattr(stats, "added", 0) or getattr(stats, "updated", 0) or getattr(stats, "removed", 0):
                 with self._proj_lock:
                     self._entity_cache = None
+                    self._web_entity_cache = None
         except InterruptedError:
             return MemoryEvidence(query=text, verdict=EvidenceVerdict.EMPTY, items=(), scope_note="поиск отменён")
         except sqlite3.OperationalError as exc:
