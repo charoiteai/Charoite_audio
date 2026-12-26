@@ -734,6 +734,85 @@ final class VoicePipelineTests: XCTestCase {
         XCTAssertFalse(path.isEmpty)
     }
 
+    func testBargeInCommandEncodingAndEventParsing() throws {
+        let line = try VoiceCommand.bargeIn(
+            partialText: "стоп",
+            durationSeconds: 0.25,
+            ended: false,
+            micRMS: 0.14,
+            vadSpeech: true
+        ).encodedLine()
+        XCTAssertEqual(line.last, 0x0A)
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(line.dropLast())) as? [String: Any])
+        XCTAssertEqual(obj["cmd"] as? String, "barge_in")
+        XCTAssertEqual(obj["text"] as? String, "стоп")
+        XCTAssertEqual((obj["duration_s"] as? NSNumber)?.doubleValue ?? -1, 0.25, accuracy: 0.0001)
+        XCTAssertEqual((obj["mic_rms"] as? NSNumber)?.doubleValue ?? -1, 0.14, accuracy: 0.0001)
+        XCTAssertEqual(obj["ended"] as? Bool, false)
+        XCTAssertEqual(obj["vad_speech"] as? Bool, true)
+
+        let parsed = VoiceEvent.parse(lineData: Data(#"{"type":"barge_in","action":"duck","state":"ducking","epoch":4}"#.utf8))
+        XCTAssertEqual(parsed, .bargeIn(action: "duck", state: "ducking", epoch: 4))
+    }
+
+    func testVoiceBargeInDetectorIgnoresInitialWindowAndDistinguishesBackchannelFromInterrupt() {
+        var detector = VoiceBargeInDetector()
+        let frame = 160 // 10 ms @ 16 kHz
+
+        // Loud transient inside initial ignore window (220 ms) must be ignored.
+        for _ in 0..<22 {
+            XCTAssertEqual(detector.ingest(rms: 0.20, sampleCount: frame), .none)
+        }
+
+        // Brief backchannel (~120 ms) triggers duck, then backchannelEnded after gap > 120 ms.
+        var sawDuck = false
+        for _ in 0..<12 {
+            if case .duck = detector.ingest(rms: 0.18, sampleCount: frame) {
+                sawDuck = true
+            }
+        }
+        XCTAssertTrue(sawDuck)
+
+        var sawBackchannelEnd = false
+        for _ in 0..<15 {
+            if case .backchannelEnded = detector.ingest(rms: 0.002, sampleCount: frame) {
+                sawBackchannelEnd = true
+            }
+        }
+        XCTAssertTrue(sawBackchannelEnd)
+        XCTAssertFalse(detector.interrupted)
+
+        // Sustained user speech (>= 360 ms) triggers duck then interrupt once.
+        var interruptCount = 0
+        for _ in 0..<45 {
+            if case .interrupt = detector.ingest(rms: 0.22, sampleCount: frame) {
+                interruptCount += 1
+            }
+        }
+        XCTAssertEqual(interruptCount, 1)
+        XCTAssertTrue(detector.interrupted)
+    }
+
+    func testSharedVoiceLockCoexistsWithSharedPlaybackButRespectsExclusiveMeetingLock() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        var sharedPlayback = VoiceOutputBarrier.sharedVoiceLock(root: dir)
+        XCTAssertNotNil(sharedPlayback)
+        var sharedBargeIn = VoiceOutputBarrier.sharedVoiceLock(root: dir)
+        XCTAssertNotNil(sharedBargeIn, "shared barge-in lock must coexist with shared TTS lock")
+        XCTAssertNil(VoiceOutputBarrier.recordingLock(root: dir), "exclusive meeting lock must not succeed while shared lock is held")
+
+        sharedPlayback = nil
+        sharedBargeIn = nil
+
+        var exclusiveMeeting = VoiceOutputBarrier.recordingLock(root: dir)
+        XCTAssertNotNil(exclusiveMeeting)
+        XCTAssertNil(VoiceOutputBarrier.sharedVoiceLock(root: dir), "barge-in monitor must never acquire lock during meeting recording")
+        exclusiveMeeting = nil
+    }
+
     private func decodeLEInt16(_ data: Data) -> [Int16] {
         let count = data.count / 2
         var out: [Int16] = []

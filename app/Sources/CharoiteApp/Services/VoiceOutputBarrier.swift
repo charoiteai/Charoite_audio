@@ -11,13 +11,24 @@ final class VoiceOutputBarrier {
     /// Keep the exclusive descriptor until recording teardown, including daemon
     /// startup. A worker orphaned during synthesis cannot start playback later.
     static func recordingLock(root: URL) -> FileHandle? {
+        openVoiceLock(root: root, lockFlag: O_EXLOCK)
+    }
+
+    /// Shared lock used only by full-duplex AEC barge-in monitoring during TTS playback.
+    /// Coexists with Python TTS (`LOCK_SH`), while still refusing to open the mic while
+    /// a meeting recording holds `O_EXLOCK`.
+    static func sharedVoiceLock(root: URL) -> FileHandle? {
+        openVoiceLock(root: root, lockFlag: O_SHLOCK)
+    }
+
+    private static func openVoiceLock(root: URL, lockFlag: Int32) -> FileHandle? {
         let flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
         let path = root.appendingPathComponent("logs").path
         guard Darwin.mkdir(path, 0o700) == 0 || errno == EEXIST else { return nil }
         let logs = Darwin.open(path, flags | O_DIRECTORY)
         guard logs >= 0 else { return nil }
         defer { Darwin.close(logs) }
-        let fd = Darwin.openat(logs, "voice-output.lock", flags | O_EXLOCK | O_CREAT, 0o600)
+        let fd = Darwin.openat(logs, "voice-output.lock", flags | lockFlag | O_CREAT, 0o600)
         guard fd >= 0 else { return nil }
         var info = stat()
         guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_nlink == 1 else {

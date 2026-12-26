@@ -5,6 +5,7 @@ import Foundation
 /// NDJSON commands sent from Swift to `src/voice.py --mode ndjson --force`.
 enum VoiceCommand: Equatable {
     case audio(pcmS16LE: Data)
+    case bargeIn(partialText: String = "", durationSeconds: Double, ended: Bool = false, micRMS: Double, vadSpeech: Bool = true)
     case cancel
     case cancelBarrier(id: String)
     case stop
@@ -18,6 +19,17 @@ enum VoiceCommand: Equatable {
             payload = [
                 "cmd": "audio",
                 "pcm_s16le": pcm.base64EncodedString(),
+            ]
+        case .bargeIn(let partialText, let durationSeconds, let ended, let micRMS, let vadSpeech):
+            let safeDuration = durationSeconds.isFinite ? max(0.0, durationSeconds) : 0.0
+            let safeRMS = micRMS.isFinite ? max(0.0, min(1.0, micRMS)) : 0.0
+            payload = [
+                "cmd": "barge_in",
+                "text": partialText,
+                "duration_s": safeDuration,
+                "ended": ended,
+                "mic_rms": safeRMS,
+                "vad_speech": vadSpeech,
             ]
         case .cancel:
             payload = ["cmd": "cancel"]
@@ -79,6 +91,7 @@ enum VoiceEvent: Equatable {
     case turnDone(VoiceTurnEntry)
     case speechState(speaking: Bool)
     case speechLevel(Double)
+    case bargeIn(action: String, state: String, epoch: Int)
     case cancelled(cancelId: String?, audioStopped: Bool, sessionNoLookup: Bool)
     case sessionNoLookupConfirmed
     case error(String)
@@ -189,6 +202,13 @@ enum VoiceEvent: Equatable {
             let level = num.doubleValue
             guard level.isFinite else { return .ignored(type: type) }
             return .speechLevel(max(0.0, min(1.0, level)))
+        case "barge_in":
+            guard let action = obj["action"] as? String,
+                  let state = obj["state"] as? String else {
+                return .ignored(type: type)
+            }
+            let epoch = (obj["epoch"] as? NSNumber)?.intValue ?? 0
+            return .bargeIn(action: action, state: state, epoch: epoch)
         case "error":
             let code = (obj["error"] as? String) ?? "unknown"
             if code == "meeting_active" { return .meetingPaused(reason: code) }
