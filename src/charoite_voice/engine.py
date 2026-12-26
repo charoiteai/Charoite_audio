@@ -424,6 +424,27 @@ class VoiceEngine:
         vad_speech: bool = True,
     ) -> dict:
         """Evaluate user speech during assistant output (echo -> duck -> backchannel/interrupt)."""
+        # A silence-end signal from the barge-in monitor closes active ducking directly
+        # without passing through EchoGuard (which rejects vad_speech=False) and can never
+        # escalate into a hard INTERRUPT.
+        if utterance_ended and not vad_speech and not (partial_text or "").strip():
+            with self._speech_ctrl_lock:
+                with self._turn_lock:
+                    tr = self.duplex.resume_ducking()
+                if tr.action is not BargeInAction.BACKCHANNEL:
+                    return {"action": BargeInAction.IGNORE_ECHO.value, "reason": tr.reason, "silence_ms": None}
+                self.speech.resume_from_duck(tr.epoch)
+            out = {
+                "type": "barge_in",
+                "action": tr.action.value,
+                "state": tr.next_state.value,
+                "epoch": tr.epoch,
+                "reason": tr.reason,
+                "silence_ms": None,
+            }
+            self._emit(out)
+            return out
+
         gate = self.echo_guard.evaluate(
             mic_rms=mic_rms,
             vad_speech=vad_speech,
@@ -653,6 +674,7 @@ class VoiceEngine:
                 self._work_history.clear()
             no_lookup = bool(self._session_no_lookup)
             self.duplex.finish_speaking(epoch)
+        self.speech.resume_from_duck(epoch)
         self._emit(
             {"type": "turn_done", **dataclasses.asdict(tel), "session_no_lookup": no_lookup},
             cancel_ev=cancel_ev,

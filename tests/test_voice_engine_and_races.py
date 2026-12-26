@@ -1340,3 +1340,81 @@ def test_speech_state_emitted_only_on_actual_playback_not_prepare_or_failure():
     cancelled_unc = next(e for e in events_unc if e.get("type") == "cancelled")
     assert cancelled_unc["cancel_id"] == "cid-unc"
     assert cancelled_unc["audio_stopped"] is False
+
+
+def test_barge_in_backchannel_end_with_vad_false_resumes_duck_and_prevents_false_interrupt():
+    """Swift sends ended=true, mic_rms=0.01, vad_speech=false after short speech: Python must
+    resume full volume and leave DUCKING so a later brief sound does not trigger INTERRUPT."""
+    from charoite_voice.duplex import VoiceState
+    from charoite_voice.engine import VoiceEngine
+
+    now = [100.0]
+    engine = VoiceEngine(
+        VoiceConfig(enabled=True, tts_backend="null"),
+        meeting_probe=lambda: False,
+        clock=lambda: now[0],
+    )
+    try:
+        # Silence packet while idle/not ducking must stay ignore_echo and never interrupt.
+        noop = engine.handle_barge_in(
+            partial_text="",
+            speech_duration_s=0.12,
+            utterance_ended=True,
+            mic_rms=0.01,
+            vad_speech=False,
+        )
+        assert noop["action"] == "ignore_echo"
+        assert noop["reason"] == "not_ducking"
+
+        # Put duplex + speech into SPEAKING on epoch 1.
+        tr = engine.duplex.commit_user_turn()
+        engine.speech.sync_epoch(tr.epoch)
+        engine.duplex.start_speaking(tr.epoch)
+        assert engine.duplex.state is VoiceState.SPEAKING
+
+        # 1. Brief user sound -> DUCK.
+        duck_res = engine.handle_barge_in(
+            partial_text="",
+            speech_duration_s=0.12,
+            utterance_ended=False,
+            mic_rms=0.18,
+            vad_speech=True,
+        )
+        assert duck_res["action"] == "duck"
+        assert engine.duplex.state is VoiceState.DUCKING
+        assert engine.speech._ducked is True
+
+        # 2. Swift sends backchannelEnded (ended=True, mic_rms=0.01, vad_speech=False):
+        #    must bypass EchoGuard, return to SPEAKING, and un-duck TTS volume.
+        now[0] += 0.15
+        resume_res = engine.handle_barge_in(
+            partial_text="",
+            speech_duration_s=0.12,
+            utterance_ended=True,
+            mic_rms=0.01,
+            vad_speech=False,
+        )
+        assert resume_res["action"] == "backchannel"
+        assert resume_res["state"] == VoiceState.SPEAKING.value
+        assert engine.duplex.state is VoiceState.SPEAKING
+        assert engine.speech._ducked is False
+
+        # 3. Over 1.0 s later (past ducking_timeout_s=0.85), another short sound must DUCK,
+        #    NOT falsely escalate to INTERRUPT from a stale _duck_started_ts.
+        now[0] += 1.2
+        duck2 = engine.handle_barge_in(
+            partial_text="",
+            speech_duration_s=0.12,
+            utterance_ended=False,
+            mic_rms=0.18,
+            vad_speech=True,
+        )
+        assert duck2["action"] == "duck"
+        assert engine.duplex.state is VoiceState.DUCKING
+
+        # 4. Advancing epoch on a new turn clears any lingering _ducked state in SpeechOutput.
+        tr2 = engine.duplex.commit_user_turn()
+        engine.speech.sync_epoch(tr2.epoch)
+        assert engine.speech._ducked is False
+    finally:
+        engine.close()
