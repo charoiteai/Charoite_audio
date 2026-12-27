@@ -257,12 +257,27 @@ class VoiceLLMClient:
         with self._lock:
             self._close_threads = [t for t in self._close_threads if t.is_alive()]
 
-    def cancel_tier(self, tier: str, *, wait_s: float = 0.0) -> float | None:
-        """Non-blockingly abort the active generation on ``tier`` (``fast`` or ``deep``)."""
+    def cancel_tier(
+        self,
+        tier: str,
+        *,
+        wait_s: float = 0.0,
+        epoch: int | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> float | None:
+        """Non-blockingly abort the active generation on ``tier`` (``fast`` or ``deep``).
+
+        When ``epoch`` or ``cancel_event`` is given, only aborts if the active slot still
+        matches that exact generation so a stale cleanup can never cancel a newer turn.
+        """
         with self._lock:
             gen = self._active.get(tier)
-        if gen is None:
-            return None
+            if gen is None:
+                return None
+            if epoch is not None and gen.epoch != epoch:
+                return None
+            if cancel_event is not None and gen.cancel_event is not cancel_event:
+                return None
         gen.abort(self._schedule_close)
         bounded_wait = min(max(0.0, float(wait_s)), _MAX_CANCEL_WAIT_S)
         if bounded_wait > 0.0:

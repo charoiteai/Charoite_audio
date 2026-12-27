@@ -101,6 +101,165 @@ extension VoiceModeService {
         ]
         return phrases.contains(normalized)
     }
+
+    /// Whether the global voice dialog dock should be displayed.
+    var isDockVisible: Bool {
+        phase != .idle || currentTurn != nil
+    }
+
+    /// True whenever Voice Mode owns or is about to re-open the microphone (blocks global dictation).
+    var blocksDictation: Bool {
+        phase.canCancel || autoListenCancel != nil || bargeInTailCancel != nil
+    }
+
+    // MARK: - Window / host lifecycle
+
+    /// Updates actual window/host visibility. Never auto-starts voice when a window becomes visible;
+    /// immediately tears down capture and worker when the last visible representation is lost.
+    func setHostVisible(_ id: UUID, visible: Bool) {
+        if visible {
+            activeHosts.insert(id)
+        } else {
+            let removed = activeHosts.remove(id) != nil
+            if removed && activeHosts.isEmpty {
+                stopImmediately(reason: .viewDisappeared)
+            }
+        }
+    }
+
+    var hasVisibleHost: Bool {
+        !activeHosts.isEmpty
+    }
+
+    // MARK: - Primary user actions
+
+    /// Start, resume, or stop the microphone before sending a turn.
+    func toggleRecordOrSend() {
+        switch phase {
+        case .idle, .error, .pausedForMeeting:
+            beginSessionAndRecord()
+        case .ready:
+            guard !isMeetingActive() else {
+                stopImmediately(reason: .meetingStarted)
+                return
+            }
+            guard !isDictationActive() else {
+                stopAndDiscardBargeInMonitor()
+                return
+            }
+            cancelAutoListen()
+            stopAndDiscardBargeInMonitor()
+            beginPermissionAndCapture(generation: sessionGeneration)
+        case .recording:
+            let startSample = capture?.currentTrimmedStartSample() ?? 0
+            finishRecordingAndSend(generation: sessionGeneration, fromSample: startSample)
+        case .startingProcess, .requestingPermission, .processing:
+            break
+        }
+    }
+
+    /// Interactive orb tap: starts or resumes listening, sends early while speaking,
+    /// or interrupts the assistant mid-answer and resumes after confirmed silence.
+    func handleOrbTap() {
+        switch phase {
+        case .idle, .error, .pausedForMeeting, .ready:
+            toggleRecordOrSend()
+        case .recording:
+            if speechDetected {
+                let startSample = capture?.currentTrimmedStartSample() ?? 0
+                finishRecordingAndSend(generation: sessionGeneration, fromSample: startSample)
+            } else {
+                pauseListening()
+            }
+        case .processing:
+            interruptAndListen()
+        case .startingProcess, .requestingPermission:
+            cancelCurrent()
+        }
+    }
+
+    /// Interrupts the current assistant answer in-process via a confirmed cancel barrier
+    /// (preserving conversation history and session no-lookup), then listens for the next question.
+    func interruptAndListen(keepBargeInCapture: Bool = false) {
+        guard phase == .processing else {
+            toggleRecordOrSend()
+            return
+        }
+        guard !isMeetingActive() else {
+            stopImmediately(reason: .meetingStarted)
+            return
+        }
+        guard !isDictationActive() else {
+            stopAndDiscardBargeInMonitor()
+            return
+        }
+        requestInProcessCancel(followUp: .listen, keepBargeInCapture: keepBargeInCapture)
+    }
+
+    func cancelTimeout() {
+        phaseTimeoutCancel?()
+        phaseTimeoutCancel = nil
+    }
+
+    func stopAndTakeCapture(fromSample: Int = 0) -> Data {
+        let cap = capture
+        capture = nil
+        let lock = captureLock
+        captureLock = nil
+        defer { try? lock?.close() }
+        return cap?.stopAndTakePCM(fromSample: fromSample) ?? Data()
+    }
+
+    func stopAndDiscardCapture() {
+        let cap = capture
+        capture = nil
+        cap?.stopAndDiscard()
+        let lock = captureLock
+        captureLock = nil
+        try? lock?.close()
+    }
+
+    func handleOutput(_ data: Data, generation gen: UInt64) {
+        guard gen == sessionGeneration else { return }
+        for event in parser.append(data) {
+            handleEvent(event, generation: gen)
+            guard gen == sessionGeneration else { return }
+        }
+    }
+
+    func handleSendFailure(generation gen: UInt64) {
+        guard gen == sessionGeneration else { return }
+        failAndTerminate(VoiceStatus.sendFailed)
+    }
+
+    /// Starting, recording and processing never overlap. Only the active phase owns a deadline.
+    func armTimeout(_ timeout: TimeInterval, for expected: Phase) {
+        guard phase == expected else { return }
+        cancelTimeout()
+        let gen = sessionGeneration
+        let op = operationToken
+        phaseTimeoutCancel = scheduleTimer(timeout) { [weak self] in
+            guard let self,
+                  self.phase == expected,
+                  gen == self.sessionGeneration,
+                  op == self.operationToken else {
+                return
+            }
+            self.phaseTimeoutCancel = nil
+            switch expected {
+            case .startingProcess:
+                let msg = self.awaitingNoLookupAck
+                    ? VoiceStatus.restoreFailed
+                    : VoiceStatus.startTimeout
+                self.failAndTerminate(msg)
+            case .recording:
+                self.handleRecordingWallClockLimit(generation: gen)
+            case .processing:
+                self.failAndTerminate(VoiceStatus.replyTimeout)
+            default: break
+            }
+        }
+    }
 }
 
 /// Resolve strings when the UI requests them, including after a language change.

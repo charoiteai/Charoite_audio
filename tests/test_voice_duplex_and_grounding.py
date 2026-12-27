@@ -1127,3 +1127,128 @@ def test_full_typed_results_skip_full_text_work(tmp_path, monkeypatch):
     monkeypatch.setattr(proj, "search_fts", lambda *a, **kw: pytest.fail("result is already full"))
     answer = bridge.query("Что решили по релизу Альфа?")
     assert len(answer.items) == 1 and answer.items[0].kind == "decision"
+
+
+def test_smart_turn_whisper_mel_features_right_aligned_and_3d_onnx_dispatch():
+    import numpy as np
+    from types import SimpleNamespace
+
+    from charoite_voice.duplex import extract_whisper_mel_features
+
+    # 1. Right-alignment: a 1 s tone must sit at the right edge (last 100 frames) after left zero-padding.
+    t = np.arange(16000, dtype=np.float32) / 16000.0
+    tone_1s = 0.4 * np.sin(2.0 * np.pi * 440.0 * t).astype(np.float32)
+    mel = extract_whisper_mel_features(tone_1s)
+    assert mel.shape == (1, 80, 800)
+    assert mel.dtype == np.float32
+    assert np.isfinite(mel).all()
+    assert float(mel[0, :, -80:].max()) > float(mel[0, :, :80].max()) + 0.5
+    assert float(mel[0, :, -80:].mean()) > float(mel[0, :, :80].mean()) + 0.05
+
+    # 2. Truncation (> 8 s) and NaN/Inf resilience keep exact (1, 80, 800) shape.
+    long_dirty = np.zeros(16000 * 10, dtype=np.float32)
+    long_dirty[100] = np.nan
+    long_dirty[-100] = np.inf
+    mel_long = extract_whisper_mel_features(long_dirty)
+    assert mel_long.shape == (1, 80, 800) and np.isfinite(mel_long).all()
+
+    # 3. Exact parity with HF WhisperFeatureExtractor(chunk_length=8, do_normalize=True) when installed.
+    try:
+        from transformers import WhisperFeatureExtractor
+    except ImportError:
+        WhisperFeatureExtractor = None
+    if WhisperFeatureExtractor is not None:
+        fe = WhisperFeatureExtractor(chunk_length=8)
+        left_padded = np.pad(tone_1s, (128000 - tone_1s.size, 0), mode="constant")
+        ref = fe(
+            left_padded,
+            sampling_rate=16000,
+            return_tensors="np",
+            padding="max_length",
+            max_length=128000,
+            truncation=True,
+            do_normalize=True,
+        )["input_features"]
+        assert float(np.max(np.abs(ref - mel))) < 1e-4
+
+    # 4. 3D ONNX session (Smart Turn v3.2) receives (1, 80, 800) mel tensor, not raw 1D PCM.
+    seen_shapes: list[tuple[int, ...]] = []
+    prob_box: list[float] = [0.82]
+    raw_output_box: list[object | None] = [None]
+
+    class _FakeSmartTurn3DSession:
+        def get_inputs(self):
+            return [SimpleNamespace(name="input_features", shape=[1, 80, 800])]
+
+        def run(self, _outputs, feed):
+            arr = feed["input_features"]
+            seen_shapes.append(tuple(arr.shape))
+            if raw_output_box[0] is not None:
+                return raw_output_box[0]
+            return [np.array([[prob_box[0]]], dtype=np.float32)]
+
+    det = EndOfTurnDetector(base_pause_s=0.42, continuation_pause_s=0.85, smart_turn_threshold=0.55)
+    det._load_attempted = True
+    det._onnx_session = _FakeSmartTurn3DSession()
+
+    d_complete = det.check(silence_s=0.25, audio_16k=tone_1s)
+    assert d_complete.complete is True
+    assert d_complete.reason == "smart_turn_onnx"
+    assert seen_shapes == [(1, 80, 800)]
+
+    prob_box[0] = 0.20
+    d_incomplete = det.check(silence_s=0.50, audio_16k=tone_1s)
+    assert d_incomplete.complete is False
+    assert d_incomplete.reason == "smart_turn_incomplete"
+
+    # Valid probability boundaries [0.0, 0.90, 1.0] preserve Smart Turn semantics.
+    prob_box[0] = 0.0
+    d_zero = det.check(silence_s=0.42, audio_16k=tone_1s)
+    assert d_zero.complete is False
+    assert d_zero.reason == "smart_turn_incomplete"
+    assert d_zero.confidence == 0.0
+
+    prob_box[0] = 0.90
+    d_ninety = det.check(silence_s=0.42, audio_16k=tone_1s)
+    assert d_ninety.complete is True
+    assert d_ninety.reason == "smart_turn_onnx"
+    assert d_ninety.confidence == pytest.approx(0.90, abs=1e-6)
+
+    prob_box[0] = 0.89996
+    d_sub90 = det.check(silence_s=0.42, audio_16k=tone_1s)
+    assert d_sub90.complete is True
+    assert d_sub90.reason == "smart_turn_onnx"
+    assert d_sub90.confidence < 0.90
+
+    prob_box[0] = 1.0
+    d_one = det.check(silence_s=0.42, audio_16k=tone_1s)
+    assert d_one.complete is True
+    assert d_one.reason == "smart_turn_onnx"
+    assert d_one.confidence == 1.0
+
+    # Out-of-range, non-finite, non-numeric, boolean, empty, multi-output, and multi-element
+    # ONNX outputs must NEVER be clamped or truncated: they fall back cleanly to deterministic
+    # pause rules (smart_turn_used=False).
+    for bad_score in (1.05, 1.2, 8.0, -0.2, float("nan"), float("inf"), float("-inf")):
+        prob_box[0] = bad_score
+        d_wait = det.check(silence_s=0.30, audio_16k=tone_1s)
+        assert d_wait.complete is False and d_wait.reason == "waiting_empty_text"
+        d_at_pause = det.check(silence_s=0.42, audio_16k=tone_1s)
+        assert d_at_pause.complete is True and d_at_pause.reason == "empty_text"
+
+    for bad_raw in (
+        [np.array([[True]], dtype=bool)],
+        [[True]],
+        [["0.95"]],
+        [[None]],
+        [],
+        [np.array([], dtype=np.float32)],
+        [np.array([[0.95, 0.05]], dtype=np.float32)],
+        [np.array([[0.95]], dtype=np.float32), np.array([[0.05]], dtype=np.float32)],
+    ):
+        raw_output_box[0] = bad_raw
+        d_wait = det.check(silence_s=0.30, audio_16k=tone_1s)
+        assert d_wait.complete is False and d_wait.reason == "waiting_empty_text"
+        d_fallback = det.check(silence_s=0.50, partial_text="Готово.", audio_16k=tone_1s)
+        assert d_fallback.complete is True and d_fallback.reason == "terminal_punctuation"
+    raw_output_box[0] = None

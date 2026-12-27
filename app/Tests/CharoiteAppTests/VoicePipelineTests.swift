@@ -4,7 +4,7 @@ import Darwin
 import XCTest
 @testable import CharoiteApp
 
-private extension VoicePCMBuffer {
+extension VoicePCMBuffer {
     /// Convenience helper for synthetic Float32 mono tests.
     func appendMonoFloat(_ mono: [Float], sampleRate: Double) {
         guard !mono.isEmpty, sampleRate.isFinite, sampleRate > 0 else { return }
@@ -753,6 +753,44 @@ final class VoicePipelineTests: XCTestCase {
 
         let parsed = VoiceEvent.parse(lineData: Data(#"{"type":"barge_in","action":"duck","state":"ducking","epoch":4}"#.utf8))
         XCTAssertEqual(parsed, .bargeIn(action: "duck", state: "ducking", epoch: 4))
+
+        // Smart Turn check_eot encoding + ready(smart_turn_available) + eot_result parsing.
+        let eotLine = try VoiceCommand.checkEOT(
+            requestId: "req-42",
+            silenceSeconds: 0.44,
+            pcmS16LE: Data([0x01, 0x02, 0x03, 0x04])
+        ).encodedLine()
+        let eotObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(eotLine.dropLast())) as? [String: Any])
+        XCTAssertEqual(eotObj["cmd"] as? String, "check_eot")
+        XCTAssertEqual(eotObj["request_id"] as? String, "req-42")
+        XCTAssertEqual((eotObj["silence_s"] as? NSNumber)?.doubleValue ?? -1, 0.44, accuracy: 0.0001)
+        XCTAssertEqual(eotObj["pcm_s16le"] as? String, Data([0x01, 0x02, 0x03, 0x04]).base64EncodedString())
+
+        let readyST = VoiceEvent.parse(lineData: Data(#"{"type":"ready","state":"idle","meeting_active":false,"smart_turn_available":true}"#.utf8))
+        XCTAssertEqual(readyST, .ready(state: "idle", meetingActive: false, smartTurnAvailable: true))
+        let eotEv = VoiceEvent.parse(lineData: Data(#"{"type":"eot_result","request_id":"req-42","complete":true,"probability":0.87,"smart_turn_used":true}"#.utf8))
+        XCTAssertEqual(eotEv, .eotResult(requestId: "req-42", complete: true, probability: 0.87, smartTurnUsed: true))
+        let eotZero = VoiceEvent.parse(lineData: Data(#"{"type":"eot_result","request_id":"req-42","complete":false,"probability":0.0,"smart_turn_used":true}"#.utf8))
+        XCTAssertEqual(eotZero, .eotResult(requestId: "req-42", complete: false, probability: 0.0, smartTurnUsed: true))
+        let eotSub90 = VoiceEvent.parse(lineData: Data(#"{"type":"eot_result","request_id":"req-42","complete":true,"probability":0.89996,"smart_turn_used":true}"#.utf8))
+        XCTAssertEqual(eotSub90, .eotResult(requestId: "req-42", complete: true, probability: 0.89996, smartTurnUsed: true))
+        let eotOne = VoiceEvent.parse(lineData: Data(#"{"type":"eot_result","request_id":"req-42","complete":true,"probability":1.0,"smart_turn_used":true}"#.utf8))
+        XCTAssertEqual(eotOne, .eotResult(requestId: "req-42", complete: true, probability: 1.0, smartTurnUsed: true))
+        let eotOOB = VoiceEvent.parse(lineData: Data(#"{"type":"eot_result","request_id":"req-42","complete":true,"probability":1.2,"smart_turn_used":true}"#.utf8))
+        XCTAssertEqual(eotOOB, .eotResult(requestId: "req-42", complete: true, probability: 1.2, smartTurnUsed: true))
+        for malformed in [
+            #"{"type":"eot_result","request_id":"req-42","complete":false,"smart_turn_used":true}"#,
+            #"{"type":"eot_result","request_id":"req-42","complete":false,"probability":null,"smart_turn_used":true}"#,
+            #"{"type":"eot_result","request_id":"req-42","complete":false,"probability":"0.2","smart_turn_used":true}"#,
+            #"{"type":"eot_result","request_id":"req-42","complete":false,"probability":true,"smart_turn_used":true}"#,
+        ] {
+            XCTAssertEqual(
+                VoiceEvent.parse(lineData: Data(malformed.utf8)),
+                .eotResult(requestId: "req-42", complete: false, probability: nil, smartTurnUsed: true)
+            )
+        }
+        let badEot = VoiceEvent.parse(lineData: Data(#"{"type":"eot_result","request_id":"req-42","complete":1}"#.utf8))
+        XCTAssertEqual(badEot, .ignored(type: "eot_result"))
     }
 
     func testVoiceBargeInDetectorIgnoresInitialWindowAndDistinguishesBackchannelFromInterrupt() {
@@ -791,6 +829,922 @@ final class VoicePipelineTests: XCTestCase {
         }
         XCTAssertEqual(interruptCount, 1)
         XCTAssertTrue(detector.interrupted)
+        XCTAssertNotNil(detector.speechOnsetSample)
+    }
+
+    func testVoicePCMBufferBargeInRingBufferIsBoundedAndPreservesSpeechPreRoll() {
+        let limitHits = SyncBox(0)
+        let interrupts = SyncBox(0)
+        let buf = VoicePCMBuffer(
+            bargeInConfig: VoiceBargeInDetector.Config(),
+            onLimitReached: { limitHits.mutate { $0 += 1 } },
+            onBargeInEvent: { event in
+                if case .interrupt = event {
+                    interrupts.mutate { $0 += 1 }
+                }
+            }
+        )
+
+        // Feed 35 seconds (> 30 s recording cap) of quiet ambient audio during long TTS playback.
+        // The ring buffer must stay O(1) bounded and never fire onLimitReached.
+        let ambientChunk = [Float](repeating: 0.002, count: 1_600) // 100 ms @ 16 kHz
+        for _ in 0..<350 {
+            buf.appendMonoFloat(ambientChunk, sampleRate: 16_000)
+        }
+        XCTAssertEqual(limitHits.get(), 0, "barge-in ring buffer must not hit the 30 s cap")
+        XCTAssertEqual(interrupts.get(), 0)
+
+        // User begins speaking over the assistant ("Нет, не пятница, а среда"): 400 ms loud speech.
+        let speechChunk = [Float](repeating: 0.35, count: 1_600)
+        for _ in 0..<4 {
+            buf.appendMonoFloat(speechChunk, sampleRate: 16_000)
+        }
+        XCTAssertEqual(interrupts.get(), 1)
+
+        // Simulate 2.3 s cancel barrier delay while the user continues speaking ("пятница, а среда..."):
+        // frozen pre-roll MUST NOT evict the opening words and MUST stay bounded by
+        // ringBufferDuration + postInterruptCapDuration without hitting the 30 s cap.
+        let duringCancelChunk = [Float](repeating: 0.45, count: 1_600)
+        for _ in 0..<23 {
+            buf.appendMonoFloat(duringCancelChunk, sampleRate: 16_000)
+        }
+        XCTAssertEqual(interrupts.get(), 1, "interrupt callback must fire only once")
+        XCTAssertEqual(limitHits.get(), 0, "continuous capture during cancel must not hit 30 s cap")
+
+        XCTAssertTrue(buf.promoteBargeInToRecording(endpointConfig: VoiceSpeechEndpoint.Config()))
+        let preRoll = buf.takeDataAndReset(fromSample: 0)
+        let biCfg = VoiceBargeInDetector.Config()
+        let maxPostBytes = Int((biCfg.ringBufferDuration + biCfg.postInterruptCapDuration) * VoicePCMBuffer.targetSampleRate) * 2
+        XCTAssertEqual(preRoll.count % 2, 0)
+        XCTAssertLessThanOrEqual(preRoll.count, maxPostBytes, "post-interrupt buffer must stay O(1) bounded")
+        // Preserves ~0.55 s pre-roll + 0.40 s onset speech + 2.30 s spoken during 2.3 s cancel ACK (~3.25 s total).
+        XCTAssertGreaterThanOrEqual(preRoll.count, Int(3.10 * VoicePCMBuffer.targetSampleRate) * 2)
+
+        let samples = decodeLEInt16(preRoll)
+        let onsetRegion = Array(samples[Int(0.55 * 16_000)..<Int(0.90 * 16_000)])
+        XCTAssertGreaterThan(rms(onsetRegion) / 32768.0, 0.25, "opening words before interrupt must never be evicted on 2.3 s cancel ACK")
+        let tailSlice = Array(samples.suffix(Int(0.40 * VoicePCMBuffer.targetSampleRate)))
+        XCTAssertGreaterThan(rms(tailSlice) / 32768.0, 0.38, "tail of pre-roll must include syllables spoken during cancel wait")
+    }
+
+    func testVoicePCMBufferBargeInLinksBurstsForF1MilenaQwenAndIgnoresSingleUgu() {
+        func runPhrase(
+            segmentsMs: [(Int, Int)],
+            totalPhraseMs: Int,
+            postCancelMs: Int
+        ) -> (interruptAtMs: Int?, preRoll: Data) {
+            let sr = 16_000
+            let warmUpMs = 300
+            let interruptMs = SyncBox<Int?>(nil)
+            let buf = VoicePCMBuffer(
+                bargeInConfig: VoiceBargeInDetector.Config(),
+                onBargeInEvent: { event in
+                    if case .interrupt = event {
+                        interruptMs.mutate { current in
+                            if current == nil { current = -1 }
+                        }
+                    }
+                }
+            )
+            // 300 ms quiet warm-up past ignoreInitialDuration (220 ms) as in live assistant playback.
+            let chunkMs = 20
+            let chunkSamples = sr * chunkMs / 1000
+            let ambient = [Float](repeating: 0.002, count: chunkSamples)
+            for _ in 0..<(warmUpMs / chunkMs) {
+                buf.appendMonoFloat(ambient, sampleRate: Double(sr))
+            }
+            var detectedAt: Int?
+            let endMs = totalPhraseMs + postCancelMs
+            var tMs = 0
+            while tMs < endMs {
+                var chunk = [Float](repeating: 0.002, count: chunkSamples)
+                for i in 0..<chunkSamples {
+                    let sampleMs = tMs + (i * 1000) / sr
+                    for (lo, hi) in segmentsMs where sampleMs >= lo && sampleMs < hi {
+                        chunk[i] = 0.32
+                        break
+                    }
+                }
+                buf.appendMonoFloat(chunk, sampleRate: Double(sr))
+                if detectedAt == nil, interruptMs.get() != nil {
+                    detectedAt = tMs + chunkMs
+                }
+                tMs += chunkMs
+            }
+            let promoted = buf.promoteBargeInToRecording(endpointConfig: VoiceSpeechEndpoint.Config())
+            return (detectedAt, promoted ? buf.takeDataAndReset(fromSample: 0) : Data())
+        }
+
+        // 1. F1 "Нет, не пятница, а среда": 40-250, 600-1070, 1210-1270, 1550-1990 ms + 2.3 s cancel wait.
+        let f1 = runPhrase(
+            segmentsMs: [(40, 250), (600, 1070), (1210, 1270), (1550, 1990)],
+            totalPhraseMs: 2050,
+            postCancelMs: 2300
+        )
+        XCTAssertNotNil(f1.interruptAtMs)
+        XCTAssertLessThanOrEqual(f1.interruptAtMs ?? 9999, 1050, "F1 must interrupt on second burst, not at 1940 ms")
+        let f1Samples = decodeLEInt16(f1.preRoll)
+        let f1DurationMs = (f1Samples.count * 1000) / 16_000
+        XCTAssertGreaterThanOrEqual(f1DurationMs, 4_200, "F1 must keep opening 'Нет' + full phrase + 2.3 s cancel wait")
+        // Opening burst ("Нет", 40-250 ms) is inside the first 600 ms of the preserved buffer.
+        let f1Head = Array(f1Samples.prefix(Int(0.60 * 16_000)))
+        XCTAssertGreaterThan(rms(f1Head) / 32768.0, 0.12, "F1 opening burst must be preserved intact")
+
+        // 2. Milena "Нет, не пятница, а среда": 10-210, 510-1370, 1580-2080 ms.
+        let milena = runPhrase(
+            segmentsMs: [(10, 210), (510, 1370), (1580, 2080)],
+            totalPhraseMs: 2100,
+            postCancelMs: 400
+        )
+        XCTAssertNotNil(milena.interruptAtMs)
+        XCTAssertLessThanOrEqual(milena.interruptAtMs ?? 9999, 950, "Milena must interrupt on second burst")
+        let milenaHead = Array(decodeLEInt16(milena.preRoll).prefix(Int(0.60 * 16_000)))
+        XCTAssertGreaterThan(rms(milenaHead) / 32768.0, 0.12, "Milena opening burst must be preserved intact")
+
+        // 3. Qwen "Нет, не пятница, а среда": 40-340, 870-1670 ms (530 ms pause after "Нет").
+        let qwen = runPhrase(
+            segmentsMs: [(40, 340), (870, 1670)],
+            totalPhraseMs: 1700,
+            postCancelMs: 400
+        )
+        XCTAssertNotNil(qwen.interruptAtMs)
+        XCTAssertLessThanOrEqual(qwen.interruptAtMs ?? 9999, 1300, "Qwen 530 ms comma pause must preserve opening onset")
+        let qwenHead = Array(decodeLEInt16(qwen.preRoll).prefix(Int(0.70 * 16_000)))
+        XCTAssertGreaterThan(rms(qwenHead) / 32768.0, 0.14, "Qwen opening 'Нет' must be preserved intact")
+
+        // 4. Single "угу" (330 ms) followed by silence must NEVER interrupt.
+        let ugu = runPhrase(
+            segmentsMs: [(40, 370)],
+            totalPhraseMs: 1200,
+            postCancelMs: 0
+        )
+        XCTAssertNil(ugu.interruptAtMs, "single 330 ms backchannel ('угу') must not interrupt playback")
+
+        // 5. Two separate short "угу" (320 ms each, 450 ms pause <= 650 ms) must NOT sum into interrupt.
+        let twoUgu = runPhrase(
+            segmentsMs: [(40, 360), (810, 1130)],
+            totalPhraseMs: 1800,
+            postCancelMs: 0
+        )
+        XCTAssertNil(twoUgu.interruptAtMs, "two separate short 'угу' bursts must not sum into interrupt")
+
+        // 5b. Chopped multi-word correction (200, 100, 300, 300 ms with 150 ms pauses) confirms via
+        //     >=3 substantive bursts & >=0.60 s active speech (no silence added), keeping opening burst.
+        let chopped = runPhrase(
+            segmentsMs: [(40, 240), (390, 490), (640, 940), (1090, 1390)],
+            totalPhraseMs: 1500,
+            postCancelMs: 300
+        )
+        XCTAssertNotNil(chopped.interruptAtMs, "chopped 200/100/300/300 ms correction must interrupt")
+        XCTAssertLessThanOrEqual(chopped.interruptAtMs ?? 9999, 1300)
+        let choppedHead = Array(decodeLEInt16(chopped.preRoll).prefix(Int(0.65 * 16_000)))
+        XCTAssertGreaterThan(rms(choppedHead) / 32768.0, 0.12, "chopped correction must preserve opening 200 ms burst")
+
+        // 5c. Short noise clicks (6 x 50 ms with 150 ms pauses) and long gap (> 650 ms) must NOT interrupt.
+        let clicks = runPhrase(
+            segmentsMs: [(40, 90), (240, 290), (440, 490), (640, 690), (840, 890), (1040, 1090)],
+            totalPhraseMs: 1400,
+            postCancelMs: 0
+        )
+        XCTAssertNil(clicks.interruptAtMs, "short <80 ms clicks must never satisfy multi-burst threshold")
+        let longGap = runPhrase(
+            segmentsMs: [(40, 240), (390, 590), (1300, 1550)],
+            totalPhraseMs: 1800,
+            postCancelMs: 0
+        )
+        XCTAssertNil(longGap.interruptAtMs, "gap > 650 ms must reset multi-burst accumulator")
+
+        // 6. hasActiveSpeechCandidate stays true during a live burst, through a linked intra-phrase
+        //    pause (<= 650 ms), and when an interrupt was already captured on the audio thread;
+        //    expiry emits .candidateExpired and clears candidate cleanly.
+        var det = VoiceBargeInDetector()
+        let f10ms = 160
+        for _ in 0..<25 { _ = det.ingest(rms: 0.002, sampleCount: f10ms) }
+        XCTAssertFalse(det.hasActiveSpeechCandidate)
+        for _ in 0..<15 { _ = det.ingest(rms: 0.20, sampleCount: f10ms) }
+        XCTAssertTrue(det.hasActiveSpeechCandidate)
+        for _ in 0..<15 { _ = det.ingest(rms: 0.002, sampleCount: f10ms) }
+        XCTAssertTrue(det.hasActiveSpeechCandidate, "linked intra-phrase pause must preserve candidate")
+        var sawExpired = false
+        for _ in 0..<55 {
+            if det.ingest(rms: 0.002, sampleCount: f10ms) == .candidateExpired {
+                sawExpired = true
+            }
+        }
+        XCTAssertTrue(sawExpired, "linked pause expiry must emit .candidateExpired")
+        XCTAssertFalse(det.hasActiveSpeechCandidate, "expired linked pause must clear candidate")
+        for _ in 0..<38 { _ = det.ingest(rms: 0.25, sampleCount: f10ms) }
+        XCTAssertTrue(det.interrupted)
+        XCTAssertTrue(det.hasConfirmedInterrupt)
+        XCTAssertTrue(det.hasActiveSpeechCandidate, "captured audio-thread interrupt must never look like silence")
+    }
+
+    func testVoicePCMBufferExpiredPrefixFloorBoundsSnapshotManualStopAndOverflow() {
+        let sr = 16_000
+        let quiet = [Float](repeating: 0.002, count: sr / 10)   // 100 ms
+        let oldUgu = [Float](repeating: 0.60, count: sr / 10)   // distinct high amplitude 0.60
+        let newSpeech = [Float](repeating: 0.22, count: sr / 10) // distinct moderate amplitude 0.22
+
+        // 1. Expired unconfirmed "угу" sets floor under lock across currentTrimmedStartSample,
+        //    snapshotRecentPCM (check_eot), and manual/forced takeDataAndReset(fromSample: 0).
+        let buf = VoicePCMBuffer(bargeInConfig: VoiceBargeInDetector.Config())
+        for _ in 0..<3 { buf.appendMonoFloat(quiet, sampleRate: Double(sr)) }
+        for _ in 0..<2 { buf.appendMonoFloat(oldUgu, sampleRate: Double(sr)) } // 200 ms "угу"
+        var epCfg = VoiceSpeechEndpoint.Config()
+        epCfg.ignoreInitialDuration = 0.0
+        XCTAssertTrue(buf.promoteBargeInToRecording(endpointConfig: epCfg))
+        for _ in 0..<8 { buf.appendMonoFloat(quiet, sampleRate: Double(sr)) } // 800 ms > 650 ms expires prefix
+
+        let floorWithoutSpeech = buf.currentTrimmedStartSample()
+        XCTAssertGreaterThan(floorWithoutSpeech, 0, "currentTrimmedStartSample must expose expired floor without speechDetected")
+        let snapQuiet = decodeLEInt16(buf.snapshotRecentPCM(maxSeconds: 8.0))
+        let maxQuiet = snapQuiet.map { abs(Int($0)) }.max() ?? 0
+        XCTAssertLessThan(Double(maxQuiet) / 32768.0, 0.05, "snapshotRecentPCM must exclude expired 0.60 'угу'")
+
+        // Speak new question at 0.22 amplitude: both snapshotRecentPCM and takeDataAndReset(fromSample: 0)
+        // preserve the 0.22 question cleanly while excluding 0.60 "угу".
+        for _ in 0..<4 { buf.appendMonoFloat(newSpeech, sampleRate: Double(sr)) }
+        for _ in 0..<3 { buf.appendMonoFloat(quiet, sampleRate: Double(sr)) }
+        let snapNew = decodeLEInt16(buf.snapshotRecentPCM(maxSeconds: 8.0))
+        let snapMax = Double(snapNew.map { abs(Int($0)) }.max() ?? 0) / 32768.0
+        XCTAssertLessThan(snapMax, 0.35, "check_eot snapshot must never contain expired 0.60 'угу'")
+        XCTAssertGreaterThan(rms(snapNew) / 32768.0, 0.08, "check_eot snapshot must keep new 0.22 speech intact")
+
+        let manualPCM = decodeLEInt16(buf.takeDataAndReset(fromSample: 0))
+        let manualMax = Double(manualPCM.map { abs(Int($0)) }.max() ?? 0) / 32768.0
+        XCTAssertLessThan(manualMax, 0.35, "forced stop fromSample=0 must never return expired 0.60 'угу'")
+        XCTAssertGreaterThan(rms(manualPCM) / 32768.0, 0.08, "forced stop must keep new 0.22 speech intact")
+
+        // 2. Boundary / overflow safety: fromSample at end, past end, and Int.max return empty Data (never whole buffer).
+        for sampleOffset in [3_200, 5_000, Int.max] {
+            let b = VoicePCMBuffer(endpointConfig: epCfg)
+            for _ in 0..<2 { b.appendMonoFloat(newSpeech, sampleRate: Double(sr)) } // 3_200 samples
+            XCTAssertTrue(b.takeDataAndReset(fromSample: sampleOffset).isEmpty, "OOB/Int.max fromSample must return empty Data")
+        }
+
+        // 3. Normal recording (no expired prefix) keeps full onset and recent context intact.
+        let normal = VoicePCMBuffer(endpointConfig: epCfg)
+        for _ in 0..<2 { normal.appendMonoFloat(quiet, sampleRate: Double(sr)) }
+        for _ in 0..<3 { normal.appendMonoFloat(newSpeech, sampleRate: Double(sr)) }
+        let normalSnap = decodeLEInt16(normal.snapshotRecentPCM(maxSeconds: 8.0))
+        XCTAssertGreaterThanOrEqual(normalSnap.count, Int(0.45 * Double(sr)))
+        XCTAssertGreaterThan(rms(normalSnap) / 32768.0, 0.12)
+        let normalOut = decodeLEInt16(normal.takeDataAndReset(fromSample: 0))
+        XCTAssertGreaterThanOrEqual(normalOut.count, Int(0.45 * Double(sr)))
+    }
+
+    func testVoicePCMBufferSlowMultiBurstRetainsFirstWordClickDoesNotResetPauseAndExpiredPromotesClean() {
+        let sr = 16_000
+        let chunkMs = 20
+        let chunkSamples = sr * chunkMs / 1000
+        func feed(_ buf: VoicePCMBuffer, amp: Float, ms: Int) {
+            let chunk = [Float](repeating: amp, count: chunkSamples)
+            for _ in 0..<(ms / chunkMs) { buf.appendMonoFloat(chunk, sampleRate: Double(sr)) }
+        }
+
+        // 1. Slow 200/100/200/100 ms with 600/600/600 ms pauses (20 ms chunks) confirms at ~2.4 s,
+        //    retains Burst 1's 0.62 marker despite 2.0 s passive ring, and survives 2.4 s cancel wait.
+        let slowInterrupts = SyncBox(0)
+        let slowLimits = SyncBox(0)
+        let slowBuf = VoicePCMBuffer(
+            bargeInConfig: VoiceBargeInDetector.Config(),
+            onLimitReached: { slowLimits.mutate { $0 += 1 } },
+            onBargeInEvent: { event in if case .interrupt = event { slowInterrupts.mutate { $0 += 1 } } }
+        )
+        feed(slowBuf, amp: 0.002, ms: 2_500) // passive ring stays bounded at 2.0 s
+        feed(slowBuf, amp: 0.62, ms: 200)    // distinct marker on first word
+        feed(slowBuf, amp: 0.002, ms: 600)
+        feed(slowBuf, amp: 0.26, ms: 100)
+        feed(slowBuf, amp: 0.002, ms: 600)
+        feed(slowBuf, amp: 0.26, ms: 200)
+        feed(slowBuf, amp: 0.002, ms: 600)
+        feed(slowBuf, amp: 0.26, ms: 100)    // 2.4 s -> multiBurst interrupt
+        XCTAssertEqual(slowInterrupts.get(), 1, "200/100/200/100 with 600 ms pauses must interrupt at ~2.4 s")
+        feed(slowBuf, amp: 0.24, ms: 2_400)  // full cancel-barrier wait headroom preserved
+        XCTAssertEqual(slowLimits.get(), 0, "cancel wait after 2.4 s multi-burst must not overflow cap")
+        XCTAssertTrue(slowBuf.promoteBargeInToRecording(endpointConfig: VoiceSpeechEndpoint.Config()))
+        let slowSamples = decodeLEInt16(slowBuf.takeDataAndReset(fromSample: 0))
+        let openingMax = Double(slowSamples.prefix(Int(0.90 * Double(sr))).map { abs(Int($0)) }.max() ?? 0) / 32768.0
+        XCTAssertGreaterThan(openingMax, 0.50, "first word 0.62 marker must survive 2.4 s multi-burst + 2.4 s wait")
+        XCTAssertGreaterThanOrEqual((slowSamples.count * 1000) / sr, 5_100)
+
+        // 2. 20 ms click (< minLinked) after 600 ms silence must NOT reset pause or resurrect old "угу"
+        //    in either VoiceBargeInDetector or PromotedCandidate (including a series of 20 ms clicks).
+        let clickBuf = VoicePCMBuffer(bargeInConfig: VoiceBargeInDetector.Config())
+        feed(clickBuf, amp: 0.002, ms: 300)
+        feed(clickBuf, amp: 0.60, ms: 200)  // old "угу"
+        feed(clickBuf, amp: 0.002, ms: 600)
+        feed(clickBuf, amp: 0.30, ms: 20)   // 20 ms click < 30 ms minLinked
+        feed(clickBuf, amp: 0.002, ms: 450)
+        XCTAssertFalse(clickBuf.hasActiveBargeInSpeechCandidate(), "20 ms click must not reset 600 ms silence")
+        feed(clickBuf, amp: 0.22, ms: 400)  // real speech interrupts fresh without old "угу"
+        XCTAssertTrue(clickBuf.hasConfirmedBargeInInterrupt())
+        XCTAssertTrue(clickBuf.promoteBargeInToRecording(endpointConfig: VoiceSpeechEndpoint.Config()))
+        let clickSamples = decodeLEInt16(clickBuf.takeDataAndReset(fromSample: 0))
+        let clickMax = Double(clickSamples.map { abs(Int($0)) }.max() ?? 0) / 32768.0
+        XCTAssertLessThan(clickMax, 0.35, "old 0.60 'угу' must not be resurrected through 20 ms click")
+
+        var epCfg = VoiceSpeechEndpoint.Config()
+        epCfg.ignoreInitialDuration = 0.0
+        let promoClick = VoicePCMBuffer(bargeInConfig: VoiceBargeInDetector.Config())
+        feed(promoClick, amp: 0.002, ms: 300)
+        feed(promoClick, amp: 0.60, ms: 200)
+        XCTAssertTrue(promoClick.promoteBargeInToRecording(endpointConfig: epCfg))
+        feed(promoClick, amp: 0.002, ms: 300)
+        for _ in 0..<3 {
+            feed(promoClick, amp: 0.30, ms: 20)
+            feed(promoClick, amp: 0.002, ms: 160)
+        }
+        feed(promoClick, amp: 0.22, ms: 400)
+        let promoMax = Double(decodeLEInt16(promoClick.snapshotRecentPCM(maxSeconds: 8.0)).map { abs(Int($0)) }.max() ?? 0) / 32768.0
+        XCTAssertLessThan(promoMax, 0.35, "series of 20 ms clicks in PromotedCandidate must not keep old 0.60 'угу'")
+
+        // 3. Candidate expiring right before promoteBargeInToRecording lock starts normal recording from clean buffer.
+        let expBuf = VoicePCMBuffer(bargeInConfig: VoiceBargeInDetector.Config())
+        feed(expBuf, amp: 0.002, ms: 300)
+        feed(expBuf, amp: 0.60, ms: 200)
+        XCTAssertTrue(expBuf.hasActiveBargeInSpeechCandidate())
+        feed(expBuf, amp: 0.002, ms: 700) // expires before promote acquires lock
+        XCTAssertFalse(expBuf.hasActiveBargeInSpeechCandidate())
+        XCTAssertTrue(expBuf.promoteBargeInToRecording(endpointConfig: epCfg))
+        XCTAssertTrue(expBuf.snapshotRecentPCM(maxSeconds: 8.0).isEmpty, "expired promotion must start from clean empty buffer")
+        XCTAssertTrue(expBuf.takeDataAndReset(fromSample: 0).isEmpty, "manual stop right after expired promotion must not return old 'угу'")
+    }
+
+    func testVoiceBargeInWindowRollPreservesDuckEndedLatestBurstAndBlocksOldUgu() {
+        let sr = 16_000
+        let f10 = sr / 100
+        func feed10(_ buf: VoicePCMBuffer, amp: Float, ms: Int) {
+            let chunk = [Float](repeating: amp, count: f10)
+            for _ in 0..<(ms / 10) { buf.appendMonoFloat(chunk, sampleRate: Double(sr)) }
+        }
+
+        // 1. 10 ms PCM, bursts 200/100/100/100 ms with 630/630/620 ms silence (total 500 ms < 600 ms):
+        //    at 2.51 s gap > 120 and window > 2500 collide -> must emit .backchannelEnded (never drop duck),
+        //    roll window forward to Burst 4 (0.48 marker), drop Bursts 1..3 (0.62 marker), and keep Burst 4
+        //    when continuation arrives 300 ms later. Also check +/-1 frame boundaries (620 vs 630 ms).
+        for pause3 in [610, 620, 630] {
+            let events = SyncBox<[VoiceBargeInDetector.Event]>([])
+            let buf = VoicePCMBuffer(
+                bargeInConfig: VoiceBargeInDetector.Config(),
+                onBargeInEvent: { ev in events.mutate { $0.append(ev) } }
+            )
+            feed10(buf, amp: 0.002, ms: 300)
+            feed10(buf, amp: 0.62, ms: 200)
+            feed10(buf, amp: 0.002, ms: 630)
+            feed10(buf, amp: 0.62, ms: 100)
+            feed10(buf, amp: 0.002, ms: 630)
+            feed10(buf, amp: 0.62, ms: 100)
+            feed10(buf, amp: 0.002, ms: pause3)
+            feed10(buf, amp: 0.48, ms: 100) // Burst 4 triggers duck, total 500 ms -> no interrupt
+            XCTAssertFalse(buf.hasConfirmedBargeInInterrupt(), "500 ms total must not falsely interrupt")
+            feed10(buf, amp: 0.002, ms: 300) // crosses 2.50/2.51 s boundary
+            let evList = events.get()
+            let duckCount = evList.filter { if case .duck = $0 { return true }; return false }.count
+            let endCount = evList.filter { if case .backchannelEnded = $0 { return true }; return false }.count
+            XCTAssertEqual(duckCount, 4, "all 4 bursts >= 100 ms ducked (pause3=\(pause3))")
+            XCTAssertEqual(endCount, 4, "every duck including Burst 4 at 2.51 s must emit backchannelEnded (pause3=\(pause3))")
+            XCTAssertTrue(buf.hasActiveBargeInSpeechCandidate(), "Burst 4 must carry forward into new window")
+
+            // Continuation 300 ms after Burst 4 confirms with Burst 4 (0.48) preserved and Bursts 1..3 (0.62) dropped.
+            feed10(buf, amp: 0.24, ms: 400)
+            XCTAssertTrue(buf.hasConfirmedBargeInInterrupt())
+            XCTAssertTrue(buf.promoteBargeInToRecording(endpointConfig: VoiceSpeechEndpoint.Config()))
+            let samples = decodeLEInt16(buf.takeDataAndReset(fromSample: 0))
+            let peak = Double(samples.map { abs(Int($0)) }.max() ?? 0) / 32768.0
+            XCTAssertLessThan(peak, 0.56, "older 0.62 bursts from expired window must be dropped (pause3=\(pause3))")
+            XCTAssertGreaterThan(peak, 0.40, "carried-over Burst 4 (0.48) must be preserved (pause3=\(pause3))")
+        }
+
+        // 2. Single-block event collapsing: .backchannelEnded followed by .candidateExpired in ONE 64 ms
+        //    (1024-sample) block must never lose .backchannelEnded.
+        var shortCfg = VoiceBargeInDetector.Config()
+        shortCfg.phraseLinkGapDuration = 0.14
+        let blockEvents = SyncBox<[VoiceBargeInDetector.Event]>([])
+        let blockBuf = VoicePCMBuffer(
+            bargeInConfig: shortCfg,
+            onBargeInEvent: { ev in blockEvents.mutate { $0.append(ev) } }
+        )
+        feed10(blockBuf, amp: 0.002, ms: 300)
+        feed10(blockBuf, amp: 0.30, ms: 120)
+        feed10(blockBuf, amp: 0.002, ms: 110) // 110 ms silence so next 64 ms crosses BOTH 120 ms gap AND 140 ms link!
+        blockBuf.appendMonoFloat([Float](repeating: 0.002, count: 1_024), sampleRate: Double(sr))
+        XCTAssertFalse(blockBuf.hasActiveBargeInSpeechCandidate())
+        if case .backchannelEnded = blockEvents.get().last {} else {
+            XCTFail("64 ms block crossing gap + expiry must preserve backchannelEnded, got \(blockEvents.get())")
+        }
+
+        // 3. Same 200/100/100/100 window roll AFTER turn_done handoff (VoiceSpeechEndpoint.PromotedCandidate):
+        //    old 0.62 bursts are trimmed out, Burst 4 (0.48) + continuation (+300 ms) are preserved.
+        var epCfg = VoiceSpeechEndpoint.Config()
+        epCfg.ignoreInitialDuration = 0.0
+        let commitStart = SyncBox<Int?>(nil)
+        let postBuf = VoicePCMBuffer(bargeInConfig: VoiceBargeInDetector.Config())
+        feed10(postBuf, amp: 0.002, ms: 300)
+        feed10(postBuf, amp: 0.62, ms: 200)
+        feed10(postBuf, amp: 0.002, ms: 630)
+        feed10(postBuf, amp: 0.62, ms: 100)
+        feed10(postBuf, amp: 0.002, ms: 630)
+        feed10(postBuf, amp: 0.62, ms: 100)
+        XCTAssertTrue(postBuf.promoteBargeInToRecording(
+            endpointConfig: epCfg,
+            onAutoCommit: { start in commitStart.mutate { $0 = start } }
+        ))
+        feed10(postBuf, amp: 0.002, ms: 620)
+        feed10(postBuf, amp: 0.48, ms: 100) // Burst 4 finishes at 2.38 s
+        feed10(postBuf, amp: 0.002, ms: 300) // crosses 2.51 s -> rolls to Burst 4, drops 0.62 bursts
+        feed10(postBuf, amp: 0.24, ms: 400) // continuation confirms
+        feed10(postBuf, amp: 0.002, ms: 1_200)
+        let startIdx = commitStart.get() ?? -1
+        XCTAssertGreaterThan(startIdx, 0, "rolled window after turn_done must trim expired 0.62 bursts")
+        let postSamples = decodeLEInt16(postBuf.takeDataAndReset(fromSample: startIdx))
+        let postPeak = Double(postSamples.map { abs(Int($0)) }.max() ?? 0) / 32768.0
+        XCTAssertLessThan(postPeak, 0.56, "expired 0.62 bursts must be trimmed after turn_done roll")
+        XCTAssertGreaterThan(postPeak, 0.40, "Burst 4 (0.48) must be preserved after turn_done roll")
+    }
+
+    func testVoiceWindowRollFloorMidBurstAndShortLinkedBeginningBeforeAndAfterTurnDone() {
+        let sr = 16_000
+        let f10 = sr / 100
+        func feed10(_ buf: VoicePCMBuffer, amp: Float, ms: Int) {
+            let chunk = [Float](repeating: amp, count: f10)
+            for _ in 0..<(ms / 10) { buf.appendMonoFloat(chunk, sampleRate: Double(sr)) }
+        }
+        func peakOf(_ data: Data) -> Double {
+            Double(decodeLEInt16(data).map { abs(Int($0)) }.max() ?? 0) / 32768.0
+        }
+        var epCfg = VoiceSpeechEndpoint.Config()
+        epCfg.ignoreInitialDuration = 0.0
+
+        // 1. Short gap (480 ms < 550 ms preRoll): 200/100/100/100 through 630/630/480, then 300 ms + 420 ms.
+        //    Dropped Burst 3 (0.62 @ [1.56, 1.66]) must NEVER leak before turn_done, across roll->handoff, or after turn_done.
+        let detBuf = VoicePCMBuffer(bargeInConfig: VoiceBargeInDetector.Config())
+        feed10(detBuf, amp: 0.002, ms: 300)
+        feed10(detBuf, amp: 0.62, ms: 200); feed10(detBuf, amp: 0.002, ms: 630)
+        feed10(detBuf, amp: 0.62, ms: 100); feed10(detBuf, amp: 0.002, ms: 630)
+        feed10(detBuf, amp: 0.62, ms: 100); feed10(detBuf, amp: 0.002, ms: 480)
+        feed10(detBuf, amp: 0.48, ms: 100); feed10(detBuf, amp: 0.002, ms: 300)
+        feed10(detBuf, amp: 0.24, ms: 420)
+        XCTAssertTrue(detBuf.hasConfirmedBargeInInterrupt())
+        XCTAssertTrue(detBuf.promoteBargeInToRecording(endpointConfig: epCfg))
+        let detPeak = peakOf(detBuf.takeDataAndReset(fromSample: 0))
+        XCTAssertLessThan(detPeak, 0.56, "dropped 0.62 Burst 3 must not leak when gap=480ms < 550ms preRoll")
+        XCTAssertGreaterThan(detPeak, 0.40, "Burst 4 (0.48) must stay intact")
+
+        // 1b. Promote right AFTER roll (at 2.52 s), then finish remaining 20 ms pause + 420 ms speech.
+        let rollPromoteCommit = SyncBox<Int?>(nil)
+        let rollPromoteBuf = VoicePCMBuffer(bargeInConfig: VoiceBargeInDetector.Config())
+        feed10(rollPromoteBuf, amp: 0.002, ms: 300)
+        feed10(rollPromoteBuf, amp: 0.62, ms: 200); feed10(rollPromoteBuf, amp: 0.002, ms: 630)
+        feed10(rollPromoteBuf, amp: 0.62, ms: 100); feed10(rollPromoteBuf, amp: 0.002, ms: 630)
+        feed10(rollPromoteBuf, amp: 0.62, ms: 100); feed10(rollPromoteBuf, amp: 0.002, ms: 480)
+        feed10(rollPromoteBuf, amp: 0.48, ms: 100); feed10(rollPromoteBuf, amp: 0.002, ms: 280) // crosses 2.51 s roll
+        XCTAssertTrue(rollPromoteBuf.promoteBargeInToRecording(
+            endpointConfig: epCfg,
+            onAutoCommit: { s in rollPromoteCommit.mutate { $0 = s } }
+        ))
+        feed10(rollPromoteBuf, amp: 0.002, ms: 20)
+        feed10(rollPromoteBuf, amp: 0.24, ms: 420)
+        feed10(rollPromoteBuf, amp: 0.002, ms: 1_200)
+        let rpPeak = peakOf(rollPromoteBuf.takeDataAndReset(fromSample: rollPromoteCommit.get() ?? 0))
+        XCTAssertLessThan(rpPeak, 0.56, "promotion right after roll must exclude dropped 0.62 Burst 3")
+        XCTAssertGreaterThan(rpPeak, 0.40, "promotion right after roll must preserve 0.48 Burst 4")
+
+        // 2. Mid-burst expiry sweep: B1[0,.2], B2[.8,.9], B3[1.45,1.55], B4[1.77,1.87], 420 ms at 2.48..2.52 (+ 2.53 negative).
+        for tStartMs in [2_480, 2_490, 2_500, 2_510, 2_520, 2_530] {
+            let pause4Ms = tStartMs - 1_870
+            let shouldKeepB4 = tStartMs <= 2_520
+
+            // 2a. Before turn_done (detector).
+            let dBuf = VoicePCMBuffer(bargeInConfig: VoiceBargeInDetector.Config())
+            feed10(dBuf, amp: 0.002, ms: 300)
+            feed10(dBuf, amp: 0.62, ms: 200); feed10(dBuf, amp: 0.002, ms: 600)
+            feed10(dBuf, amp: 0.62, ms: 100); feed10(dBuf, amp: 0.002, ms: 550)
+            feed10(dBuf, amp: 0.62, ms: 100); feed10(dBuf, amp: 0.002, ms: 220)
+            feed10(dBuf, amp: 0.48, ms: 100); feed10(dBuf, amp: 0.002, ms: pause4Ms)
+            feed10(dBuf, amp: 0.24, ms: 420)
+            XCTAssertTrue(dBuf.hasConfirmedBargeInInterrupt(), "detector must confirm at tStart=\(tStartMs)")
+            XCTAssertTrue(dBuf.promoteBargeInToRecording(endpointConfig: epCfg))
+            let dPeak = peakOf(dBuf.takeDataAndReset(fromSample: 0))
+            XCTAssertLessThan(dPeak, 0.56, "detector must exclude 0.62 B3 at tStart=\(tStartMs)")
+            if shouldKeepB4 {
+                XCTAssertGreaterThan(dPeak, 0.40, "detector must keep 0.48 B4 at tStart=\(tStartMs)")
+            } else {
+                XCTAssertLessThan(dPeak, 0.35, "detector must drop 0.48 B4 when pause > 650 ms (tStart=\(tStartMs))")
+            }
+
+            // 2b. After turn_done (promoted endpoint).
+            let pCommit = SyncBox<Int?>(nil)
+            let pBuf = VoicePCMBuffer(bargeInConfig: VoiceBargeInDetector.Config())
+            feed10(pBuf, amp: 0.002, ms: 300)
+            feed10(pBuf, amp: 0.62, ms: 200); feed10(pBuf, amp: 0.002, ms: 600)
+            feed10(pBuf, amp: 0.62, ms: 100); feed10(pBuf, amp: 0.002, ms: 550)
+            feed10(pBuf, amp: 0.62, ms: 100); feed10(pBuf, amp: 0.002, ms: 220)
+            feed10(pBuf, amp: 0.48, ms: 100)
+            XCTAssertTrue(pBuf.promoteBargeInToRecording(
+                endpointConfig: epCfg,
+                onAutoCommit: { s in pCommit.mutate { $0 = s } }
+            ))
+            feed10(pBuf, amp: 0.002, ms: pause4Ms)
+            feed10(pBuf, amp: 0.24, ms: 420)
+            feed10(pBuf, amp: 0.002, ms: 1_200)
+            let pPeak = peakOf(pBuf.takeDataAndReset(fromSample: pCommit.get() ?? 0))
+            XCTAssertLessThan(pPeak, 0.56, "promoted must exclude 0.62 B3 at tStart=\(tStartMs)")
+            if shouldKeepB4 {
+                XCTAssertGreaterThan(pPeak, 0.40, "promoted must keep 0.48 B4 at tStart=\(tStartMs)")
+            } else {
+                XCTAssertLessThan(pPeak, 0.35, "promoted must drop 0.48 B4 when pause > 650 ms (tStart=\(tStartMs))")
+            }
+        }
+
+        // 3. 30–79 ms linked beginning (50 ms @ [1.85, 1.90]) survives boundary with 600 ms pause,
+        //    but does NOT count toward >= 80 ms / 600 ms multi-burst confirmation; 20 ms click stays a click.
+        let shortKeepBuf = VoicePCMBuffer(bargeInConfig: VoiceBargeInDetector.Config())
+        feed10(shortKeepBuf, amp: 0.002, ms: 300)
+        feed10(shortKeepBuf, amp: 0.62, ms: 200); feed10(shortKeepBuf, amp: 0.002, ms: 600)
+        feed10(shortKeepBuf, amp: 0.62, ms: 100); feed10(shortKeepBuf, amp: 0.002, ms: 550)
+        feed10(shortKeepBuf, amp: 0.62, ms: 100); feed10(shortKeepBuf, amp: 0.002, ms: 300)
+        feed10(shortKeepBuf, amp: 0.48, ms: 50) // 50 ms linked beginning (30..79 ms)
+        feed10(shortKeepBuf, amp: 0.002, ms: 600) // crosses 2.50 s -> keeps 50 ms B4, drops 0.62 B3
+        feed10(shortKeepBuf, amp: 0.24, ms: 420)
+        XCTAssertTrue(shortKeepBuf.hasConfirmedBargeInInterrupt())
+        XCTAssertTrue(shortKeepBuf.promoteBargeInToRecording(endpointConfig: epCfg))
+        let skPeak = peakOf(shortKeepBuf.takeDataAndReset(fromSample: 0))
+        XCTAssertLessThan(skPeak, 0.56, "old 0.62 bursts dropped before 50 ms linked beginning")
+        XCTAssertGreaterThan(skPeak, 0.40, "50 ms linked beginning (0.48) preserved across 600 ms pause")
+
+        let noCountBuf = VoicePCMBuffer(bargeInConfig: VoiceBargeInDetector.Config())
+        feed10(noCountBuf, amp: 0.002, ms: 300)
+        feed10(noCountBuf, amp: 0.48, ms: 50); feed10(noCountBuf, amp: 0.002, ms: 600)
+        feed10(noCountBuf, amp: 0.24, ms: 200); feed10(noCountBuf, amp: 0.002, ms: 150)
+        feed10(noCountBuf, amp: 0.24, ms: 350) // 50+200+350 = 600 ms, but 50 ms is NOT substantive -> 2 < 3!
+        XCTAssertFalse(noCountBuf.hasConfirmedBargeInInterrupt(), "30–79 ms burst must not count in >=80ms/600ms confirmation")
+    }
+
+    func testVoicePCMBufferInPlacePromotionAndAtomicSmartTurnCommit() throws {
+        // 1. In-place promotion transitions the same VoicePCMBuffer from barge-in into recording
+        //    with zero gap, keeping opening pre-roll + cancel-barrier speech + live continuation.
+        let interrupts = SyncBox(0)
+        let buf = VoicePCMBuffer(
+            bargeInConfig: VoiceBargeInDetector.Config(),
+            onBargeInEvent: { event in
+                if case .interrupt = event { interrupts.mutate { $0 += 1 } }
+            }
+        )
+        let quiet = [Float](repeating: 0.002, count: 1_600)
+        for _ in 0..<3 { buf.appendMonoFloat(quiet, sampleRate: 16_000) }
+        let opening = [Float](repeating: 0.30, count: 1_600)
+        for _ in 0..<4 { buf.appendMonoFloat(opening, sampleRate: 16_000) }
+        XCTAssertEqual(interrupts.get(), 1)
+        // 2.3 s spoken during cancel barrier.
+        let duringCancel = [Float](repeating: 0.35, count: 1_600)
+        for _ in 0..<23 { buf.appendMonoFloat(duringCancel, sampleRate: 16_000) }
+
+        let commitStart = SyncBox<Int?>(nil)
+        var epCfg = VoiceSpeechEndpoint.Config()
+        epCfg.ignoreInitialDuration = 0.0
+        epCfg.smartTurnProbeDuration = 0.42
+        let promoted = buf.promoteBargeInToRecording(
+            endpointConfig: epCfg,
+            onAutoCommit: { startSample in commitStart.mutate { $0 = startSample } }
+        )
+        XCTAssertTrue(promoted)
+        // Continue live speech + trailing silence after promotion.
+        let afterAck = [Float](repeating: 0.40, count: 1_600)
+        for _ in 0..<3 { buf.appendMonoFloat(afterAck, sampleRate: 16_000) }
+        for _ in 0..<13 { buf.appendMonoFloat(quiet, sampleRate: 16_000) }
+        XCTAssertEqual(commitStart.get(), 0, "in-place promoted barge-in must commit from sample 0")
+        let pcm = buf.takeDataAndReset(fromSample: commitStart.get() ?? 0)
+        XCTAssertGreaterThanOrEqual(pcm.count, Int(4.3 * 16_000) * 2)
+
+        // 2. Atomic tryTakeDataAndResetIfSpeechRevisionMatches refuses commit when speech resumed
+        //    concurrently, defers early (< 0.96 s) Smart Turn approvals by persisting
+        //    currentPauseCommitDuration on endpoint, cancels on 940 ms resume, and commits
+        //    at >= 0.96 s (immediately on late response, or on ingest after early response).
+        let probeRev = SyncBox<Int?>(nil)
+        let stAutoCommit = SyncBox<Int?>(nil)
+        var stCfg = VoiceSpeechEndpoint.Config()
+        stCfg.smartTurnProbeDuration = 0.42
+        stCfg.silenceCommitDuration = 1.15
+        stCfg.smartTurnCommitDuration = 0.96
+        let stBuf = VoicePCMBuffer(
+            endpointConfig: stCfg,
+            onAutoCommit: { startSample in stAutoCommit.mutate { $0 = startSample } },
+            onEOTProbe: { _, rev in probeRev.mutate { $0 = rev } }
+        )
+        let quiet20 = [Float](repeating: 0.001, count: 320) // 20 ms @ 16 kHz
+        let speech20 = [Float](repeating: 0.35, count: 320) // 20 ms @ 16 kHz
+        for _ in 0..<10 { stBuf.appendMonoFloat(quiet20, sampleRate: 16_000) }
+        for _ in 0..<15 { stBuf.appendMonoFloat(speech20, sampleRate: 16_000) }
+        for _ in 0..<25 { stBuf.appendMonoFloat(quiet20, sampleRate: 16_000) } // 500 ms silence
+        let rev1 = try XCTUnwrap(probeRev.get())
+
+        // User resumes speaking on audio thread BEFORE Smart Turn commit acquires lock -> returns nil
+        // and leaves all buffered PCM (before and after resumption) completely intact.
+        for _ in 0..<5 { stBuf.appendMonoFloat(speech20, sampleRate: 16_000) }
+        XCTAssertNil(stBuf.tryTakeDataAndResetIfSpeechRevisionMatches(rev1))
+        XCTAssertNotEqual(stBuf.currentSpeechRevision(), rev1)
+        let stillBuffered = stBuf.snapshotRecentPCM(maxSeconds: 8.0)
+        XCTAssertGreaterThanOrEqual(
+            stillBuffered.count,
+            Int(0.85 * 16_000) * 2,
+            "failed atomic revision check must keep buffered PCM intact"
+        )
+
+        // Next pause probes rev2; early approval at 500 ms (< 960 ms) returns nil without draining
+        // and persists currentPauseCommitDuration = 0.96 on endpoint.
+        for _ in 0..<25 { stBuf.appendMonoFloat(quiet20, sampleRate: 16_000) } // 500 ms silence
+        let rev2 = try XCTUnwrap(probeRev.get())
+        XCTAssertNotEqual(rev2, rev1)
+        XCTAssertNil(stBuf.tryTakeDataAndResetIfSpeechRevisionMatches(rev2), "early approval < 960 ms must defer")
+        XCTAssertNil(stAutoCommit.get())
+        // Silence up to 940 ms must still NOT commit; resuming speech at 940 ms cancels deferred commit.
+        for _ in 0..<22 { stBuf.appendMonoFloat(quiet20, sampleRate: 16_000) } // +440 ms = 940 ms
+        XCTAssertNil(stAutoCommit.get(), "deferred Smart Turn commit must not fire at 940 ms")
+        for _ in 0..<5 { stBuf.appendMonoFloat(speech20, sampleRate: 16_000) } // resume at 940 ms
+        XCTAssertNil(stAutoCommit.get())
+        XCTAssertNotEqual(stBuf.currentSpeechRevision(), rev2)
+        XCTAssertNil(stBuf.tryTakeDataAndResetIfSpeechRevisionMatches(rev2), "stale revision after 940 ms resume must fail")
+
+        // Next pause probes rev3; early approval at 500 ms persists 0.96 s and ingest auto-commits at 960 ms.
+        for _ in 0..<25 { stBuf.appendMonoFloat(quiet20, sampleRate: 16_000) } // 500 ms silence
+        let rev3 = try XCTUnwrap(probeRev.get())
+        XCTAssertNotEqual(rev3, rev2)
+        XCTAssertNil(stBuf.tryTakeDataAndResetIfSpeechRevisionMatches(rev3))
+        for _ in 0..<22 { stBuf.appendMonoFloat(quiet20, sampleRate: 16_000) } // 940 ms
+        XCTAssertNil(stAutoCommit.get(), "must still be waiting at 940 ms")
+        stBuf.appendMonoFloat(quiet20, sampleRate: 16_000) // 960 ms (< 1150 ms regular VAD)
+        let deferredStart = try XCTUnwrap(stAutoCommit.get(), "persisted 0.96 s Smart Turn target must commit at 960 ms")
+        let deferredPCM = stBuf.takeDataAndReset(fromSample: deferredStart)
+        XCTAssertGreaterThanOrEqual(deferredPCM.count, Int(2.8 * 16_000) * 2)
+
+        // Late positive response arriving at >= 960 ms (< 1150 ms) commits atomically and immediately.
+        let lateProbeRev = SyncBox<Int?>(nil)
+        let lateAutoCommit = SyncBox<Int?>(nil)
+        let lateBuf = VoicePCMBuffer(
+            endpointConfig: stCfg,
+            onAutoCommit: { startSample in lateAutoCommit.mutate { $0 = startSample } },
+            onEOTProbe: { _, rev in lateProbeRev.mutate { $0 = rev } }
+        )
+        for _ in 0..<10 { lateBuf.appendMonoFloat(quiet20, sampleRate: 16_000) }
+        for _ in 0..<15 { lateBuf.appendMonoFloat(speech20, sampleRate: 16_000) }
+        for _ in 0..<48 { lateBuf.appendMonoFloat(quiet20, sampleRate: 16_000) } // 960 ms silence
+        XCTAssertNil(lateAutoCommit.get(), "regular 1.15 s VAD must not have fired at 960 ms")
+        let lateRev = try XCTUnwrap(lateProbeRev.get())
+        let committed = lateBuf.tryTakeDataAndResetIfSpeechRevisionMatches(lateRev)
+        XCTAssertNotNil(committed, "late Smart Turn approval at >= 960 ms must commit atomically")
+        XCTAssertGreaterThanOrEqual(committed?.count ?? 0, Int(1.1 * 16_000) * 2)
+        // Already committed -> second attempt returns nil and buffer is empty.
+        XCTAssertNil(lateBuf.tryTakeDataAndResetIfSpeechRevisionMatches(lateRev))
+        XCTAssertTrue(lateBuf.snapshotRecentPCM(maxSeconds: 8.0).isEmpty)
+
+        // Clamp check: if regular silenceCommitDuration < 0.96 s, Smart Turn never extends past it.
+        var shortCfg = VoiceSpeechEndpoint.Config()
+        shortCfg.smartTurnProbeDuration = 0.42
+        shortCfg.silenceCommitDuration = 0.80
+        shortCfg.smartTurnCommitDuration = 0.96
+        var shortEp = VoiceSpeechEndpoint(config: shortCfg)
+        for _ in 0..<20 { _ = shortEp.ingest(rms: 0.002, sampleCount: 160) }
+        for _ in 0..<20 { _ = shortEp.ingest(rms: 0.14, sampleCount: 160) }
+        var shortRev: Int?
+        for _ in 0..<45 {
+            if case .probeEndOfTurn(_, let r) = shortEp.ingest(rms: 0.002, sampleCount: 160) { shortRev = r }
+        }
+        let sRev = try XCTUnwrap(shortRev)
+        XCTAssertNil(shortEp.tryCommitProbedPause(expectedRevision: sRev))
+        var clampedCommit = false
+        for _ in 0..<35 { // 450 + 350 = 800 ms
+            if case .commit = shortEp.ingest(rms: 0.002, sampleCount: 160) {
+                clampedCommit = true
+                break
+            }
+        }
+        XCTAssertTrue(clampedCommit, "Smart Turn commit target must clamp to min(0.96, silenceCommitDuration)")
+    }
+
+    private struct SmartTurnPCMFixture {
+        let buffer: VoicePCMBuffer
+        let probeRev = SyncBox<Int?>(nil)
+        let probeCount = SyncBox(0)
+        let autoCommit = SyncBox<Int?>(nil)
+
+        init(probeDuration: Double = 0.42) {
+            var cfg = VoiceSpeechEndpoint.Config()
+            cfg.smartTurnProbeDuration = probeDuration
+            cfg.silenceCommitDuration = 1.15
+            cfg.smartTurnCommitDuration = 0.96
+            let pRev = probeRev
+            let pCount = probeCount
+            let commit = autoCommit
+            self.buffer = VoicePCMBuffer(
+                endpointConfig: cfg,
+                onAutoCommit: { startSample in commit.mutate { $0 = startSample } },
+                onEOTProbe: { _, rev in
+                    pRev.mutate { $0 = rev }
+                    pCount.mutate { $0 += 1 }
+                }
+            )
+        }
+
+        func feed(_ amplitude: Float, ms: Int) {
+            precondition(ms >= 0 && ms % 20 == 0)
+            let chunk = [Float](repeating: amplitude, count: 320) // 20 ms @ 16 kHz
+            for _ in 0..<(ms / 20) {
+                buffer.appendMonoFloat(chunk, sampleRate: 16_000)
+            }
+        }
+    }
+
+    func testVoicePCMBufferStaleRevisionApprovalNeverExtractsOrShortensNewPause() throws {
+        // 1. After probe1 -> speech resume -> probe2, stale approval (rev1) arriving during the
+        //    new pause at 1000 ms (within 960..1100 ms) must neither extract audio nor alter
+        //    buffered PCM; matching rev2 then extracts all audio exactly once.
+        let f1 = SmartTurnPCMFixture()
+        f1.feed(0.001, ms: 200)
+        f1.feed(0.48, ms: 300)
+        f1.feed(0.001, ms: 500) // probe rev1
+        let rev1 = try XCTUnwrap(f1.probeRev.get())
+        f1.feed(0.28, ms: 200)  // resume -> rev2
+        f1.feed(0.001, ms: 1_000) // probe rev2, < 1150 ms
+        let rev2 = try XCTUnwrap(f1.probeRev.get())
+        XCTAssertNotEqual(rev2, rev1)
+        XCTAssertNil(f1.autoCommit.get(), "regular 1.15 s VAD must not have fired at 1000 ms")
+
+        let beforeStale = f1.buffer.snapshotRecentPCM(maxSeconds: 8.0)
+        XCTAssertGreaterThanOrEqual(beforeStale.count, Int(2.1 * 16_000) * 2)
+        XCTAssertNil(
+            f1.buffer.tryTakeDataAndResetIfSpeechRevisionMatches(rev1),
+            "stale rev1 approval during 1000 ms probed pause must not extract audio"
+        )
+        XCTAssertNil(f1.autoCommit.get())
+        XCTAssertEqual(
+            f1.buffer.snapshotRecentPCM(maxSeconds: 8.0),
+            beforeStale,
+            "rejected stale rev1 approval must leave buffered PCM completely untouched"
+        )
+        let extracted = try XCTUnwrap(
+            f1.buffer.tryTakeDataAndResetIfSpeechRevisionMatches(rev2),
+            "matching rev2 approval at 1000 ms must extract full buffered audio"
+        )
+        XCTAssertEqual(extracted, beforeStale)
+        XCTAssertNil(f1.buffer.tryTakeDataAndResetIfSpeechRevisionMatches(rev2))
+        XCTAssertTrue(f1.buffer.snapshotRecentPCM(maxSeconds: 8.0).isEmpty)
+
+        // 2. Stale approval (oldRev) arriving at 500 ms of the new probed pause must NOT shorten
+        //    the new pause from 1.15 s down to 0.96 s.
+        let f2 = SmartTurnPCMFixture()
+        f2.feed(0.001, ms: 200)
+        f2.feed(0.48, ms: 300)
+        f2.feed(0.001, ms: 500) // probe oldRev
+        let oldRev = try XCTUnwrap(f2.probeRev.get())
+        f2.feed(0.28, ms: 200)  // resume
+        f2.feed(0.001, ms: 500) // probe newRev
+        let newRev = try XCTUnwrap(f2.probeRev.get())
+        XCTAssertNotEqual(newRev, oldRev)
+
+        XCTAssertNil(f2.buffer.tryTakeDataAndResetIfSpeechRevisionMatches(oldRev))
+        f2.feed(0.001, ms: 500) // 1000 ms (> 960 ms, < 1150 ms)
+        XCTAssertNil(f2.autoCommit.get(), "stale oldRev at 500 ms must not shorten new pause to 960 ms")
+        XCTAssertGreaterThanOrEqual(f2.buffer.snapshotRecentPCM(maxSeconds: 8.0).count, Int(2.1 * 16_000) * 2)
+        f2.feed(0.001, ms: 160) // 1160 ms -> regular 1.15 s VAD
+        let regularStart = try XCTUnwrap(f2.autoCommit.get(), "regular 1.15 s pause must still commit")
+        XCTAssertGreaterThanOrEqual(f2.buffer.takeDataAndReset(fromSample: regularStart).count, Int(2.2 * 16_000) * 2)
+    }
+
+    func testVoicePCMBufferUnprobedMatchingRevisionKeepsRegularPauseAndData() throws {
+        // 1. No probe configured (smartTurnProbeDuration = 0): matching revision must neither
+        //    shorten the pause at 500 ms nor extract audio at 1000 ms; data stays intact until 1.15 s.
+        let noProbe = SmartTurnPCMFixture(probeDuration: 0.0)
+        noProbe.feed(0.001, ms: 200)
+        noProbe.feed(0.42, ms: 300)
+        noProbe.feed(0.001, ms: 500)
+        let curRev = noProbe.buffer.currentSpeechRevision()
+
+        XCTAssertNil(noProbe.buffer.tryTakeDataAndResetIfSpeechRevisionMatches(curRev))
+        noProbe.feed(0.001, ms: 500) // 1000 ms
+        XCTAssertNil(noProbe.autoCommit.get(), "unprobed matching revision at 500 ms must not shorten pause to 960 ms")
+        let beforeAt1000 = noProbe.buffer.snapshotRecentPCM(maxSeconds: 8.0)
+        XCTAssertGreaterThanOrEqual(beforeAt1000.count, Int(1.4 * 16_000) * 2)
+        XCTAssertNil(
+            noProbe.buffer.tryTakeDataAndResetIfSpeechRevisionMatches(curRev),
+            "unprobed matching revision at 1000 ms must not extract audio"
+        )
+        XCTAssertEqual(noProbe.buffer.snapshotRecentPCM(maxSeconds: 8.0), beforeAt1000)
+        noProbe.feed(0.001, ms: 160) // 1160 ms
+        let start1 = try XCTUnwrap(noProbe.autoCommit.get())
+        XCTAssertGreaterThanOrEqual(noProbe.buffer.takeDataAndReset(fromSample: start1).count, Int(1.5 * 16_000) * 2)
+
+        // 2. Smart Turn probe configured (0.42 s), but approval with matching revision arrives
+        //    BEFORE the probe has fired (at 200 ms): must not persist 0.96 s shortcut.
+        let early = SmartTurnPCMFixture(probeDuration: 0.42)
+        early.feed(0.001, ms: 200)
+        early.feed(0.42, ms: 300)
+        early.feed(0.001, ms: 200) // < 420 ms
+        XCTAssertEqual(early.probeCount.get(), 0)
+        let preProbeRev = early.buffer.currentSpeechRevision()
+
+        XCTAssertNil(early.buffer.tryTakeDataAndResetIfSpeechRevisionMatches(preProbeRev))
+        early.feed(0.001, ms: 800) // 1000 ms (probe fired at 420 ms, no post-probe approval)
+        XCTAssertEqual(early.probeCount.get(), 1)
+        XCTAssertNil(early.autoCommit.get(), "matching revision before probe fired must not shorten pause to 960 ms")
+        XCTAssertGreaterThanOrEqual(early.buffer.snapshotRecentPCM(maxSeconds: 8.0).count, Int(1.4 * 16_000) * 2)
+        early.feed(0.001, ms: 160) // 1160 ms
+        let start2 = try XCTUnwrap(early.autoCommit.get())
+        XCTAssertGreaterThanOrEqual(early.buffer.takeDataAndReset(fromSample: start2).count, Int(1.5 * 16_000) * 2)
+    }
+
+    func testVoiceSpeechEndpointSmartTurnProbeExtendAndSpeechResumption() throws {
+        var cfg = VoiceSpeechEndpoint.Config()
+        cfg.smartTurnProbeDuration = 0.42
+        cfg.silenceCommitDuration = 1.15
+        cfg.extendedSilenceCommitDuration = 2.0
+        var ep = VoiceSpeechEndpoint(config: cfg)
+        let frame = 160 // 10 ms @ 16 kHz
+
+        for _ in 0..<20 { _ = ep.ingest(rms: 0.002, sampleCount: frame) }
+        for _ in 0..<20 { _ = ep.ingest(rms: 0.12, sampleCount: frame) }
+        XCTAssertTrue(ep.speechDetected)
+
+        // Silence reaches 420 ms -> emits single probeEndOfTurn without committing yet.
+        var probedRev: Int?
+        var probeCount = 0
+        for _ in 0..<45 {
+            if case .probeEndOfTurn(_, let rev) = ep.ingest(rms: 0.002, sampleCount: frame) {
+                probedRev = rev
+                probeCount += 1
+            }
+        }
+        XCTAssertEqual(probeCount, 1)
+        let rev1 = try XCTUnwrap(probedRev)
+
+        // Extending pause on incomplete thought prevents commit at 1.15 s and lets user pause until 2.0 s.
+        ep.extendCurrentPause(forRevision: rev1)
+        var earlyCommit = false
+        for _ in 0..<110 {
+            if case .commit = ep.ingest(rms: 0.002, sampleCount: frame) { earlyCommit = true }
+        }
+        XCTAssertFalse(earlyCommit, "extended Smart Turn pause must not cut off thought at 1.15 s")
+
+        // User resumes speaking -> speechResumed increments revision; stale extendCurrentPause is ignored.
+        var resumedRev: Int?
+        for _ in 0..<10 {
+            if case .speechResumed(let r) = ep.ingest(rms: 0.14, sampleCount: frame) { resumedRev = r }
+        }
+        XCTAssertNotNil(resumedRev)
+        XCTAssertNotEqual(resumedRev, rev1)
+        ep.extendCurrentPause(forRevision: rev1) // stale revision must be no-op
+
+        // Subsequent silence falls back to standard 1.15 s commit if Smart Turn never extends it.
+        var finalCommit = false
+        for _ in 0..<120 {
+            if case .commit = ep.ingest(rms: 0.002, sampleCount: frame) {
+                finalCommit = true
+                break
+            }
+        }
+        XCTAssertTrue(finalCommit)
+
+        // Snapshot <= 8 s is non-destructive and capped at 256_000 bytes.
+        let snapBuf = VoicePCMBuffer()
+        let sec10 = [Float](repeating: 0.10, count: 16_000)
+        for _ in 0..<10 { snapBuf.appendMonoFloat(sec10, sampleRate: 16_000) }
+        let snap = snapBuf.snapshotRecentPCM(maxSeconds: 8.0)
+        XCTAssertEqual(snap.count, 8 * 16_000 * 2)
+        let full = snapBuf.takeDataAndReset()
+        XCTAssertGreaterThan(full.count, snap.count, "snapshotRecentPCM must not drain buffer")
+    }
+
+    func testVoicePCMBufferPromotedShortPhraseFinishedDuringCancelStillAutoCommits() {
+        // Even if the user finished a short phrase during the cancel barrier before promotion,
+        // trailing silence after in-place promotion still auto-commits from sample 0.
+        let interrupts = SyncBox(0)
+        let buf = VoicePCMBuffer(
+            bargeInConfig: VoiceBargeInDetector.Config(),
+            onBargeInEvent: { event in
+                if case .interrupt = event { interrupts.mutate { $0 += 1 } }
+            }
+        )
+        let quiet = [Float](repeating: 0.001, count: 1_600)
+        for _ in 0..<3 { buf.appendMonoFloat(quiet, sampleRate: 16_000) }
+        let shortPhrase = [Float](repeating: 0.30, count: 1_600)
+        for _ in 0..<4 { buf.appendMonoFloat(shortPhrase, sampleRate: 16_000) }
+        XCTAssertEqual(interrupts.get(), 1)
+
+        let shortCommit = SyncBox<Int?>(nil)
+        var epCfg = VoiceSpeechEndpoint.Config()
+        epCfg.ignoreInitialDuration = 0.0
+        XCTAssertTrue(buf.promoteBargeInToRecording(
+            endpointConfig: epCfg,
+            onAutoCommit: { startSample in shortCommit.mutate { $0 = startSample } }
+        ))
+        XCTAssertEqual(buf.currentTrimmedStartSample(), 0)
+        for _ in 0..<13 {
+            buf.appendMonoFloat(quiet, sampleRate: 16_000)
+        }
+        XCTAssertEqual(shortCommit.get(), 0, "short phrase finished before promotion must still auto-commit from sample 0")
+        let combined = buf.takeDataAndReset(fromSample: shortCommit.get() ?? 0)
+        let combinedSamples = decodeLEInt16(combined)
+        XCTAssertGreaterThan(rms(Array(combinedSamples.prefix(16_000))) / 32768.0, 0.12)
     }
 
     func testSharedVoiceLockCoexistsWithSharedPlaybackButRespectsExclusiveMeetingLock() throws {
@@ -811,6 +1765,162 @@ final class VoicePipelineTests: XCTestCase {
         XCTAssertNotNil(exclusiveMeeting)
         XCTAssertNil(VoiceOutputBarrier.sharedVoiceLock(root: dir), "barge-in monitor must never acquire lock during meeting recording")
         exclusiveMeeting = nil
+    }
+
+    func testVoicePCMBufferPostInterruptOverflowRejectsPromotionWhile2400msWaitSucceeds() {
+        let quiet = [Float](repeating: 0.002, count: 1_600)
+        let speech = [Float](repeating: 0.35, count: 1_600)
+
+        // 1. Positive case: 2.4 s ACK/permission wait after interrupt stays under 5 s cap and promotes cleanly.
+        let okLimits = SyncBox(0)
+        let okInterrupts = SyncBox(0)
+        let okBuf = VoicePCMBuffer(
+            bargeInConfig: VoiceBargeInDetector.Config(),
+            onLimitReached: { okLimits.mutate { $0 += 1 } },
+            onBargeInEvent: { event in
+                if case .interrupt = event { okInterrupts.mutate { $0 += 1 } }
+            }
+        )
+        for _ in 0..<3 { okBuf.appendMonoFloat(quiet, sampleRate: 16_000) }
+        for _ in 0..<4 { okBuf.appendMonoFloat(speech, sampleRate: 16_000) }
+        XCTAssertEqual(okInterrupts.get(), 1)
+        for _ in 0..<24 { okBuf.appendMonoFloat(speech, sampleRate: 16_000) }
+        XCTAssertEqual(okLimits.get(), 0, "2.4 s post-interrupt wait must not overflow cap")
+        XCTAssertTrue(okBuf.promoteBargeInToRecording(endpointConfig: VoiceSpeechEndpoint.Config()))
+        let okPCM = okBuf.takeDataAndReset(fromSample: 0)
+        // Exact input is 0.3 s quiet + 0.4 s speech + 2.4 s wait = 3.1 s (49_600 samples); allow minimal converter tolerance.
+        let expectedSamples = (3 + 4 + 24) * 1_600
+        let toleranceSamples = 320
+        XCTAssertGreaterThanOrEqual(okPCM.count, (expectedSamples - toleranceSamples) * 2)
+        XCTAssertLessThanOrEqual(okPCM.count, (expectedSamples + toleranceSamples) * 2)
+
+        // 2. Overflow case: audio exceeding frozen pre-roll cap (5.0 s) marks overflow under lock,
+        //    signals safe termination via onLimitReached, and forbids promotion (never splices gapped PCM).
+        let overLimits = SyncBox(0)
+        let overInterrupts = SyncBox(0)
+        let overBuf = VoicePCMBuffer(
+            bargeInConfig: VoiceBargeInDetector.Config(),
+            onLimitReached: { overLimits.mutate { $0 += 1 } },
+            onBargeInEvent: { event in
+                if case .interrupt = event { overInterrupts.mutate { $0 += 1 } }
+            }
+        )
+        for _ in 0..<3 { overBuf.appendMonoFloat(quiet, sampleRate: 16_000) }
+        for _ in 0..<4 { overBuf.appendMonoFloat(speech, sampleRate: 16_000) }
+        XCTAssertEqual(overInterrupts.get(), 1)
+        // Push 4.5 s more (total > 5.0 s cap) so samples past cap are dropped.
+        for _ in 0..<45 { overBuf.appendMonoFloat(speech, sampleRate: 16_000) }
+        XCTAssertEqual(overLimits.get(), 1, "post-interrupt overflow must signal safe stop once")
+        XCTAssertFalse(
+            overBuf.promoteBargeInToRecording(endpointConfig: VoiceSpeechEndpoint.Config()),
+            "overflowed barge-in buffer must refuse promotion so gapped PCM is never spliced"
+        )
+    }
+
+    func testVoiceOutputBarrierTransitionLockBlocksConcurrentRecordingAndGuardsPathSwap() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. Deterministic mid-transition race: after SH is released and before EX is acquired,
+        //    concurrent recordingLock(root:) and sharedVoiceLock(root:) MUST both fail (nil).
+        let lease1 = try XCTUnwrap(VoiceOutputBarrier.sharedVoiceLease(root: dir))
+        var sawBlockedEXMidTransition = false
+        var sawBlockedSHMidTransition = false
+        var failed1 = false
+        let ex1 = lease1.promoteToRecording(
+            onTransitionAcquired: {
+                sawBlockedEXMidTransition = VoiceOutputBarrier.recordingLock(root: dir) == nil
+                sawBlockedSHMidTransition = VoiceOutputBarrier.sharedVoiceLock(root: dir) == nil
+            },
+            commit: { _ in true },
+            onFailure: { failed1 = true }
+        )
+        XCTAssertTrue(sawBlockedEXMidTransition, "transition lock must block concurrent EX in SH->EX gap")
+        XCTAssertTrue(sawBlockedSHMidTransition, "transition lock must block concurrent SH in SH->EX gap")
+        XCTAssertFalse(failed1)
+        let lock1 = try XCTUnwrap(ex1)
+        XCTAssertNil(VoiceOutputBarrier.recordingLock(root: dir), "acquired EX lock must block competitors")
+        try lock1.close()
+        // Once EX is closed, both EX and transition lock are cleanly released.
+        let probeAfter1 = try XCTUnwrap(VoiceOutputBarrier.recordingLock(root: dir))
+        try probeAfter1.close()
+
+        // 2. Player SH lock is never weakened: if another player still holds SH, EX fails and
+        //    onFailure runs while the transition lock is STILL held, then transition is released.
+        let playerSH = try XCTUnwrap(VoiceOutputBarrier.sharedVoiceLock(root: dir))
+        let lease2 = try XCTUnwrap(VoiceOutputBarrier.sharedVoiceLease(root: dir))
+        var transitionHeldDuringFailure = false
+        let ex2 = lease2.promoteToRecording(
+            commit: { _ in true },
+            onFailure: {
+                transitionHeldDuringFailure = VoiceOutputBarrier.recordingLock(root: dir) == nil
+            }
+        )
+        XCTAssertNil(ex2, "active player SH lock must prevent EX promotion")
+        XCTAssertTrue(transitionHeldDuringFailure, "onFailure must complete before releasing transition lock")
+        try playerSH.close()
+        let probeAfter2 = try XCTUnwrap(VoiceOutputBarrier.recordingLock(root: dir))
+        try probeAfter2.close()
+
+        // 3. Commit failure runs onFailure while transition+EX are held, then releases both cleanly.
+        let lease3 = try XCTUnwrap(VoiceOutputBarrier.sharedVoiceLease(root: dir))
+        var blockedDuringCommitFailure = false
+        let ex3 = lease3.promoteToRecording(
+            commit: { _ in false },
+            onFailure: {
+                blockedDuringCommitFailure = VoiceOutputBarrier.recordingLock(root: dir) == nil
+            }
+        )
+        XCTAssertNil(ex3)
+        XCTAssertTrue(blockedDuringCommitFailure)
+        let probeAfter3 = try XCTUnwrap(VoiceOutputBarrier.recordingLock(root: dir))
+        try probeAfter3.close()
+
+        // 4. Busy transition lock acquired AFTER taking lease: onFailure must run BEFORE SH is released.
+        //    Even if the external transition lock is closed inside onFailure, recordingLock must STILL fail
+        //    because SH is still held; once promoteToRecording returns, EX becomes available.
+        let leaseBusy = try XCTUnwrap(VoiceOutputBarrier.sharedVoiceLease(root: dir))
+        let transPath = dir.appendingPathComponent("logs/voice-output-transition.lock").path
+        let busyFD = Darwin.open(transPath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_EXLOCK | O_CREAT, 0o600)
+        XCTAssertGreaterThanOrEqual(busyFD, 0)
+        XCTAssertNil(VoiceOutputBarrier.recordingLock(root: dir), "busy transition lock must block EX")
+        var shStillBlockedEXDuringOnFailure = false
+        var busyFailureCalled = false
+        let exBusy = leaseBusy.promoteToRecording(
+            commit: { _ in true },
+            onFailure: {
+                busyFailureCalled = true
+                // Release external transition lock inside onFailure -> SH must still block EX!
+                Darwin.close(busyFD)
+                shStillBlockedEXDuringOnFailure = VoiceOutputBarrier.recordingLock(root: dir) == nil
+            }
+        )
+        XCTAssertNil(exBusy)
+        XCTAssertTrue(busyFailureCalled)
+        XCTAssertTrue(shStillBlockedEXDuringOnFailure, "SH must stay held until onFailure finishes stopping the monitor")
+        let probeAfterBusy = try XCTUnwrap(VoiceOutputBarrier.recordingLock(root: dir))
+        try probeAfterBusy.close()
+
+        // 5. Swapped output lock inode (unlinked & recreated) is rejected by promoteToRecording.
+        let lease4 = try XCTUnwrap(VoiceOutputBarrier.sharedVoiceLease(root: dir))
+        let outLockURL = dir.appendingPathComponent("logs/voice-output.lock")
+        try FileManager.default.removeItem(at: outLockURL)
+        FileManager.default.createFile(atPath: outLockURL.path, contents: Data())
+        var swapFailed = false
+        XCTAssertNil(lease4.promoteToRecording(commit: { _ in true }, onFailure: { swapFailed = true }))
+        XCTAssertTrue(swapFailed, "swapped voice-output.lock inode must fail closed")
+
+        // 6. Symlinked transition lock path is rejected by both recordingLock and promoteToRecording.
+        let lease5 = try XCTUnwrap(VoiceOutputBarrier.sharedVoiceLease(root: dir))
+        let decoy = dir.appendingPathComponent("decoy.lock")
+        FileManager.default.createFile(atPath: decoy.path, contents: Data())
+        try FileManager.default.removeItem(atPath: transPath)
+        try FileManager.default.createSymbolicLink(atPath: transPath, withDestinationPath: decoy.path)
+        XCTAssertNil(VoiceOutputBarrier.recordingLock(root: dir), "symlinked transition lock must fail closed")
+        var symlinkFailed = false
+        XCTAssertNil(lease5.promoteToRecording(commit: { _ in true }, onFailure: { symlinkFailed = true }))
+        XCTAssertTrue(symlinkFailed, "symlinked transition lock must reject promotion")
     }
 
     private func decodeLEInt16(_ data: Data) -> [Int16] {
