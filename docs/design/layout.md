@@ -182,6 +182,7 @@
 - `app/stage_code.sh` ← docs/ARCHITECTURE.md, docs/ru/ARCHITECTURE.md, docs/zh/ARCHITECTURE.md
 - `scripts/bench_extract.py` ← MANIFESTO.md, README.md, docs/MODELS.md, docs/ru/MANIFESTO.md, docs/ru/MODELS.md, docs/ru/README.md, docs/zh/MANIFESTO.md, docs/zh/MODELS.md, docs/zh/README.md
 - `scripts/bench_models.py` ← docs/FEATURES.md, docs/MODELS.md, docs/ru/FEATURES.md, docs/ru/MODELS.md, docs/zh/MODELS.md
+- `scripts/bench_task_reviser.py` ← docs/research/model-specializer.md, docs/ru/research/model-specializer.md
 - `scripts/build_app_icon.sh` ← docs/ru/scripts/README.md, docs/zh/scripts/README.md, scripts/README.md
 - `scripts/build_embedded_python.sh` ← README.md, app/README.md, docs/RELEASING.md, docs/SETUP.md, docs/ru/README.md, docs/ru/RELEASING.md, docs/ru/SETUP.md, docs/ru/app/README.md, docs/ru/scripts/README.md, docs/zh/README.md, docs/zh/RELEASING.md, docs/zh/SETUP.md, docs/zh/app/README.md, docs/zh/scripts/README.md, scripts/README.md
 - `scripts/check_private_markers.py` ← CONTRIBUTING.md, MAINTENANCE.md, docs/PRIVACY_CHECKS.md, docs/ru/CONTRIBUTING.md, docs/ru/MAINTENANCE.md, docs/zh/CONTRIBUTING.md, docs/zh/MAINTENANCE.md
@@ -224,6 +225,8 @@
 - `scripts/runtime_profile.py` ← docs/FEATURES.md, docs/ru/FEATURES.md
 - `scripts/sign_release_manifest.py` ← docs/RELEASING.md, docs/ru/RELEASING.md, docs/zh/RELEASING.md
 - `scripts/stt_bench.py` ← docs/FEATURES.md, docs/MODELS.md, docs/ru/FEATURES.md, docs/ru/MODELS.md, docs/zh/MODELS.md
+- `scripts/task_reviser.py` ← docs/research/model-specializer.md, docs/ru/research/model-specializer.md
+- `scripts/tasks_control.py` ← docs/research/model-specializer.md, docs/ru/research/model-specializer.md
 - `scripts/tier3_cores.py` ← config/config.example.en.yaml, config/config.example.yaml, docs/FEATURES.md, docs/MODELS.md, docs/ru/FEATURES.md, docs/ru/MODELS.md, docs/zh/FEATURES.md, docs/zh/MODELS.md
 - `scripts/voice_bench.py` ← docs/VOICE.md, docs/ru/VOICE.md
 - `src/audio.py` ← docs/INVARIANTS.md, docs/ru/INVARIANTS.md, docs/ru/app-windows/README.md, docs/zh/INVARIANTS.md, docs/zh/app-windows/README.md
