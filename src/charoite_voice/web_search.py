@@ -208,9 +208,7 @@ def _extract_history_forms(items: Collection[str]) -> frozenset[str]:
 
 
 def _matches_entity_blocklist(words: list[str], entity_terms: Collection[str]) -> bool:
-    query_short: set[str] = {
-        w for w in words if len(w) == 2 and w not in _SHORT_WEB_STOPWORDS
-    }
+    query_short: set[str] = {w for w in words if len(w) == 2} - _SHORT_WEB_STOPWORDS
     query_forms: set[str] = set()
     for w in words:
         if len(w) >= 3 and w not in _WEB_STOPWORDS:
@@ -291,7 +289,7 @@ def outbound_privacy_gate(
 def is_web_lookup_query(text: str) -> bool:
     """Return True when a chitchat utterance explicitly asks for external/public web info."""
     low = unicodedata.normalize("NFKC", " ".join((text or "").strip().lower().split())).replace("ё", "е")
-    if not low or len(low) < 4:
+    if not low:
         return False
     if any(trig in low for trig in _EXPLICIT_WEB_TRIGGERS):
         return True
@@ -310,7 +308,7 @@ def clean_web_query(text: str) -> str:
         cleaned = re.sub(re.escape(trig), " ", cleaned, flags=re.IGNORECASE)
     lead_re = re.compile(r"^\s*(?:пожалуйста|скажи|расскажи|подскажи|про|о|об)\b[\s,:-]*", re.IGNORECASE)
     while True:
-        updated = lead_re.sub("", cleaned, count=1)
+        updated = lead_re.sub("", cleaned)
         if updated == cleaned:
             break
         cleaned = updated
@@ -508,9 +506,7 @@ def _fetch_https_json(
                 raise WebSearchBlockedError(f"HTTP redirect refused ({resp.status})")
             if resp.status != 200:
                 raise WebSearchBlockedError(f"HTTP error {resp.status}")
-            body = resp.read(clamped_bytes + 1)
-            if len(body) > clamped_bytes:
-                body = body[:clamped_bytes]
+            body = resp.read(clamped_bytes)[:clamped_bytes]
         finally:
             conn.close()
 
