@@ -313,7 +313,7 @@ class TapStreamCapture:
             while not self._stop_flag.is_set():
                 data = stream.read(chunk_bytes)
                 here = stream.tell()
-                if data and carry:
+                if carry:
                     data = carry + data
                     carry = b""
                 if len(data) % 2:
@@ -1245,7 +1245,7 @@ class AudioHub:
                 except Exception:  # noqa: BLE001 — откат старта при отказе всех каналов
                     pass
                 try:
-                    pathlib.Path(fh.name).unlink(missing_ok=True)
+                    pathlib.Path(fh.name).unlink()
                 except Exception:  # noqa: BLE001 — откат старта при отказе всех каналов
                     pass
             raise RuntimeError("ни один аудиоканал не открылся: "
