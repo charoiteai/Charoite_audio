@@ -227,7 +227,7 @@ class VoiceLLMClient:
         if shutdown is not None:
             try:
                 shutdown()
-            except (OSError, ValueError, NotImplementedError):
+            except (OSError, ValueError, NotImplementedError, RuntimeError):
                 pass
 
         def _close_resp() -> None:
