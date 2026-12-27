@@ -1375,3 +1375,419 @@ def test_open_meteo_dynamic_guard_stops_second_request_and_post_dns_egress(tmp_p
             sock = created_socks[0]
             assert len(sock.sent) >= 1 and b"GET /w/api.php?action=query" in b"".join(sock.sent)
             assert sock.closed is True
+
+
+def test_web_search_morphology_blocklist_and_privacy_gate_boundaries(monkeypatch):
+    import dataclasses
+    import charoite_voice.web_search as ws
+
+    # WebSearchSnippet is immutable and format_web_evidence_prompt numbers from W1 and escapes quotes.
+    snip = WebSearchSnippet(title='Заголовок "A"', snippet='Текст "B"', source_host='ru.wikipedia.org"x')
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        snip.title = "changed"  # type: ignore[misc]
+    framed = format_web_evidence_prompt([snip])
+    assert 'id="W1"' in framed
+    assert 'source="ru.wikipedia.org&quot;x"' in framed
+    assert 'title="Заголовок &quot;A&quot;"' in framed
+    assert "Текст &quot;B&quot;</result>" in framed
+
+    # Cache configuration and observable reuse on _morph_analyzer and _word_forms.
+    assert ws._morph_analyzer.cache_info().maxsize == 1
+    assert ws._morph_analyzer() is ws._morph_analyzer()
+    assert ws._word_forms.cache_info().maxsize == 65536
+    ws._word_forms("москва")
+    before_hits = ws._word_forms.cache_info().hits
+    ws._word_forms("москва")
+    assert ws._word_forms.cache_info().hits > before_hits
+
+    # _word_forms empty input and <3-char normal_form filtering ("ему" -> "он" must be excluded).
+    assert ws._word_forms("") == frozenset()
+    assert ws._word_forms("   ") == frozenset()
+    assert "он" not in ws._word_forms("ему")
+    assert "ему" in ws._word_forms("ему")
+
+    # _extract_history_forms: exact 3-char token included; 2-char and stopwords excluded.
+    assert "кот" in ws._extract_history_forms(["кот"])
+    assert ws._extract_history_forms(["qz"]) == frozenset()
+    assert ws._extract_history_forms(["поищи"]) == frozenset()
+
+    # _matches_entity_blocklist boundaries: 3-char match, stopword skip, 2-char/1-char non-leak,
+    # oblique-case lemma match via L236, empty query_forms/query_short, and exact False return.
+    assert ws._matches_entity_blocklist(["кот"], ["кот"]) is True
+    assert ws._matches_entity_blocklist(["кот"], ["коты"]) is True
+    assert ws._matches_entity_blocklist(["ем", "кашу"], ["есть"]) is False
+    assert ws._matches_entity_blocklist(["поищи"], ["поищу"]) is False
+    assert ws._matches_entity_blocklist(["в", "на", "поищи"], ["QuantumCore"]) is False
+    assert ws._matches_entity_blocklist(["широта"], ["ш"]) is False
+    assert ws._matches_entity_blocklist(["поискать"], ["поищи"]) is False
+    assert ws._matches_entity_blocklist(["ивановым"], ["ивановых"]) is True
+    assert ws._matches_entity_blocklist(["москва"], ["байкал"]) is False
+
+    # outbound_privacy_gate bounds (empty, exact _MAX_QUERY_CHARS=180, 181), empty_tokens,
+    # 2-char word not matching history lemma, and _MorphUnavailableError fail-closed.
+    assert outbound_privacy_gate("", entity_terms=frozenset(), entity_index_ready=True) == (False, "query_bounds")
+    exact_max = "погода " + ("а" * (ws._MAX_QUERY_CHARS - 7))
+    assert len(exact_max) == ws._MAX_QUERY_CHARS
+    assert outbound_privacy_gate(exact_max, entity_terms=frozenset(), entity_index_ready=True) == (True, "ok")
+    assert outbound_privacy_gate(exact_max + "а", entity_terms=frozenset(), entity_index_ready=True) == (
+        False,
+        "query_bounds",
+    )
+    assert outbound_privacy_gate("??? !!! ---", entity_terms=frozenset(), entity_index_ready=True) == (
+        False,
+        "empty_tokens",
+    )
+    assert outbound_privacy_gate(
+        "Погода ем",
+        entity_terms=frozenset(),
+        entity_index_ready=True,
+        work_history_terms=("есть кашу",),
+    ) == (True, "ok")
+
+    ws._word_forms.cache_clear()
+    try:
+        monkeypatch.setattr(
+            ws,
+            "_morph_analyzer",
+            lambda: (_ for _ in ()).throw(ws._MorphUnavailableError("broken")),
+        )
+        assert outbound_privacy_gate(
+            "Погода в Москве",
+            entity_terms=frozenset({"Байкал"}),
+            entity_index_ready=True,
+        ) == (False, "entity_index_unavailable")
+    finally:
+        monkeypatch.undo()
+        ws._word_forms.cache_clear()
+
+    # is_web_lookup_query boundaries: empty, single weather word, and exact 2-word weather query.
+    assert is_web_lookup_query("") is False
+    assert is_web_lookup_query("погода") is False
+    assert is_web_lookup_query("погода завтра") is True
+
+
+def test_web_search_dns_pinned_https_clamps_and_deadlines(monkeypatch):
+    import threading as _th
+    import time as _t
+    import types
+    import charoite_voice.web_search as ws
+
+    real_monotonic = _t.monotonic
+    real_sleep = _t.sleep
+
+    def _wait_dns_slot_free() -> None:
+        end = real_monotonic() + 2.0
+        while not ws._DNS_SLOT.acquire(blocking=False):
+            assert real_monotonic() < end
+            real_sleep(0.01)
+        ws._DNS_SLOT.release()
+
+    # IPv6 validation: public IPv6 passes, global-flag NAT64 transition prefix is refused by transition branch.
+    assert ws._validate_public_ip("2606:4700:4700::1111") == "2606:4700:4700::1111"
+    with pytest.raises(WebSearchBlockedError, match="IPv6 transition"):
+        ws._validate_public_ip("64:ff9b::8.8.8.8")
+
+    # _resolve_public_ip: default timeout (>0.05s), port 443, daemon=True, and resolver error propagation.
+    spawn_daemons: list[bool] = []
+    real_spawn = ws.threads.spawn
+
+    def _spy_spawn(*args, **kwargs):
+        spawn_daemons.append(bool(kwargs.get("daemon")))
+        return real_spawn(*args, **kwargs)
+
+    ports_seen: list[int] = []
+
+    def _delayed_ok(host: str, port: int) -> list:
+        ports_seen.append(port)
+        real_sleep(0.08)
+        return [(2, 1, 6, "", ("91.198.174.192", 443))]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ws.threads, "spawn", _spy_spawn)
+        assert _resolve_public_ip("ru.wikipedia.org", resolver=_delayed_ok) == "91.198.174.192"
+        assert ports_seen == [443]
+        assert spawn_daemons == [True]
+
+        with pytest.raises(OSError, match="dns_boom"):
+            _resolve_public_ip(
+                "ru.wikipedia.org",
+                resolver=lambda _h, _p: (_ for _ in ()).throw(OSError("dns_boom")),
+            )
+
+    # _resolve_public_ip lower clamp 0.05s via deterministic synthetic clock (no timing race).
+    clamp_release = _th.Event()
+    clamp_entered = _th.Event()
+
+    def _gated_ok(_h: str, _p: int) -> list:
+        clamp_entered.set()
+        clamp_release.wait(timeout=2.0)
+        return [(2, 1, 6, "", ("91.198.174.192", 443))]
+
+    clamp_tick_idx = [0]
+    clamp_ticks = (100.0, 100.01, 100.02, 100.03)
+
+    def _clamp_monotonic() -> float:
+        idx = clamp_tick_idx[0]
+        clamp_tick_idx[0] += 1
+        if idx >= 2:
+            clamp_release.set()
+        return clamp_ticks[idx] if idx < len(clamp_ticks) else 100.04
+
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(ws.time, "monotonic", _clamp_monotonic)
+            assert _resolve_public_ip(
+                "ru.wikipedia.org",
+                timeout_s=-1.0,
+                resolver=_gated_ok,
+            ) == "91.198.174.192"
+    finally:
+        clamp_release.set()
+        clamp_entered.wait(timeout=1.0)
+        _wait_dns_slot_free()
+
+    # Exact remaining == 0.0 boundary: deadline = 100.0 + 0.05 = 100.05; second tick 100.05 -> dns_timeout.
+    gate_ev = _th.Event()
+    entered_ev = _th.Event()
+
+    def _hold_resolver(_h: str, _p: int) -> list:
+        entered_ev.set()
+        gate_ev.wait(timeout=2.0)
+        return [(2, 1, 6, "", ("91.198.174.192", 443))]
+
+    exact_zero_ticks = iter([100.0, 100.05, 100.0])
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(ws.time, "monotonic", lambda: next(exact_zero_ticks, 100.0))
+            with pytest.raises(WebSearchBlockedError, match="dns_timeout"):
+                _resolve_public_ip("ru.wikipedia.org", timeout_s=0.05, resolver=_hold_resolver)
+    finally:
+        gate_ev.set()
+        entered_ev.wait(timeout=1.0)
+        _wait_dns_slot_free()
+
+    # _PinnedHTTPSConnection: port=443 on init and socket.create_connection((pinned_ip, 443)).
+    seen_addrs: list[tuple[str, int]] = []
+
+    class _DummySock:
+        def close(self) -> None:
+            pass
+
+    class _DummyCtx:
+        def wrap_socket(self, sock, *, server_hostname: str):
+            assert server_hostname == "ru.wikipedia.org"
+            return sock
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            ws.socket,
+            "create_connection",
+            lambda addr, timeout=None: (seen_addrs.append(addr), _DummySock())[1],
+        )
+        conn = _PinnedHTTPSConnection("ru.wikipedia.org", "91.198.174.192", timeout=2.0, context=_DummyCtx())
+        assert conn.port == 443
+        conn.connect()
+        assert seen_addrs == [("91.198.174.192", 443)]
+
+    # _fetch_https_json: default timeout_s=4.0, explicit :443 port allowed, timeout/max_bytes clamps.
+    seen_t: list[float] = []
+    seen_b: list[int] = []
+
+    def _spy_transport(url: str, timeout_s: float, max_bytes: int) -> bytes:
+        seen_t.append(timeout_s)
+        seen_b.append(max_bytes)
+        return b'{"ok":true}'
+
+    assert _fetch_https_json("https://ru.wikipedia.org:443/w/api.php", transport=_spy_transport) == {"ok": True}
+    assert seen_t[-1] == 4.0 and seen_b[-1] == ws._MAX_RESPONSE_BYTES
+    _fetch_https_json("https://ru.wikipedia.org/w/api.php", timeout_s=0.1, max_bytes=10, transport=_spy_transport)
+    assert seen_t[-1] == 0.5 and seen_b[-1] == 512
+    _fetch_https_json("https://ru.wikipedia.org/w/api.php", timeout_s=99.0, max_bytes=999_999, transport=_spy_transport)
+    assert seen_t[-1] == 8.0 and seen_b[-1] == 65_536
+
+    # _fetch_https_json post-DNS remaining == 0.0 (kills Sub->Add and LtE->Lt).
+    with monkeypatch.context() as mp:
+        mp.setattr(ws, "_resolve_public_ip", lambda *a, **kw: "91.198.174.192")
+        fetch_ticks = iter([200.0, 201.0])  # deadline = 200.0 + 1.0 = 201.0 -> remaining == 0.0
+        mp.setattr(ws.time, "monotonic", lambda: next(fetch_ticks, 201.0))
+        with pytest.raises(WebSearchBlockedError, match="dns_timeout"):
+            _fetch_https_json("https://ru.wikipedia.org/w/api.php", timeout_s=1.0)
+
+    # Status 300/302 must specifically fail with redirect message, and exact 512-byte JSON succeeds.
+    with monkeypatch.context() as mp:
+        mp.setattr(ws, "_resolve_public_ip", lambda *a, **kw: "91.198.174.192")
+
+        def _run_fake_http(status: int, body: bytes, max_bytes: int = 512):
+            class _Resp:
+                def __init__(self):
+                    self.status = status
+
+                def read(self, n: int = -1) -> bytes:
+                    return body[:n] if n >= 0 else body
+
+            class _Conn:
+                def __init__(self, host, pinned_ip, *, timeout, context):
+                    assert 0.0 < timeout <= 4.0
+
+                def connect(self):
+                    pass
+
+                def request(self, method, path, headers=None):
+                    pass
+
+                def getresponse(self):
+                    return _Resp()
+
+                def close(self):
+                    pass
+
+            mp.setattr(ws, "_PinnedHTTPSConnection", _Conn)
+            return _fetch_https_json("https://ru.wikipedia.org/w/api.php", max_bytes=max_bytes)
+
+        for redirect_code in (300, 302):
+            with pytest.raises(WebSearchBlockedError, match="redirect"):
+                _run_fake_http(redirect_code, b"{}")
+        exact_512 = b'{"a":"' + (b"x" * (512 - 8)) + b'"}'
+        assert len(exact_512) == 512
+        assert _run_fake_http(200, exact_512, max_bytes=512) == {"a": "x" * (512 - 8)}
+
+    # _lemmatize_city_token and _extract_weather_city edge cases.
+    assert ws._lemmatize_city_token("") == ""
+    assert ws._lemmatize_city_token("NewYork") == "NewYork"
+    assert ws._extract_weather_city("Просто фраза") == ""
+
+    monkeypatch.setattr(ws, "_morph_analyzer", lambda: (_ for _ in ()).throw(RuntimeError("no morph")))
+    assert ws._lemmatize_city_token("Москве") == "Москве"
+
+    class _FakeMorph:
+        def __init__(self, parses):
+            self._parses = parses
+
+        def parse(self, _tok):
+            return self._parses
+
+    monkeypatch.setattr(
+        ws,
+        "_morph_analyzer",
+        lambda: _FakeMorph([
+            types.SimpleNamespace(tag={"VERB"}, normal_form="бежать"),
+            types.SimpleNamespace(tag={"NOUN", "Geox"}, normal_form="москва"),
+        ]),
+    )
+    assert ws._lemmatize_city_token("NewYork") == "NewYork"
+    assert ws._lemmatize_city_token("Москве") == "Москва"
+
+    monkeypatch.setattr(
+        ws,
+        "_morph_analyzer",
+        lambda: _FakeMorph([
+            types.SimpleNamespace(tag={"VERB"}, normal_form="бежать"),
+            types.SimpleNamespace(tag={"NOUN"}, normal_form="город"),
+        ]),
+    )
+    assert ws._lemmatize_city_token("Городе") == "Город"
+
+    monkeypatch.setattr(
+        ws,
+        "_morph_analyzer",
+        lambda: _FakeMorph([types.SimpleNamespace(tag={"VERB"}, normal_form="бежать")]),
+    )
+    assert ws._lemmatize_city_token("Бежать") == "Бежать"
+
+    monkeypatch.setattr(
+        ws,
+        "_morph_analyzer",
+        lambda: _FakeMorph([types.SimpleNamespace(tag={"Geox"}, normal_form="")]),
+    )
+    assert ws._lemmatize_city_token("Москве") == "Москве"
+
+
+def test_web_search_open_meteo_wikipedia_and_search_https_edge_cases():
+    from urllib.parse import parse_qs
+    import charoite_voice.web_search as ws
+
+    # _search_open_meteo: default tomorrow=False, count=1, forecast_days=2, place name distinct from city,
+    # non-empty title (max_chars=80), today daily range text, and tomorrow title.
+    seen_qs: dict[str, dict[str, list[str]]] = {}
+
+    def _meteo_transport(url: str, _t: float, _b: int) -> bytes:
+        parsed = urlsplit(url)
+        seen_qs[parsed.hostname or ""] = parse_qs(parsed.query)
+        if parsed.hostname == "geocoding-api.open-meteo.com":
+            return json.dumps({"results": [{"name": "Москва-Сити", "latitude": 55.75, "longitude": 37.61}]}).encode()
+        return json.dumps({
+            "current": {"temperature_2m": 5.0, "apparent_temperature": 2.0, "wind_speed_10m": 10.0},
+            "daily": {"temperature_2m_min": [1.0, 3.0], "temperature_2m_max": [7.0, 9.0]},
+        }).encode()
+
+    today_res = ws._search_open_meteo("Москва", timeout_s=4.0, resolver=None, transport=_meteo_transport)
+    assert len(today_res) == 1
+    assert today_res[0].title == "Погода: Москва-Сити"
+    assert "сейчас 5°C" in today_res[0].snippet and "сегодня от 1°C до 7°C" in today_res[0].snippet
+    assert seen_qs["geocoding-api.open-meteo.com"]["count"] == ["1"]
+    assert seen_qs["api.open-meteo.com"]["forecast_days"] == ["2"]
+
+    tmrw_res = ws._search_open_meteo("Москва", timeout_s=4.0, resolver=None, transport=_meteo_transport, tomorrow=True)
+    assert len(tmrw_res) == 1
+    assert tmrw_res[0].title == "Погода: Москва-Сити"
+    assert "завтра от 3°C до 9°C" in tmrw_res[0].snippet
+
+    # Non-dict forecast payload -> [].
+    def _list_fc(url: str, _t: float, _b: int) -> bytes:
+        if urlsplit(url).hostname == "geocoding-api.open-meteo.com":
+            return b'{"results":[{"name":"X","latitude":55.0,"longitude":37.0}]}'
+        return b"[]"
+
+    assert ws._search_open_meteo("X", timeout_s=4.0, resolver=None, transport=_list_fc) == []
+
+    # Tomorrow asymmetric daily lengths & single None value -> [].
+    for bad_daily in (
+        {"temperature_2m_max": [7.0], "temperature_2m_min": [1.0, 2.0]},
+        {"temperature_2m_max": [7.0, 9.0], "temperature_2m_min": [1.0]},
+        {"temperature_2m_max": [7.0, 9.0], "temperature_2m_min": [1.0, None]},
+    ):
+        def _bad_tmrw(url: str, _t: float, _b: int, d=bad_daily) -> bytes:
+            if urlsplit(url).hostname == "geocoding-api.open-meteo.com":
+                return b'{"results":[{"name":"X","latitude":55.0,"longitude":37.0}]}'
+            return json.dumps({"daily": d}).encode()
+
+        assert ws._search_open_meteo("X", timeout_s=4.0, resolver=None, transport=_bad_tmrw, tomorrow=True) == []
+
+    # Today asymmetric daily lists (one empty) -> no crash, omits daily range.
+    def _today_empty_tmin(url: str, _t: float, _b: int) -> bytes:
+        if urlsplit(url).hostname == "geocoding-api.open-meteo.com":
+            return b'{"results":[{"name":"X","latitude":55.0,"longitude":37.0}]}'
+        return json.dumps({
+            "current": {"temperature_2m": 4.0},
+            "daily": {"temperature_2m_min": [], "temperature_2m_max": [7.0]},
+        }).encode()
+
+    partial_today = ws._search_open_meteo("X", timeout_s=4.0, resolver=None, transport=_today_empty_tmin)
+    assert len(partial_today) == 1 and "сегодня от" not in partial_today[0].snippet
+
+    # _search_wikipedia: srlimit=2, skips items missing title or snippet.
+    wiki_timeouts: list[float] = []
+    wiki_srlimits: list[list[str]] = []
+
+    def _wiki_edge(url: str, timeout_s: float, _b: int) -> bytes:
+        wiki_timeouts.append(timeout_s)
+        wiki_srlimits.append(parse_qs(urlsplit(url).query).get("srlimit", []))
+        return json.dumps({
+            "query": {
+                "search": [
+                    {"title": "Байкал", "snippet": ""},
+                    {"title": "", "snippet": "Только текст"},
+                ]
+            }
+        }).encode()
+
+    assert search_https("Поищи в интернете Байкал", transport=_wiki_edge) == []
+    assert wiki_timeouts == [4.0]
+    assert wiki_srlimits == [["2"]]
+
+    # search_https empty cleaned query and Open-Meteo OSError return [] (not None).
+    assert search_https("Поищи в интернете", transport=_wiki_edge) == []
+    assert search_https(
+        "Погода в Москве",
+        transport=lambda _u, _t, _b: (_ for _ in ()).throw(OSError("net down")),
+    ) == []
