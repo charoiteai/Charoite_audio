@@ -527,28 +527,24 @@ def test_release_please_config_requests_prereleases():
 
 
 def test_release_app_workflow_keeps_unsigned_release_prerelease():
-    """Вторая половина гейта — на стороне CI: после каждой сборки релиз
-    pre-release, устаревшая пара .manifest/.sig снята, стабильный без
-    подписи переводится в pre-release; CI не кладёт .manifest без подписи
-    (круг-1, Codex Critical 2). Строковые проверки: workflow в тестах не
-    запустить, но молча потерять шаги нельзя."""
-    yml = (ROOT / ".github" / "workflows" / "release-app.yml").read_text(encoding="utf-8")
-    assert "types: [published, released]" in yml
-    hide = 'gh release edit "$TAG" --repo "$REPO" --prerelease\n'
-    resolve = yml[yml.index("name: Resolve tag and decide"):yml.index("uses: actions/checkout@")]
-    attach = yml[yml.index("name: Attach to release"):yml.index("name: Remove signing material")]
-    assert hide in resolve, "гейт в Resolve: ручной стабильный без подписи"
-    # Attach: спрятать ДО замены архива — упадёт upload/delete, релиз
-    # останется pre-release, а не стабильным с битой парой (круг-2, DS I1)
-    assert attach.index(hide) < attach.index("gh release upload"), \
-        "в Attach pre-release ставится до upload"
-    assert 'gh release delete-asset "$TAG" "$stale"' in attach
-    assert "> app/build/Charoite.app.zip.manifest" not in yml, \
-        "манифест без подписи CI класть не должен"
-    # подписан = оба файла пары, точные имена; проверки без pipe (pipefail)
-    assert "has Charoite.app.zip.manifest && has Charoite.app.zip.manifest.sig" in resolve
-    import re
-    assert not re.search(r"\|\s*grep", resolve + attach), "pipe в grep под pipefail"
+    """Check the trigger and stage wiring. test_release_app_workflow exercises both steps."""
+    import yaml
+
+    wf = yaml.safe_load((ROOT / ".github" / "workflows" / "release-app.yml").read_text(encoding="utf-8"))
+    on = wf.get("on") or wf.get(True)
+    assert set(on["release"]["types"]) >= {"published", "released"}
+    steps = wf["jobs"]["build-app"]["steps"]
+    assert all("> app/build/Charoite.app.zip.manifest" not in str(s.get("run", "")) for s in steps)
+    resolve = steps[0]
+    attach = next(step for step in steps if step.get("name") == "Attach to release")
+    assert resolve["id"] == "resolve"
+    assert resolve["env"]["STAGE"] == "resolve"
+    assert attach["env"]["STAGE"] == "attach"
+    assert attach["if"] == "steps.resolve.outputs.build == 'true'"
+    assert attach["env"]["TAG"] == "${{ steps.resolve.outputs.tag }}"
+    for step in (resolve, attach):
+        assert step["env"]["EVENT_NAME"] == "${{ github.event_name }}"
+        assert step["env"]["REPO"] == "${{ github.repository }}"
 
 
 def test_release_gate_tripwire_pre_major_versions_only():

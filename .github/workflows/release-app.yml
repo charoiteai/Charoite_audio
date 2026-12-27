@@ -22,12 +22,14 @@ name: release-app
 # workflows (защита GitHub от рекурсии). Поэтому два пути: release:
 # published (PAT и релизы, созданные человеком) и цепочка workflow_run (от
 # GITHUB_TOKEN срабатывает). С PAT на один релиз приходят оба прогона —
-# concurrency их сериализует, второй видит Charoite.dmg и уходит с
-# build=false; после подписи владельцем приходит ещё один холостой прогон
-# по released (гейт ниже проверяет подпись и ничего не делает).
-# workflow_dispatch — пересборка старого релиза с его собственного тега
-# (например, v0.19.0): после неё релиз становится pre-release до новой
-# подписи — см. шаг Attach.
+# concurrency их сериализует, второй видит полную четвёрку ассетов (или
+# полные шесть с подписью) и уходит с build=false; после подписи владельцем
+# приходит ещё один холостой прогон по released (гейт ниже перепроверяет
+# полный набор и подпись и ничего не делает).
+# workflow_dispatch — ручная пересборка релиза с его собственного тега
+# (например, v0.19.0) и восстановление частичного/битого набора: перед
+# заменой релиз прячется в pre-release, устаревшая пара подписи снимается
+# (запускать только без конкурентного подписания) — см. шаг Attach.
 on:
   release:
     # released: pre-release переведён в стабильный — рукой в веб-интерфейсе
@@ -82,53 +84,210 @@ jobs:
       - name: Resolve tag and decide
         id: resolve
         env:
+          STAGE: resolve
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_TAG: ${{ github.event.release.tag_name }}
           INPUT_TAG: ${{ inputs.tag }}
           EVENT_NAME: ${{ github.event_name }}
           REPO: ${{ github.repository }}
-        run: |
-          TAG="${EVENT_TAG:-$INPUT_TAG}"
-          # workflow_run: тега в событии нет — берём свежайший релиз
-          if [ -z "$TAG" ]; then
-            # --exclude-drafts: у черновика есть tagName, но НЕТ git-тега —
-            # checkout такого «тега» красил бы прогон, пока жив драфт
-            TAG=$(gh release list --repo "$REPO" --exclude-drafts --limit 1 --json tagName -q '.[0].tagName')
-          fi
-          if [ -z "$TAG" ]; then
-            echo "релизов нет — нечего прикладывать"
-            echo "build=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          # Гейт подписи (PR #375): стабильный релиз без .manifest.sig для
-          # приложения существовать не должен — /releases/latest отдал бы
-          # его, и апдейтер у всех отказал бы «нет верной подписи».
-          # release-please создаёт 0.x как pre-release сам (config), а сюда
-          # попадают ручной стабильный релиз, снятый рукой флаг и 1.0+
-          # (release-please помечает pre-release только major == 0).
-          # Без pipe в условиях: bash здесь с pipefail, и grep -q, закрыв
-          # трубу раньше gh, дал бы ложный ответ — «не подписан» на
-          # подписанном релизе или «нет dmg» с пересборкой, которая снимет
-          # подпись. Имена сравниваются с целой строкой списка (\n…\n), не
-          # с подстрокой: .manifest — подстрока .manifest.sig.
-          pre="$(gh release view "$TAG" --repo "$REPO" --json isPrerelease -q .isPrerelease)"
-          assets=$'\n'"$(gh release view "$TAG" --repo "$REPO" --json assets -q '.assets[].name')"$'\n'
-          has() { [[ "$assets" == *$'\n'"$1"$'\n'* ]]; }
-          # Подписан — когда на месте ОБА файла пары: приложению нужны оба.
-          if has Charoite.app.zip.manifest && has Charoite.app.zip.manifest.sig; then signed=true; else signed=false; fi
-          if [ "$pre" != "true" ] && [ "$signed" != "true" ]; then
-            gh release edit "$TAG" --repo "$REPO" --prerelease
-            echo "::warning::$TAG был стабильным без подписи манифеста — переведён в pre-release; подпись: scripts/sign_release_manifest.py $TAG"
-          fi
-          # ручной запуск пересобирает всегда (--clobber заменит кривой ассет);
-          # автоматический — только если ассета ещё нет
-          if [ "$EVENT_NAME" != "workflow_dispatch" ] && has Charoite.dmg; then
-            echo "у $TAG уже есть артефакт — сборка не нужна"
-            echo "build=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "build=true" >> "$GITHUB_OUTPUT"
-          fi
+        run: &release_gate_run |
+          python3 -I - <<'PY'
+          import json, os, pathlib, subprocess, sys
+
+          CORE = ("Charoite.dmg", "Charoite.dmg.sha256", "Charoite.app.zip", "Charoite.app.zip.sha256")
+          SIG = ("Charoite.app.zip.manifest", "Charoite.app.zip.manifest.sig")
+          LOCAL_FILES = tuple(f"app/build/{name}" for name in CORE)
+
+
+          def fail(msg: str) -> None:
+              print(f"ошибка: {msg}", file=sys.stderr)
+              sys.exit(1)
+
+
+          def write_output(key: str, value: str) -> None:
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write(f"{key}={value}\n")
+
+
+          def gh(*args: str) -> str:
+              res = subprocess.run(["gh", *args], capture_output=True, text=True, check=False)
+              if res.returncode != 0:
+                  fail(f"gh {' '.join(args[:2])} завершился с кодом {res.returncode}")
+              return res.stdout
+
+
+          def parse_json(raw: str, ctx: str):
+              try:
+                  return json.loads(raw)
+              except (json.JSONDecodeError, TypeError) as exc:
+                  fail(f"нечитаемый JSON ({ctx}): {exc}")
+
+
+          def validate_tag(tag: str) -> str:
+              if not tag or tag != tag.strip():
+                  fail("тег релиза пуст или содержит крайние пробелы")
+              if tag.startswith("-"):
+                  fail(f"тег релиза не может начинаться с дефиса: {tag!r}")
+              if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in tag):
+                  fail(f"тег релиза содержит управляющие символы: {tag!r}")
+              return tag
+
+
+          def inspect_release(repo: str, tag: str) -> dict:
+              data = parse_json(gh("release", "view", tag, "--repo", repo, "--json", "isPrerelease,assets"), "gh release view")
+              if not isinstance(data, dict) or not isinstance(data.get("isPrerelease"), bool) or not isinstance(data.get("assets"), list):
+                  fail("нечитаемый ответ gh release view: нет булева isPrerelease или списка assets")
+              by_name: dict[str, list[dict]] = {}
+              for item in data["assets"]:
+                  if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                      fail("нечитаемый ответ gh release view: некорректная запись в assets")
+                  # Посторонние ассеты других платформ допускаются и не входят в 6 целевых файлов macOS.
+                  if item["name"] in CORE or item["name"] in SIG:
+                      by_name.setdefault(item["name"], []).append(item)
+
+              def valid(name: str) -> bool:
+                  entries = by_name.get(name, [])
+                  if len(entries) != 1 or entries[0].get("state") != "uploaded":
+                      return False
+                  size = entries[0].get("size")
+                  return type(size) is int and size > 0
+
+              invalid = [name for name in by_name if not valid(name)]
+              missing = [name for name in CORE + SIG if name not in by_name]
+              return {
+                  "pre": data["isPrerelease"],
+                  "present": bool(by_name),
+                  "present_sig": [name for name in SIG if name in by_name],
+                  "core_complete": all(map(valid, CORE)),
+                  "sig_complete": all(map(valid, SIG)),
+                  "summary": f"missing={','.join(missing) or '-'} invalid={','.join(invalid) or '-'}",
+              }
+
+
+          def hide_and_verify(repo: str, tag: str) -> dict:
+              gh("release", "edit", tag, "--repo", repo, "--prerelease")
+              check = inspect_release(repo, tag)
+              if not check["pre"]:
+                  fail(f"{tag} не перешёл в pre-release после gh release edit --prerelease")
+              return check
+
+
+          def run_resolve(repo: str, event: str) -> None:
+              if event == "workflow_dispatch":
+                  tag = validate_tag(os.environ.get("INPUT_TAG", ""))
+              elif event == "workflow_run":
+                  rows = parse_json(gh("release", "list", "--repo", repo, "--exclude-drafts", "--limit", "1", "--json", "tagName"), "gh release list")
+                  if not isinstance(rows, list) or len(rows) > 1:
+                      fail("нечитаемый ответ gh release list")
+                  if not rows:
+                      print("релизов нет — нечего прикладывать")
+                      write_output("build", "false")
+                      return
+                  raw_tag = rows[0].get("tagName") if isinstance(rows[0], dict) else None
+                  if not isinstance(raw_tag, str):
+                      fail("нечитаемый ответ gh release list: некорректный tagName")
+                  tag = validate_tag(raw_tag)
+              else:
+                  tag = validate_tag(os.environ.get("EVENT_TAG", ""))
+
+              write_output("tag", tag)
+              st = inspect_release(repo, tag)
+              if not st["pre"] and not (st["core_complete"] and st["sig_complete"]):
+                  hide_and_verify(repo, tag)
+                  print(f"::warning::{tag} был стабильным с неполным набором или без пары подписи ({st['summary']}) — переведён в pre-release; подпись: scripts/sign_release_manifest.py {tag}")
+
+              if event == "workflow_dispatch":
+                  if st["present_sig"]:
+                      print(f"::warning::{tag}: ручная пересборка удалит прежнюю пару .manifest/.manifest.sig ({st['summary']}) — запускайте только без конкурентного scripts/sign_release_manifest.py {tag}")
+                  write_output("build", "true")
+                  return
+
+              if not st["present"]:
+                  print(f"у {tag} нет ни одного из шести файлов macOS — запускаем первичную сборку")
+                  write_output("build", "true")
+                  return
+              if st["core_complete"] and not st["present_sig"]:
+                  print(f"у {tag} есть все 4 файла сборки без пары подписи — остаётся pre-release до scripts/sign_release_manifest.py {tag}")
+                  write_output("build", "false")
+                  return
+              if st["core_complete"] and st["sig_complete"]:
+                  print(f"у {tag} присутствуют все 6 файлов (4 сборки + пара .manifest/.manifest.sig; криптографическую подпись проверяют приложение и локальный скрипт) — сборка не нужна")
+                  write_output("build", "false")
+                  return
+
+              write_output("build", "false")
+              hint = (
+                  f"убедитесь, что не идёт подписание, и повторите scripts/sign_release_manifest.py {tag} --expected-sha256 <sha256> (или пересоберите вручную через workflow_dispatch с tag={tag})"
+                  if st["core_complete"]
+                  else f"убедитесь, что не идёт подписание, пересоберите релиз вручную через workflow_dispatch (gh workflow run release-app.yml -f tag={tag}), затем подпишите scripts/sign_release_manifest.py {tag} --expected-sha256 <sha256>"
+              )
+              fail(f"у {tag} частичное или повреждённое состояние релизных файлов ({st['summary']}); автозамена запрещена. Восстановление: {hint}")
+
+
+          def run_attach(repo: str, event: str) -> None:
+              tag = validate_tag(os.environ.get("TAG", ""))
+              for path_str in LOCAL_FILES:
+                  p = pathlib.Path(path_str)
+                  if not p.is_file() or p.stat().st_size <= 0:
+                      fail(f"собранный файл отсутствует или пуст: {path_str}")
+
+              st = inspect_release(repo, tag)
+              if event == "workflow_dispatch":
+                  hidden = hide_and_verify(repo, tag)
+                  if hidden["present_sig"] != st["present_sig"]:
+                      fail(f"во время перевода {tag} в pre-release изменился состав подписи")
+                  for stale in st["present_sig"]:
+                      gh("release", "delete-asset", tag, stale, "--repo", repo, "--yes")
+                  if st["present_sig"]:
+                      after_del = inspect_release(repo, tag)
+                      if not after_del["pre"] or after_del["present_sig"]:
+                          fail(f"после очистки устаревшей подписи состояние {tag} изменилось ({after_del['summary']}, pre={after_del['pre']}) — возможно конкурентное подписание")
+                  gh("release", "upload", tag, "--repo", repo, "--clobber", *LOCAL_FILES)
+              else:
+                  if not st["pre"]:
+                      if not (st["core_complete"] and st["sig_complete"]):
+                          hide_and_verify(repo, tag)
+                      fail(f"перед автозагрузкой {tag} оказался стабильным ({st['summary']}); автозагрузка отменена без перезаписи и удаления подписи")
+                  if st["present"]:
+                      fail(f"перед автозагрузкой у {tag} уже есть файлы ({st['summary']}); автозагрузка отменена без перезаписи и удаления подписи. Для восстановления без конкурентного подписания используйте workflow_dispatch")
+                  gh("release", "upload", tag, "--repo", repo, *LOCAL_FILES)
+
+              post = inspect_release(repo, tag)
+              if not post["pre"]:
+                  if not (post["core_complete"] and post["sig_complete"]):
+                      hide_and_verify(repo, tag)
+                  fail(f"после загрузки {tag} перестал быть pre-release ({post['summary']}) — возможно конкурентное изменение")
+              if post["present_sig"]:
+                  fail(f"во время загрузки {tag} появились файлы подписи ({post['summary']}) — конкурентное подписание; подпись не удалена, повторите восстановление через workflow_dispatch без параллельного подписания")
+              if not post["core_complete"]:
+                  fail(f"после загрузки у {tag} неполная четвёрка файлов ({post['summary']}); восстановите через workflow_dispatch без конкурентного подписания")
+
+              print(f"::warning::{tag}: архив собран, подписи манифеста нет — релиз pre-release до scripts/sign_release_manifest.py {tag}")
+              line = (
+                  "Сборка подписана Developer ID и нотаризована Apple — открывается двойным кликом. / Signed with Developer ID and notarized by Apple — opens with a double click."
+                  if os.environ.get("SIGNING") == "true" and os.environ.get("NOTARY") == "true"
+                  else "Сборка подписана ad-hoc (без нотаризации): первый запуск — Системные настройки → Конфиденциальность и безопасность → «Открыть всё равно». / Ad-hoc signed (not notarized): first launch via System Settings → Privacy & Security → Open Anyway."
+              )
+              body_data = parse_json(gh("release", "view", tag, "--repo", repo, "--json", "body"), "gh release view --json body")
+              body = body_data.get("body") if isinstance(body_data, dict) else None
+              if not isinstance(body, str):
+                  fail("нечитаемый ответ gh release view --json body: некорректное поле body")
+              if "Сборка подписана" not in body:
+                  notes_file = pathlib.Path(os.environ["RUNNER_TEMP"]) / "notes.md"
+                  notes_file.write_text(f"{body}\n\n---\n{line}\n", encoding="utf-8")
+                  gh("release", "edit", tag, "--repo", repo, "--notes-file", str(notes_file))
+
+
+          stage, repo, event = os.environ.get("STAGE", ""), os.environ.get("REPO", ""), os.environ.get("EVENT_NAME", "")
+          if not repo:
+              fail("не задана переменная REPO")
+          if stage == "resolve":
+              run_resolve(repo, event)
+          elif stage == "attach":
+              run_attach(repo, event)
+          else:
+              fail(f"неизвестный STAGE: {stage!r}")
+          PY
       # Собираем КОД ТЕГА. make_app.sh штампует версию из git describe —
       # на checkout тега это ровно сам тег, Info.plist совпадает с релизом.
       # SHA-пин: workflow держит contents: write и собирает то, что
@@ -282,43 +441,12 @@ jobs:
       - name: Attach to release
         if: steps.resolve.outputs.build == 'true'
         env:
+          STAGE: attach
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.resolve.outputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
           REPO: ${{ github.repository }}
-        run: |
-          # Гейт PR #375. Сначала — pre-release, и только потом замена
-          # архива: прежние .manifest/.manifest.sig подписывали ДРУГОЙ
-          # архив, и пока пара меняется, релиз не должен быть latest
-          # (упадёт upload или delete — он останется спрятанным, а не
-          # стабильным с битой подписью). Владелец подпишет новый архив,
-          # sign_release_manifest.py снимет флаг сам.
-          gh release edit "$TAG" --repo "$REPO" --prerelease
-          UPLOAD="app/build/Charoite.dmg app/build/Charoite.dmg.sha256 \
-            app/build/Charoite.app.zip app/build/Charoite.app.zip.sha256"
-          gh release upload "$TAG" --repo "$REPO" --clobber $UPLOAD
-          # Снять устаревшую пару — по точным именам (.manifest — подстрока
-          # .manifest.sig, а delete-asset отсутствующего ассета уронил бы шаг).
-          assets=$'\n'"$(gh release view "$TAG" --repo "$REPO" --json assets -q '.assets[].name')"$'\n'
-          for stale in Charoite.app.zip.manifest Charoite.app.zip.manifest.sig; do
-            if [[ "$assets" == *$'\n'"$stale"$'\n'* ]]; then
-              gh release delete-asset "$TAG" "$stale" --repo "$REPO" --yes
-            fi
-          done
-          echo "::warning::$TAG: архив собран, подписи манифеста нет — релиз pre-release до scripts/sign_release_manifest.py $TAG"
-          # Режим подписи — в заметки релиза, а не только в лог прогона:
-          # README отсылает именно туда. Строка одна, при перезаливке
-          # (--clobber) не дублируется.
-          if [ "$SIGNING" = "true" ] && [ "$NOTARY" = "true" ]; then
-            line="Сборка подписана Developer ID и нотаризована Apple — открывается двойным кликом. / Signed with Developer ID and notarized by Apple — opens with a double click."
-          else
-            line="Сборка подписана ad-hoc (без нотаризации): первый запуск — Системные настройки → Конфиденциальность и безопасность → «Открыть всё равно». / Ad-hoc signed (not notarized): first launch via System Settings → Privacy & Security → Open Anyway."
-          fi
-          body="$(gh release view "$TAG" --repo "$REPO" --json body -q .body)"
-          case "$body" in
-            *"Сборка подписана"*) ;;   # уже есть
-            *) printf '%s\n\n---\n%s\n' "$body" "$line" > "$RUNNER_TEMP/notes.md"
-               gh release edit "$TAG" --repo "$REPO" --notes-file "$RUNNER_TEMP/notes.md" ;;
-          esac
+        run: *release_gate_run
       # Временная связка и ключ нотаризации живут ровно один прогон.
       - name: Remove signing material
         if: always()

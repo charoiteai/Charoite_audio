@@ -88,17 +88,36 @@ end with Apple's log, not with the runner cutting the job. Three triggers:
 - `release: published` — kept for human-created releases. With
   `RELEASE_PLEASE_TOKEN` (a PAT) in place, release-please's own releases
   fire it too, so one release produces two runs: `concurrency` serialises
-  them and the second one sees `Charoite.dmg` and exits with
-  `build=false`. `released` is listened to as well — a pre-release turned
-  stable (by the signing script or by hand in the web UI) is re-checked by
-  the signature gate below; after each signing that is one more short no-op
-  run.
-- `workflow_dispatch` with a `tag` input — manual re-upload for an old
-  release (see the v0.19.0 postmortem below). Manual runs always rebuild
-  and `--clobber` the asset; since PR #375 a rebuilt release becomes a
-  pre-release until the owner signs the new archive — including historical
-  releases that were never signed (they stay pre-release for good; nobody is
-  affected, they are not latest).
+  them and the second one sees all four uploaded release assets
+  (`Charoite.dmg`, `Charoite.dmg.sha256`, `Charoite.app.zip`,
+  `Charoite.app.zip.sha256`, each in state `uploaded` with positive size)
+  and exits with `build=false`. `released` is listened to as well — a
+  pre-release turned stable (by the signing script or by hand in the web UI)
+  is re-checked by the gate below; after signing, a complete six-asset
+  release (four build assets plus valid `.manifest` and `.manifest.sig`) is
+  a short no-op run.
+- `workflow_dispatch` with a `tag` input — manual rebuild and recovery for
+  any release (see the v0.19.0 postmortem below). Manual runs hide the
+  release as pre-release first (verifying the state change), remove any
+  stale `.manifest`/`.manifest.sig` pair, and rebuild with `--clobber`; run
+  manual recovery only when no concurrent `sign_release_manifest.py` is in
+  flight. Historical releases that were never signed stay pre-release for
+  good (nobody is affected, they are not latest).
+
+Automatic runs (`workflow_run`, `release`) only perform an initial build
+when **none** of the six macOS target files exist on the release (assets
+belonging to other platforms are ignored). Four valid build files with no
+signature files stay pre-release (`build=false`), and six present valid
+files are skipped (`build=false`; CI only checks asset presence, state
+`uploaded` and positive size — cryptographic verification belongs to the
+app and `scripts/sign_release_manifest.py`). Partial uploads, invalid/
+zero-size/non-`uploaded` entries, or a lone signature fragment fail
+explicitly with a recovery hint instead of silently overwriting assets.
+Before an automatic upload, `Attach` re-verifies that the release is still
+pre-release with zero of the six target files, uploads without `--clobber`,
+never deletes signatures, and verifies all four uploaded assets afterwards;
+`gh` errors, invalid/dash-prefixed/control-character tags, or unreadable
+responses fail closed.
 
 The order inside the job is deliberate: the **first** step resolves which
 tag needs an asset and whether one already exists — before anything is
@@ -358,13 +377,16 @@ from two sides:
   `test_release_gate_tripwire_pre_major_versions_only` fails on the first
   version ≥ 1.0 so that this is decided deliberately (the CI gate remains,
   with a window equal to Actions latency) rather than lost silently.
-- **release-app** (CI) backs everything else. At the start of a run a stable
-  release without `.manifest.sig` is turned into a pre-release (manual
-  release, flag cleared by hand, 1.0+); the trigger also listens to
-  `released` to catch a flag cleared in the web UI. After every build the
-  previous `.manifest`/`.manifest.sig` are removed (they signed a DIFFERENT
-  archive and no longer match) and the release is pre-release until signed
-  again. CI does not upload `.manifest`: unsigned, it is useless to the app.
+- **release-app** (CI) backs everything else. At the start of a run any
+  stable release missing either a complete four-asset build set or a valid
+  `.manifest`/`.manifest.sig` pair (each `uploaded` with positive size) is
+  turned back into a pre-release and verified; the trigger also listens to
+  `released` to catch a flag cleared in the web UI. Automatic runs never
+  overwrite existing assets or delete signatures; explicit `workflow_dispatch`
+  rebuilds hide the release first, remove the stale `.manifest`/`.manifest.sig`
+  pair, upload all four files with `--clobber`, and verify all four assets
+  (run only without concurrent signing). CI does not upload `.manifest`:
+  unsigned, it is useless to the app.
 - **The signing script** acts on the release state. Pre-release and unsigned
   — the normal path. Stable and signed — a re-sign: the release is hidden as
   pre-release while the pair is replaced (two uploads are not atomic; in
