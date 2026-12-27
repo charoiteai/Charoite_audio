@@ -410,3 +410,200 @@ def test_windows_pilot_bundle_uses_config_example_whitelist():
     ps1 = (REPO / "app-windows" / "tools" / "build_pilot_bundle.ps1").read_text(encoding="utf-8")
     assert 'Copy-Item -Recurse -Force (Join-Path $RepoRoot "config")' not in ps1
     assert 'config.example*.yaml' in ps1
+
+
+# ---------------------------------------------------------------------------
+# 5. №1608: Закрытие критичных мутантов audio.py (18) и privacy.py (3)
+# ---------------------------------------------------------------------------
+
+def test_stream_reader_restart_exact_size_deadline_and_sleep(tmp_path, monkeypatch):
+    """#1608: TapStreamCapture._pos == size, граница deadline (> vs >=) и паузы sleep(0.1)/sleep(0.05)."""
+    pcm = tmp_path / "app.pcm"
+    pcm.write_bytes(b"\x01\x00\x02\x00")
+    manifest = {"mic": str(pcm), "samplerate": 16000, "mic_start": 0, "mic_bytes": 4}
+    reader = audio_mod.TapStreamCapture(manifest, samplerate=16000, label="mic", key="mic")
+
+    # 1. Граница deadline (time.time() == deadline не роняет, > deadline роняет) и sleep(0.1)
+    sleeps: list[float] = []
+    clock = iter([10.0, 13.0, 13.01])
+    monkeypatch.setattr(audio_mod.time, "time", lambda: next(clock))
+    monkeypatch.setattr(audio_mod.time, "sleep", lambda s: sleeps.append(s))
+    with pytest.raises(RuntimeError, match="поток приложения не растёт"):
+        reader.start()
+    assert sleeps == [0.1]
+
+    # 2. Рестарт с self._pos == size (4) не должен откатываться на mic_start=0
+    reader._pos = 4
+    sleeps.clear()
+    clock2 = iter([20.0, 20.05])
+    monkeypatch.setattr(audio_mod.time, "time", lambda: next(clock2))
+
+    def _grow_on_sleep(s: float) -> None:
+        sleeps.append(s)
+        with pcm.open("ab") as fh:
+            fh.write(b"\x03\x00\x04\x00")
+
+    monkeypatch.setattr(audio_mod.time, "sleep", _grow_on_sleep)
+    captured_pos: list[int] = []
+
+    def _fake_pump(stream, _down):
+        captured_pos.append(stream.tell())
+        stream.close()
+
+    monkeypatch.setattr(reader, "_pump_file", _fake_pump)
+    reader.start()
+    reader.stop()
+    assert sleeps == [0.1]
+    assert captured_pos == [4]
+
+    # 3. _pump_file на пустом чтении спит 0.05 с (а не busy-loop sleep(0))
+    pump_sleeps: list[float] = []
+
+    class _EmptyStream:
+        def read(self, _n):
+            return b""
+
+        def tell(self):
+            return 0
+
+        def close(self):
+            pass
+
+    def _stop_on_sleep(s: float) -> None:
+        pump_sleeps.append(s)
+        reader._stop_flag.set()
+
+    reader._stop_flag.clear()
+    monkeypatch.setattr(audio_mod.time, "sleep", _stop_on_sleep)
+    audio_mod.TapStreamCapture._pump_file(reader, _EmptyStream(), None)
+    assert pump_sleeps == [0.05]
+
+
+def test_audio_hub_tick_sleep_initial_flag_and_written_true_after_flush(tmp_path, monkeypatch):
+    """#1608: начальный _last_consume_wrote, sleep(0.02) только при пустом тике + _running, written=True после flush."""
+    mic = _FakeCapture("mic")
+    hub = _make_hub(tmp_path, [mic], record=True)
+    assert hub._last_consume_wrote is False
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(audio_mod.time, "sleep", lambda s: sleeps.append(s))
+    monkeypatch.setattr(hub, "_watch_streams", lambda: None)
+
+    # Пустой тик при _running=True -> ровно sleep(0.02)
+    hub._running = True
+    hub._tick()
+    assert sleeps == [0.02]
+
+    # Пустой тик при _running=False -> без sleep
+    sleeps.clear()
+    hub._running = False
+    hub._tick()
+    assert sleeps == []
+
+    # Тик с готовым блоком при _running=True -> без sleep
+    sleeps.clear()
+    hub._running = True
+    mic.q.put(np.zeros(1600, dtype=np.float32))
+    hub._tick()
+    assert sleeps == []
+
+    # После успешного flush в sink падение в _append_at передаёт written=True в _note_drop
+    hub._open_sinks()
+    try:
+        recorded: list[tuple[str, float, bool]] = []
+        monkeypatch.setattr(hub, "_note_drop", lambda lbl, sec, written: recorded.append((lbl, sec, written)))
+        monkeypatch.setattr(hub, "_append_at", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("stt boom")))
+        mic.q.put(np.zeros(1600, dtype=np.float32))
+        hub._tick()
+        assert recorded == [("mic", pytest.approx(0.1), True)]
+    finally:
+        for fh in list(hub._sinks.values()):
+            fh.close()
+        hub._sinks.clear()
+
+
+def test_audio_hub_announce_loss_phases_cause_and_banner(tmp_path, monkeypatch):
+    """#1608: предупреждение о разных фазах только при >1 фазы, сохранение/замена cause, текст osascript."""
+    bh = _FakeCapture("blackhole")
+    mic = _FakeCapture("mic")
+    hub = _make_hub(tmp_path, [bh, mic], record=False)
+
+    stderr_msgs: list[str] = []
+    popens: list[list[str]] = []
+    monkeypatch.setattr(audio_mod, "_safe_stderr", lambda msg: stderr_msgs.append(msg))
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **_k: popens.append(cmd))
+    monkeypatch.setattr(audio_mod, "_root", lambda: tmp_path)
+
+    # 1. Одна фаза (died=True) -> нет ложного предупреждения "разных фаз", баннер без дубля первой буквы
+    hub._announce_losses({"mic": audio_mod.Loss("ошибка", retriable=True, died=True, cause="first_cause")})
+    assert not any("разных фаз" in m for m in stderr_msgs)
+    assert len(popens) == 1
+    script = popens[0][2]
+    assert "Ваш микрофон пропал —" in script
+    assert "Вваш" not in script and "ВВаш" not in script
+
+    # 2. Повторная потеря с пустой cause сохраняет prev.cause; с новой непустой — сохраняет новую
+    hub._announce_losses({"mic": audio_mod.Loss("тихо", retriable=False, died=True, cause="")})
+    assert hub._lost["mic"].cause == "first_cause"
+    hub._announce_losses({"mic": audio_mod.Loss("новая", retriable=False, died=True, cause="second_cause")})
+    assert hub._lost["mic"].cause == "second_cause"
+
+    # 3. Разные фазы (died=True и died=False) -> предупреждение "разных фаз"
+    stderr_msgs.clear()
+    hub._announce_losses({
+        "blackhole": audio_mod.Loss("не открылся", retriable=False, died=False, cause="start"),
+        "mic": audio_mod.Loss("отвалился", retriable=False, died=True, cause="died"),
+    })
+    assert any("разных фаз" in m for m in stderr_msgs)
+
+
+@pytest.mark.parametrize("reason", ["closed", "lost", "silent_open"])
+def test_audio_hub_check_content_silent_returns_on_each_guard(tmp_path, monkeypatch, reason):
+    """#1608: TOCTOU-проверка в _check_content выходит при любом одном условии (_channel_closed / _lost / _silent_open)."""
+    bh = _FakeCapture("blackhole")
+    mic = _FakeCapture("mic")
+    hub = _make_hub(tmp_path, [bh, mic], record=False)
+    hub._call = True
+    now = 1000.0
+    hub._content_ts["blackhole"] = 0.0
+    hub._content_floor["blackhole"] = 0.0
+    hub._mic_speech.append((now - 5.0, audio_mod.CONTENT_SILENT_S))
+
+    real_lock = hub._lock
+    enters = 0
+
+    class _RaceLock:
+        def __enter__(self):
+            nonlocal enters
+            enters += 1
+            real_lock.acquire()
+            # На втором входе в _lock имитируем гонку от соседнего потока по ровно одному из 3 условий.
+            if enters == 2:
+                if reason == "closed":
+                    hub._channel_closed = True
+                elif reason == "lost":
+                    hub._lost["blackhole"] = audio_mod.Loss("lost", retriable=False, died=True)
+                else:
+                    hub._silent_open["blackhole"] = 10.0
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            real_lock.release()
+            return False
+
+    hub._lock = _RaceLock()  # type: ignore[assignment]
+    events: list[tuple] = []
+    monkeypatch.setattr(hub, "_channel_event", lambda *a, **k: events.append(a))
+    hub._check_content(now, "blackhole")
+    assert enters == 2
+    assert events == []
+    if reason != "silent_open":
+        assert "blackhole" not in hub._silent_open
+
+
+def test_privacy_percent_equal_default_and_case_insensitive():
+    """#1608: _percent_equal по умолчанию чувствителен к регистру, при case_insensitive=True сравнивает корректно."""
+    assert privacy._percent_equal("Foo%2f", "foo%2F") is False
+    assert privacy._percent_equal("Foo%2f", "Foo%2F") is True
+    assert privacy._percent_equal("Foo%2f", "foo%2F", case_insensitive=True) is True
+    assert privacy._percent_equal("Foo%2f", "bar%2F", case_insensitive=True) is False
