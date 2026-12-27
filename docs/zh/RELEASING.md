@@ -44,8 +44,10 @@ secret 缺失时工作流会回退到 `GITHUB_TOKEN`，所以在此期间什么�
 `release-app` 构建 `Charoite.dmg`（首次安装用的安装器）、`Charoite.app.zip`（已安装应用据此更新）以及两者的 `.sha256` —— 没有已发布的校验和，应用内更新会拒绝安装下载到的文件。构建在 `macos-26` runner 上进行（与 `swift-tests` 相同的 SDK：实时听写草稿需要 SDK 26），完成后全部附加到发布上。job 上限为 90 分钟：公证要等 Apple 两次，每次最多 35 分钟（`scripts/notarize.sh`），状况不好的日子里应当带着 Apple 的日志失败，而不是被 runner 的时限掐断。共三个触发器：
 
 - `release-please` 工作流之后的 `workflow_run` — 主路径。release-please 用 `GITHUB_TOKEN` 发布 release，而 GitHub 的防递归机制意味着这类事件不会在其他工作流里触发 `release: published`（v0.19.0 最初发布时就没带应用包 — 我们由此学到教训）。该 job 只在 release-please **成功**时才继续（失败的运行同样会发出 `completed`）。
-- `release: published` — 保留给人工创建的发布。配置了 `RELEASE_PLEASE_TOKEN`（PAT）后，release-please 自己创建的发布也会触发它，因此一次发布会有两次运行：`concurrency` 把它们串行化，第二次看到 `Charoite.dmg` 就以 `build=false` 退出。同时也监听 `released`——pre-release 变为稳定版（由签名脚本或在网页里手动操作）时，会再次经过下文的签名门禁；每次签名之后都会多一次短暂的空跑。
-- 带 `tag` 输入的 `workflow_dispatch` — 给旧发布手动重新上传（见下文 v0.19.0 事后复盘）。手动运行总是重新构建并用 `--clobber` 覆盖资产；自 PR #375 起，重新构建的发布在所有者签署新压缩包之前会变为 pre-release —— 包括从未签过名的历史发布（它们将永久保持 pre-release；不影响任何人，它们不是 latest）。
+- `release: published` — 保留给人工创建的发布。配置了 `RELEASE_PLEASE_TOKEN`（PAT）后，release-please 自己创建的发布也会触发它，因此一次发布会有两次运行：`concurrency` 把它们串行化，第二次看到全部四个已上传资产（`Charoite.dmg`、`Charoite.dmg.sha256`、`Charoite.app.zip`、`Charoite.app.zip.sha256`，均处于 `uploaded` 状态且大小大于 0）就以 `build=false` 退出。同时也监听 `released`——pre-release 变为稳定版（由签名脚本或在网页里手动操作）时，会再次经过下文的门禁；签名完成后，完整的六个有效资产（四个构建文件加 `.manifest` 与 `.manifest.sig`）只会短暂空跑一次。
+- 带 `tag` 输入的 `workflow_dispatch` — 对任意发布执行手动重建与恢复（见下文 v0.19.0 事后复盘）。手动运行会先将发布隐藏为 pre-release 并确认生效，删除旧的 `.manifest`/`.manifest.sig` 签名对，再以 `--clobber` 重新上传四个文件；请仅在没有并发运行 `scripts/sign_release_manifest.py` 时执行手动恢复。从未签过名的历史发布将永久保持 pre-release（不影响任何人，它们不是 latest）。
+
+自动运行（`workflow_run`、`release`）仅在发布上**六个 macOS 目标文件全都不存在**时执行首次构建（其他平台的资产不受影响）；四个构建文件齐全且无签名文件时保持 pre-release（`build=false`），六个有效文件均存在时跳过（`build=false`；CI 仅校验文件名、状态 `uploaded` 与正大小，密码学签名校验由应用与 `scripts/sign_release_manifest.py` 完成）。部分上传、非 `uploaded`/零字节/重复记录或残缺签名对会直接以非零状态失败并给出恢复指引，不会自动覆盖。自动上传前 `Attach` 步骤会再次核对发布仍为 pre-release 且六个 macOS 目标文件均不存在，不使用 `--clobber`，绝不删除签名，并在上传后校验全部四个文件；`gh` 出错、非法标签（空值、以 `-` 开头或含控制字符）或返回不可解析响应时均明确失败。
 
 job 内部的顺序是刻意安排的：**第一步**先解析哪个标签需要资产、以及资产是否已存在 — 然后才开始任何构建。`release-please` 在每次向 `main` 推送时都会跑完，但通常并不创建发布，所以绝大多数链式运行必须在解析步骤上几秒内结束，而不是跑完一整趟 macOS 构建。链式运行的事件里没有标签，它取最新的发布并排除草稿：草稿有标签名却没有 git 标签，检出它会让运行在草稿存在期间一直失败。
 
@@ -143,7 +145,7 @@ CI 既无法重现真实设备，也无法重现与大型本地模型（完整�
 更新器查询 `/releases/latest`，GitHub 不会把 pre-release 放进去。因此在所有者签名之前，release 一直保持 pre-release —— 从两侧保证：
 
 - **release-please** 把每个版本创建为 pre-release（`.github/release-please-config.json` 中的 `"prerelease": true`）—— 完全没有窗口期。release-please 的规则是 `prerelease && (版本后缀 || major == 0)`：在 0.x 上自动生效，到 1.0.0 就会停止；绊线测试 `test_release_gate_tripwire_pre_major_versions_only` 会在第一个 ≥ 1.0 的版本上失败，让人有意识地做决定（CI 门禁仍在，窗口期等于 Actions 的延迟），而不是悄无声息地丢掉它。
-- **release-app**（CI）兜住其余一切。运行开始时：没有 `.manifest.sig` 的稳定版会被改为 pre-release（人工发布、手动取消的标记、1.0+）；触发器也监听 `released`，以捕捉在网页里取消的标记。每次构建之后：旧的 `.manifest`/`.manifest.sig` 会被删除（它们签的是**另一个**压缩包，已不再匹配），release 保持 pre-release 直到重新签名。CI 不上传 `.manifest`：没有签名，它对应用毫无用处。
+- **release-app**（CI）兜住其余一切。运行开始时：任何缺少完整四个构建文件或完整有效 `.manifest`/`.manifest.sig` 签名对（均为 `uploaded` 且大小大于 0）的稳定版都会被改回 pre-release 并复核生效；触发器也监听 `released`，以捕捉在网页里取消的标记。自动运行绝不覆盖已有资产或删除签名；显式 `workflow_dispatch` 重建会先隐藏发布、清理旧的 `.manifest`/`.manifest.sig` 对、以 `--clobber` 上传四个文件并在上传后校验全部四个文件（仅在无并发签名时执行）。CI 不上传 `.manifest`：没有签名，它对应用毫无用处。
 - **签名脚本**按 release 状态行事。pre-release 且未签名 —— 常规路径。稳定且已签名 —— 重新签名：替换这对文件期间先把 release 隐藏为 pre-release（两次上传不是原子的，其间更新器会看到带着别人签名的清单）。稳定却**未**签名 —— 门禁失效：脚本照样签名（用户反正已被挡住），但会向 stderr 大声报警并以退出码 3 退出 —— 请查清这个 release 从何而来。只有当标签不早于当前 latest 且不带版本后缀时才加 `--latest`：在 v0.58.0 之后签署历史版本 v0.57.0 不会让 `/releases/latest` 倒退，v0.58.0-rc.1 也不会超过 v0.58.0。
 
 在所有者签名之前，用户停留在上一个版本；签名上传或取消标记失败时，release 保持 pre-release，脚本会打印带相同 `--expected-sha256` 的重试命令。绕过脚本手动执行 `gh release edit --latest` 恰恰是门禁要防的事：不要这样做（CI 会在下一个事件时恢复 pre-release，但在此之前的窗口期由你负责）。
