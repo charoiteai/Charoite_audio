@@ -281,13 +281,111 @@ class TurnDecision:
     required_pause_s: float
 
 
+_WHISPER_SR = 16000
+_WHISPER_N_FFT = 400
+_WHISPER_HOP = 160
+_WHISPER_N_MELS = 80
+_SMART_TURN_MAX_SECONDS = 8.0
+_SLANEY_MEL_CACHE: dict[tuple[int, int, int], np.ndarray] = {}
+
+
+def _slaney_mel_filterbank(
+    sr: int = _WHISPER_SR,
+    n_fft: int = _WHISPER_N_FFT,
+    n_mels: int = _WHISPER_N_MELS,
+) -> np.ndarray:
+    """Compute Whisper/Slaney mel filterbank in pure numpy (no transformers import)."""
+    key = (sr, n_fft, n_mels)
+    cached = _SLANEY_MEL_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    f_sp = 200.0 / 3.0
+    min_log_hz = 1000.0
+    min_log_mel = min_log_hz / f_sp
+    logstep = float(np.log(6.4) / 27.0)
+
+    def _hz_to_mel(hz: float) -> float:
+        if hz >= min_log_hz:
+            return min_log_mel + float(np.log(max(hz, 1e-12) / min_log_hz)) / logstep
+        return hz / f_sp
+
+    def _mel_to_hz(mel: np.ndarray) -> np.ndarray:
+        return np.where(
+            mel >= min_log_mel,
+            min_log_hz * np.exp(logstep * (mel - min_log_mel)),
+            f_sp * mel,
+        )
+
+    n_freqs = n_fft // 2 + 1
+    fft_freqs = np.linspace(0.0, sr / 2.0, n_freqs, dtype=np.float64)
+    mel_pts = np.linspace(_hz_to_mel(0.0), _hz_to_mel(sr / 2.0), n_mels + 2, dtype=np.float64)
+    hz_pts = _mel_to_hz(mel_pts)
+    f_diff = np.diff(hz_pts)
+    ramps = hz_pts[:, None] - fft_freqs[None, :]
+    weights = np.zeros((n_mels, n_freqs), dtype=np.float64)
+    for idx in range(n_mels):
+        lower = -ramps[idx] / f_diff[idx]
+        upper = ramps[idx + 2] / f_diff[idx + 1]
+        weights[idx] = np.maximum(0.0, np.minimum(lower, upper))
+    enorm = 2.0 / (hz_pts[2 : n_mels + 2] - hz_pts[:n_mels])
+    weights *= enorm[:, None]
+    _SLANEY_MEL_CACHE[key] = weights
+    return weights
+
+
+def extract_whisper_mel_features(
+    audio_16k: np.ndarray,
+    *,
+    max_seconds: float = _SMART_TURN_MAX_SECONDS,
+    n_mels: int = _WHISPER_N_MELS,
+    do_normalize: bool = True,
+) -> np.ndarray:
+    """Convert 16 kHz mono audio into Smart Turn v3.2 Whisper log-Mel tensor ``(1, 80, 800)``.
+
+    Matches ``pipecat-ai/smart-turn`` preprocessing: truncates to the LAST ``max_seconds``
+    (default 8 s), left-pads with zeros so end-of-turn intonation stays right-aligned,
+    applies zero-mean unit-variance waveform normalization (``do_normalize=True``),
+    and computes Whisper's 80-bin Slaney log-Mel spectrogram in pure numpy.
+    """
+    n_samples = max(_WHISPER_N_FFT, int(round(float(max_seconds) * _WHISPER_SR)))
+    arr = np.asarray(audio_16k, dtype=np.float32).ravel()
+    if arr.size == 0:
+        arr = np.zeros(n_samples, dtype=np.float32)
+    else:
+        arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
+        if arr.size > n_samples:
+            arr = arr[-n_samples:]
+        elif arr.size < n_samples:
+            arr = np.pad(arr, (n_samples - arr.size, 0), mode="constant")
+
+    if do_normalize:
+        mean = float(np.mean(arr))
+        var = float(np.var(arr))
+        arr = ((arr - mean) / float(np.sqrt(var + 1e-7))).astype(np.float32)
+
+    window = np.hanning(_WHISPER_N_FFT + 1)[:-1].astype(np.float64)
+    padded = np.pad(arr.astype(np.float64), (_WHISPER_N_FFT // 2, _WHISPER_N_FFT // 2), mode="reflect")
+    n_frames = 1 + (padded.size - _WHISPER_N_FFT) // _WHISPER_HOP
+    strides = (padded.strides[0] * _WHISPER_HOP, padded.strides[0])
+    frames = np.lib.stride_tricks.as_strided(padded, shape=(n_frames, _WHISPER_N_FFT), strides=strides)
+    stft = np.fft.rfft(frames * window, axis=1)
+    magnitudes = (np.abs(stft[:-1]) ** 2).T
+    mel = _slaney_mel_filterbank(_WHISPER_SR, _WHISPER_N_FFT, n_mels) @ magnitudes
+    log_spec = np.log10(np.maximum(mel, 1e-10))
+    log_spec = np.maximum(log_spec, float(log_spec.max()) - 8.0)
+    log_spec = (log_spec + 4.0) / 4.0
+    return log_spec.astype(np.float32)[None, :, :]
+
+
 class EndOfTurnDetector:
     """Adaptive Russian End-of-Turn detector with optional local Smart Turn v3 ONNX.
 
     Never downloads weights from the network. When ``smart_turn_model`` points
-    to an existing local ONNX file (e.g. ``models/voice/smart_turn_v3.onnx``),
-    it can score raw 16 kHz audio; otherwise it uses Silero VAD silence duration
-    combined with Russian prosodic/syntactic continuation heuristics.
+    to an existing local ONNX file (e.g. ``models/voice/smart-turn-v3.2-cpu.onnx``),
+    it extracts Whisper 80-bin log-Mel features ``(1, 80, 800)`` (or raw 2D waveforms
+    for custom 1D test models) and scores turn completion; otherwise it uses Silero VAD
+    silence duration combined with Russian prosodic/syntactic continuation heuristics.
     """
 
     def __init__(
@@ -310,8 +408,11 @@ class EndOfTurnDetector:
         try:
             import onnxruntime as ort
 
+            opts = ort.SessionOptions()
+            opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+            opts.inter_op_num_threads = 1
             self._onnx_session = ort.InferenceSession(
-                str(path), providers=["CPUExecutionProvider"]
+                str(path), sess_options=opts, providers=["CPUExecutionProvider"]
             )
             self._onnx_path = path
         except Exception:  # noqa: BLE001 — optional accelerator degrades to prosody rules
@@ -319,8 +420,27 @@ class EndOfTurnDetector:
             self._onnx_path = None
 
     @property
+    def smart_turn_configured(self) -> bool:
+        """True when a local Smart Turn ONNX file is configured and present (does not load weights)."""
+        return self._onnx_path is not None and self._onnx_path.is_file()
+
+    @property
     def has_smart_turn(self) -> bool:
         return self._onnx_session is not None
+
+    def _prepare_onnx_input(self, inp: object, audio_16k: np.ndarray) -> np.ndarray:
+        shape = getattr(inp, "shape", None) or ()
+        if len(shape) == 3:
+            n_mels = shape[1] if isinstance(shape[1], int) and shape[1] > 0 else _WHISPER_N_MELS
+            n_frames = shape[2] if isinstance(shape[2], int) and shape[2] > 0 else 800
+            max_sec = (n_frames * _WHISPER_HOP) / _WHISPER_SR
+            feats = extract_whisper_mel_features(audio_16k, max_seconds=max_sec, n_mels=n_mels)
+            if feats.shape[2] > n_frames:
+                feats = feats[:, :, -n_frames:]
+            elif feats.shape[2] < n_frames:
+                feats = np.pad(feats, ((0, 0), (0, 0), (n_frames - feats.shape[2], 0)), mode="constant")
+            return feats
+        return np.asarray(audio_16k, dtype=np.float32).reshape(1, -1)
 
     def _required_pause(self, partial_text: str) -> tuple[float, str]:
         stripped = (partial_text or "").strip()
@@ -353,9 +473,21 @@ class EndOfTurnDetector:
         if self._onnx_session is not None and audio_16k is not None and audio_16k.size >= 1600:
             try:
                 inp = self._onnx_session.get_inputs()[0]
-                arr = np.asarray(audio_16k, dtype=np.float32).reshape(1, -1)
+                arr = self._prepare_onnx_input(inp, audio_16k)
                 out = self._onnx_session.run(None, {inp.name: arr})
-                prob = float(np.ravel(out[0])[0])
+                if not isinstance(out, (list, tuple)) or len(out) != 1:
+                    raise ValueError("expected single smart turn output tensor")
+                raw_out = np.ravel(out[0])
+                if raw_out.size != 1:
+                    raise ValueError("expected scalar smart turn output")
+                raw = raw_out[0]
+                if isinstance(raw, (bool, np.bool_)) or not isinstance(
+                    raw, (int, float, np.integer, np.floating)
+                ):
+                    raise ValueError("non-numeric smart turn score")
+                prob = float(raw)
+                if not np.isfinite(prob) or prob < 0.0 or prob > 1.0:
+                    raise ValueError("out-of-range smart turn score")
                 if prob >= self.smart_turn_threshold and silence_s >= 0.20:
                     return TurnDecision(True, prob, "smart_turn_onnx", 0.20)
                 if silence_s < self.continuation_pause_s:

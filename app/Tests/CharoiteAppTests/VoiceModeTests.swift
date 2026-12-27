@@ -837,14 +837,18 @@ final class VoiceModeTests: XCTestCase {
     }
 
     func testVoiceBargeInDucksAndInterruptsWithAECAndStaysOffWithoutAEC() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
         // 1. With hardware AEC enabled: speech_state(true) starts barge-in monitor,
-        //    duck/backchannel send cmd=barge_in, sustained speech interrupts and re-opens mic.
+        //    duck/backchannel send cmd=barge_in, sustained speech interrupts and promotes in place.
         let transport = FakeTransport()
         let mainCapture = FakeCapture()
         let bargeInCapture = FakeCapture()
         let service = VoiceModeService(
-            reserveCapture: { .nullDevice },
-            reserveBargeInCapture: { .nullDevice },
+            reserveCapture: { VoiceOutputBarrier.recordingLock(root: dir) },
+            reserveBargeInLease: { VoiceOutputBarrier.sharedVoiceLease(root: dir) },
             makeTransport: { transport },
             makeCapture: { mainCapture },
             makeBargeInCapture: { bargeInCapture },
@@ -877,29 +881,45 @@ final class VoiceModeTests: XCTestCase {
         XCTAssertEqual(resumePayload["ended"] as? Bool, true)
 
         bargeInCapture.callbacks?.onBargeInEvent?(.interrupt(rms: 0.20, durationSeconds: 0.38))
-        XCTAssertFalse(bargeInCapture.isCapturing, "barge-in monitor must close immediately on interrupt")
+        XCTAssertTrue(bargeInCapture.isCapturing, "AEC barge-in ring buffer stays active during cancel barrier to avoid dropping syllables")
         let cancelPayload = try decodeCommand(try XCTUnwrap(transport.sentLines.last))
         XCTAssertEqual(cancelPayload["cmd"] as? String, "cancel")
         let cancelId = try XCTUnwrap(cancelPayload["cancel_id"] as? String)
+        let mainStartsBeforeInterrupt = mainCapture.startCount
 
         transport.emitLine("{\"type\":\"cancelled\",\"cancel_id\":\"\(cancelId)\",\"audio_stopped\":true,\"session_no_lookup\":false}")
+        XCTAssertEqual(bargeInCapture.promoteCount, 1, "voice interrupt promotes same AEC capture in place")
+        XCTAssertTrue(bargeInCapture.isCapturing)
         XCTAssertEqual(service.phase, .recording)
-        XCTAssertTrue(mainCapture.isCapturing)
+        XCTAssertEqual(mainCapture.startCount, mainStartsBeforeInterrupt, "no fresh AVAudioEngine restart on voice barge-in")
 
-        // Server-side barge_in interrupt event must also close monitor and transition to cancel+listen.
+        // Server-side barge_in interrupt event must also promote the active AEC monitor after cancel barrier.
         service.toggleRecordOrSend()
         XCTAssertEqual(service.phase, .processing)
-        XCTAssertFalse(mainCapture.isCapturing)
+        XCTAssertFalse(bargeInCapture.isCapturing)
         transport.emitLine(#"{"type":"speech_state","speaking":true}"#)
         XCTAssertTrue(bargeInCapture.isCapturing)
         transport.emitLine(#"{"type":"barge_in","action":"interrupt","state":"interrupted","epoch":3}"#)
-        XCTAssertFalse(bargeInCapture.isCapturing)
+        XCTAssertTrue(bargeInCapture.isCapturing)
         let srvCancel = try decodeCommand(try XCTUnwrap(transport.sentLines.last))
         XCTAssertEqual(srvCancel["cmd"] as? String, "cancel")
         let srvCancelId = try XCTUnwrap(srvCancel["cancel_id"] as? String)
         XCTAssertNotEqual(srvCancelId, cancelId)
         transport.emitLine("{\"type\":\"cancelled\",\"cancel_id\":\"\(srvCancelId)\",\"audio_stopped\":true,\"session_no_lookup\":false}")
+        XCTAssertEqual(bargeInCapture.promoteCount, 2)
         XCTAssertEqual(service.phase, .recording)
+        XCTAssertEqual(mainCapture.startCount, mainStartsBeforeInterrupt)
+
+        // Manual "Interrupt" (orb tap) closes any barge-in monitor and opens fresh main capture as before.
+        service.toggleRecordOrSend()
+        transport.emitLine(#"{"type":"speech_state","speaking":true}"#)
+        XCTAssertTrue(bargeInCapture.isCapturing)
+        service.handleOrbTap()
+        XCTAssertFalse(bargeInCapture.isCapturing, "manual interrupt closes barge-in monitor")
+        let manualCancelId = try XCTUnwrap(try decodeCommand(try XCTUnwrap(transport.sentLines.last))["cancel_id"] as? String)
+        transport.emitLine("{\"type\":\"cancelled\",\"cancel_id\":\"\(manualCancelId)\",\"audio_stopped\":true,\"session_no_lookup\":false}")
+        XCTAssertEqual(service.phase, .recording)
+        XCTAssertEqual(mainCapture.startCount, mainStartsBeforeInterrupt + 1, "manual interrupt starts fresh main capture")
         XCTAssertTrue(mainCapture.isCapturing)
 
         // speech_state(false) and meeting_paused must both close an active barge-in monitor.
@@ -920,8 +940,8 @@ final class VoiceModeTests: XCTestCase {
         halfCapture.aecEnabled = false
         let halfBargeIn = FakeCapture()
         let halfService = VoiceModeService(
-            reserveCapture: { .nullDevice },
-            reserveBargeInCapture: { .nullDevice },
+            reserveCapture: { VoiceOutputBarrier.recordingLock(root: dir) },
+            reserveBargeInLease: { VoiceOutputBarrier.sharedVoiceLease(root: dir) },
             makeTransport: { halfTransport },
             makeCapture: { halfCapture },
             makeBargeInCapture: { halfBargeIn },
@@ -942,8 +962,8 @@ final class VoiceModeTests: XCTestCase {
         let nonAecMain = FakeCapture()
         let nonAecTransport = FakeTransport()
         let nonAecService = VoiceModeService(
-            reserveCapture: { .nullDevice },
-            reserveBargeInCapture: { .nullDevice },
+            reserveCapture: { VoiceOutputBarrier.recordingLock(root: dir) },
+            reserveBargeInLease: { VoiceOutputBarrier.sharedVoiceLease(root: dir) },
             makeTransport: { nonAecTransport },
             makeCapture: { nonAecMain },
             makeBargeInCapture: { nonAecBargeIn },
@@ -964,6 +984,623 @@ final class VoiceModeTests: XCTestCase {
         nonAecService.closeSession()
     }
 
+    func testVoiceBargeInInPlacePromotionFailClosedOnErrorsAndStalePermission() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        func makeService(
+            transport: FakeTransport,
+            main: FakeCapture,
+            bargeIn: @escaping @MainActor () -> FakeCapture,
+            permission: @escaping @MainActor (@escaping @MainActor (Bool) -> Void) -> Void = { $0(true) },
+            dictation: @escaping @MainActor () -> Bool = { false }
+        ) -> VoiceModeService {
+            let svc = VoiceModeService(
+                reserveCapture: { VoiceOutputBarrier.recordingLock(root: dir) },
+                reserveBargeInLease: { VoiceOutputBarrier.sharedVoiceLease(root: dir) },
+                makeTransport: { transport },
+                makeCapture: { main },
+                makeBargeInCapture: { bargeIn() },
+                requestMicPermission: permission,
+                isMeetingActive: { false },
+                isDictationActive: dictation
+            )
+            svc.setHostVisible(UUID(), visible: true)
+            return svc
+        }
+
+        // 1. Happy path: releases real O_SHLOCK before O_EXLOCK and promotes without restarting mainCapture.
+        let t1 = FakeTransport()
+        let m1 = FakeCapture()
+        let b1 = FakeCapture()
+        let s1 = makeService(transport: t1, main: m1, bargeIn: { b1 })
+        s1.toggleRecordOrSend()
+        t1.emitLine(#"{"type":"ready","state":"idle","meeting_active":false}"#)
+        XCTAssertEqual(m1.startCount, 1)
+        s1.toggleRecordOrSend()
+        t1.emitLine(#"{"type":"speech_state","speaking":true}"#)
+        b1.callbacks?.onBargeInEvent?(.interrupt(rms: 0.25, durationSeconds: 0.40))
+        let cid1 = try XCTUnwrap(try decodeCommand(try XCTUnwrap(t1.sentLines.last))["cancel_id"] as? String)
+        t1.emitLine("{\"type\":\"cancelled\",\"cancel_id\":\"\(cid1)\",\"audio_stopped\":true,\"session_no_lookup\":false}")
+        XCTAssertEqual(s1.phase, .recording)
+        XCTAssertTrue(s1.speechDetected)
+        XCTAssertEqual(b1.promoteCount, 1)
+        XCTAssertEqual(m1.startCount, 1, "in-place promotion must never start a fresh capture")
+        XCTAssertNil(VoiceOutputBarrier.sharedVoiceLock(root: dir), "exclusive O_EXLOCK must be active")
+
+        // 2. promoteToRecording failure -> fail closed, clean discard, lock released, zero fresh restarts.
+        s1.toggleRecordOrSend()
+        t1.emitLine(#"{"type":"speech_state","speaking":true}"#)
+        b1.supportsInPlacePromotion = false
+        b1.callbacks?.onBargeInEvent?(.interrupt(rms: 0.25, durationSeconds: 0.40))
+        let cid2 = try XCTUnwrap(try decodeCommand(try XCTUnwrap(t1.sentLines.last))["cancel_id"] as? String)
+        t1.emitLine("{\"type\":\"cancelled\",\"cancel_id\":\"\(cid2)\",\"audio_stopped\":true,\"session_no_lookup\":false}")
+        XCTAssertFalse(b1.isCapturing)
+        if case .error = s1.phase {} else { XCTFail("promote failure must fail closed") }
+        XCTAssertEqual(m1.startCount, 1, "promote failure must never fall back to fresh capture start")
+        XCTAssertNotNil(VoiceOutputBarrier.recordingLock(root: dir), "exclusive lock must be released on promote failure")
+        s1.closeSession()
+
+        // 3. Lost AEC or stopped capture before promote -> fail closed without restarting mainCapture.
+        let t2 = FakeTransport()
+        let m2 = FakeCapture()
+        let b2 = FakeCapture()
+        let s2 = makeService(transport: t2, main: m2, bargeIn: { b2 })
+        s2.toggleRecordOrSend()
+        t2.emitLine(#"{"type":"ready","state":"idle","meeting_active":false}"#)
+        s2.toggleRecordOrSend()
+        t2.emitLine(#"{"type":"speech_state","speaking":true}"#)
+        b2.callbacks?.onBargeInEvent?(.interrupt(rms: 0.25, durationSeconds: 0.40))
+        let cid3 = try XCTUnwrap(try decodeCommand(try XCTUnwrap(t2.sentLines.last))["cancel_id"] as? String)
+        b2.aecEnabled = false // AEC lost before cancel ACK
+        t2.emitLine("{\"type\":\"cancelled\",\"cancel_id\":\"\(cid3)\",\"audio_stopped\":true,\"session_no_lookup\":false}")
+        XCTAssertFalse(b2.isCapturing)
+        if case .error = s2.phase {} else { XCTFail("lost AEC after voice interrupt must fail closed") }
+        XCTAssertEqual(m2.startCount, 1, "lost AEC must not restart fresh capture")
+        s2.closeSession()
+
+        // 4. Exclusive lock denied (lingering shared lock) -> fail closed, zero fresh restarts.
+        let t3 = FakeTransport()
+        let m3 = FakeCapture()
+        let b3 = FakeCapture()
+        let s3 = makeService(transport: t3, main: m3, bargeIn: { b3 })
+        s3.toggleRecordOrSend()
+        t3.emitLine(#"{"type":"ready","state":"idle","meeting_active":false}"#)
+        s3.toggleRecordOrSend()
+        t3.emitLine(#"{"type":"speech_state","speaking":true}"#)
+        var externalShared = VoiceOutputBarrier.sharedVoiceLock(root: dir)
+        XCTAssertNotNil(externalShared)
+        b3.callbacks?.onBargeInEvent?(.interrupt(rms: 0.25, durationSeconds: 0.40))
+        let cid4 = try XCTUnwrap(try decodeCommand(try XCTUnwrap(t3.sentLines.last))["cancel_id"] as? String)
+        t3.emitLine("{\"type\":\"cancelled\",\"cancel_id\":\"\(cid4)\",\"audio_stopped\":true,\"session_no_lookup\":false}")
+        XCTAssertFalse(b3.isCapturing)
+        if case .error = s3.phase {} else { XCTFail("O_EXLOCK denial must fail closed") }
+        XCTAssertEqual(m3.startCount, 1, "lock failure must not start fresh capture")
+        externalShared = nil
+        s3.closeSession()
+
+        // 5. Aborted cancel (audio_stopped: false) discards monitor immediately and never restarts.
+        let t4 = FakeTransport()
+        let m4 = FakeCapture()
+        let b4 = FakeCapture()
+        let s4 = makeService(transport: t4, main: m4, bargeIn: { b4 })
+        s4.toggleRecordOrSend()
+        t4.emitLine(#"{"type":"ready","state":"idle","meeting_active":false}"#)
+        s4.toggleRecordOrSend()
+        t4.emitLine(#"{"type":"speech_state","speaking":true}"#)
+        b4.callbacks?.onBargeInEvent?(.interrupt(rms: 0.25, durationSeconds: 0.40))
+        let cid5 = try XCTUnwrap(try decodeCommand(try XCTUnwrap(t4.sentLines.last))["cancel_id"] as? String)
+        t4.emitLine("{\"type\":\"cancelled\",\"cancel_id\":\"\(cid5)\",\"audio_stopped\":false,\"session_no_lookup\":false}")
+        XCTAssertFalse(b4.isCapturing)
+        XCTAssertEqual(m4.startCount, 1)
+        s4.closeSession()
+    }
+
+    func testVoiceBargeInStalePermissionAndDictationAtInterrupt() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. Stale requestMicPermission callback from an older generation/op must NEVER disturb a newer monitor.
+        var transports: [FakeTransport] = []
+        var bargeIns: [FakeCapture] = []
+        let m5 = FakeCapture()
+        var holdPermission = false
+        var stalePermissionCb: (@MainActor (Bool) -> Void)?
+        var dictationOn = false
+        let s5 = VoiceModeService(
+            reserveCapture: { VoiceOutputBarrier.recordingLock(root: dir) },
+            reserveBargeInLease: { VoiceOutputBarrier.sharedVoiceLease(root: dir) },
+            makeTransport: {
+                let t = FakeTransport()
+                transports.append(t)
+                return t
+            },
+            makeCapture: { m5 },
+            makeBargeInCapture: {
+                let b = FakeCapture()
+                bargeIns.append(b)
+                return b
+            },
+            requestMicPermission: { cb in
+                if holdPermission { stalePermissionCb = cb } else { cb(true) }
+            },
+            isMeetingActive: { false },
+            isDictationActive: { dictationOn }
+        )
+        s5.setHostVisible(UUID(), visible: true)
+        s5.toggleRecordOrSend()
+        transports[0].emitLine(#"{"type":"ready","state":"idle","meeting_active":false}"#)
+        s5.toggleRecordOrSend()
+        transports[0].emitLine(#"{"type":"speech_state","speaking":true}"#)
+        holdPermission = true
+        bargeIns[0].callbacks?.onBargeInEvent?(.interrupt(rms: 0.25, durationSeconds: 0.40))
+        let cid6 = try XCTUnwrap(try decodeCommand(try XCTUnwrap(transports[0].sentLines.last))["cancel_id"] as? String)
+        transports[0].emitLine("{\"type\":\"cancelled\",\"cancel_id\":\"\(cid6)\",\"audio_stopped\":true,\"session_no_lookup\":false}")
+        XCTAssertEqual(s5.phase, .requestingPermission)
+        let savedStaleCb = try XCTUnwrap(stalePermissionCb)
+
+        // Start a fresh session + fresh barge-in monitor while old permission callback is still pending.
+        s5.closeSession()
+        holdPermission = false
+        s5.toggleRecordOrSend()
+        transports[1].emitLine(#"{"type":"ready","state":"idle","meeting_active":false}"#)
+        s5.toggleRecordOrSend()
+        transports[1].emitLine(#"{"type":"speech_state","speaking":true}"#)
+        let freshMonitor = bargeIns[1]
+        XCTAssertTrue(freshMonitor.isCapturing)
+        let freshDiscardsBefore = freshMonitor.stopDiscardCount
+        let mainStartsBeforeStale = m5.startCount
+
+        // Fire stale callback -> must be a complete no-op on the new generation's monitor!
+        savedStaleCb(true)
+        XCTAssertTrue(freshMonitor.isCapturing, "stale permission callback must never stop a newer barge-in monitor")
+        XCTAssertEqual(freshMonitor.stopDiscardCount, freshDiscardsBefore)
+        XCTAssertEqual(m5.startCount, mainStartsBeforeStale)
+        XCTAssertEqual(s5.phase, .processing)
+
+        // 2. Dictation during active permission check tears down the current monitor cleanly.
+        holdPermission = true
+        stalePermissionCb = nil
+        freshMonitor.callbacks?.onBargeInEvent?(.interrupt(rms: 0.25, durationSeconds: 0.40))
+        let cid7 = try XCTUnwrap(try decodeCommand(try XCTUnwrap(transports[1].sentLines.last))["cancel_id"] as? String)
+        transports[1].emitLine("{\"type\":\"cancelled\",\"cancel_id\":\"\(cid7)\",\"audio_stopped\":true,\"session_no_lookup\":false}")
+        dictationOn = true
+        stalePermissionCb?(true)
+        XCTAssertFalse(freshMonitor.isCapturing)
+        XCTAssertEqual(s5.phase, .ready)
+        XCTAssertEqual(m5.startCount, mainStartsBeforeStale)
+        XCTAssertNotNil(VoiceOutputBarrier.recordingLock(root: dir))
+        dictationOn = false
+        s5.closeSession()
+
+        // 3. Dictation active right at voice interrupt must immediately tear down the monitor and release O_SHLOCK.
+        let t5 = FakeTransport()
+        let m5b = FakeCapture()
+        let b5 = FakeCapture()
+        var dictOnInterrupt = false
+        let s5b = VoiceModeService(
+            reserveCapture: { VoiceOutputBarrier.recordingLock(root: dir) },
+            reserveBargeInLease: { VoiceOutputBarrier.sharedVoiceLease(root: dir) },
+            makeTransport: { t5 },
+            makeCapture: { m5b },
+            makeBargeInCapture: { b5 },
+            requestMicPermission: { $0(true) },
+            isMeetingActive: { false },
+            isDictationActive: { dictOnInterrupt }
+        )
+        s5b.setHostVisible(UUID(), visible: true)
+        s5b.toggleRecordOrSend()
+        t5.emitLine(#"{"type":"ready","state":"idle","meeting_active":false}"#)
+        s5b.toggleRecordOrSend()
+        t5.emitLine(#"{"type":"speech_state","speaking":true}"#)
+        XCTAssertTrue(b5.isCapturing)
+        let sentBeforeDict = t5.sentLines.count
+        dictOnInterrupt = true
+        b5.callbacks?.onBargeInEvent?(.interrupt(rms: 0.25, durationSeconds: 0.40))
+        XCTAssertFalse(b5.isCapturing, "dictation at interrupt must tear down active barge-in monitor")
+        XCTAssertEqual(t5.sentLines.count, sentBeforeDict)
+        XCTAssertEqual(m5b.startCount, 1)
+        XCTAssertNotNil(VoiceOutputBarrier.recordingLock(root: dir), "shared barge-in lock must be released on dictation")
+        s5b.closeSession()
+    }
+
+    func testSmartTurnAsyncEOTEarlyCommitExtendResumeTimeoutAndFallback() throws {
+        let scheduler = VoiceTestScheduler()
+        let transport = FakeTransport()
+        let capture = FakeCapture()
+        capture.snapshotPCMToReturn = Data(repeating: 0x11, count: 6_400) // 200 ms @ 16 kHz
+        capture.speechRevisionToReturn = 1
+
+        let service = VoiceModeService(
+            reserveCapture: { .nullDevice },
+            makeTransport: { transport },
+            makeCapture: { capture },
+            requestMicPermission: { $0(true) },
+            isMeetingActive: { false },
+            scheduleTimer: scheduler.schedule,
+            smartTurnProbeDelay: 0.42,
+            eotTimeout: 0.35
+        )
+        service.setHostVisible(UUID(), visible: true)
+        service.toggleRecordOrSend()
+        transport.emitLine(#"{"type":"ready","state":"idle","meeting_active":false,"smart_turn_available":true}"#)
+        XCTAssertEqual(service.phase, .recording)
+        XCTAssertEqual(capture.callbacks?.smartTurnProbeDuration, 0.42)
+        XCTAssertNotNil(capture.callbacks?.onEOTProbe)
+
+        // 1. Complete thought: probability < 0.90 (0.899) or out-of-range keeps regular VAD;
+        //    exact boundary 0.90 with matching request_id + smart_turn_used: true commits, and
+        //    duplicate eot_result for the same request_id is ignored.
+        capture.callbacks?.onEOTProbe?(0.42, 1)
+        let probeLow = try decodeCommand(try XCTUnwrap(transport.sentLines.last))
+        XCTAssertEqual(probeLow["cmd"] as? String, "check_eot")
+        let reqLow = try XCTUnwrap(probeLow["request_id"] as? String)
+        transport.emitLine("{\"type\":\"eot_result\",\"request_id\":\"\(reqLow)\",\"complete\":true,\"probability\":0.899,\"smart_turn_used\":true}")
+        XCTAssertEqual(service.phase, .recording, "probability 0.899 below 0.90 gate must keep regular VAD")
+        // Duplicate eot_result for already-cleared request_id must be ignored even with 0.99.
+        transport.emitLine("{\"type\":\"eot_result\",\"request_id\":\"\(reqLow)\",\"complete\":true,\"probability\":0.99,\"smart_turn_used\":true}")
+        XCTAssertEqual(service.phase, .recording, "duplicate eot_result must be ignored")
+
+        // Out-of-range / malformed probabilities on complete=true (0.89996, 1.2, -0.2, missing, null,
+        // string, bool) must clear only the matching pending probe and keep regular VAD; foreign IDs
+        // must not clear the active pending probe.
+        for probClause in [
+            "\"probability\":0.89996,",
+            "\"probability\":1.2,",
+            "\"probability\":-0.2,",
+            "",
+            "\"probability\":null,",
+            "\"probability\":\"0.95\",",
+            "\"probability\":true,",
+        ] {
+            capture.callbacks?.onEOTProbe?(0.42, 1)
+            let reqBad = try XCTUnwrap(try decodeCommand(try XCTUnwrap(transport.sentLines.last))["request_id"] as? String)
+            transport.emitLine("{\"type\":\"eot_result\",\"request_id\":\"foreign-id\",\"complete\":true,\(probClause)\"smart_turn_used\":true}")
+            transport.emitLine("{\"type\":\"eot_result\",\"request_id\":\"\(reqBad)\",\"complete\":true,\(probClause)\"smart_turn_used\":true}")
+            XCTAssertEqual(service.phase, .recording, "bad complete=true (\(probClause)) must keep regular VAD")
+            // Pending probe was cleared for reqBad -> follow-up 0.99 with same id must be ignored.
+            transport.emitLine("{\"type\":\"eot_result\",\"request_id\":\"\(reqBad)\",\"complete\":true,\"probability\":0.99,\"smart_turn_used\":true}")
+            XCTAssertEqual(service.phase, .recording, "matching bad eot_result must clear pending probe")
+        }
+
+        capture.callbacks?.onEOTProbe?(0.42, 1)
+        let probe1 = try decodeCommand(try XCTUnwrap(transport.sentLines.last))
+        XCTAssertEqual(probe1["cmd"] as? String, "check_eot")
+        let req1 = try XCTUnwrap(probe1["request_id"] as? String)
+        // Foreign malformed or valid eot_result must NOT clear req1.
+        transport.emitLine(#"{"type":"eot_result","request_id":"wrong-id","complete":true,"probability":null,"smart_turn_used":true}"#)
+        transport.emitLine(#"{"type":"eot_result","request_id":"wrong-id","complete":true,"probability":0.95,"smart_turn_used":true}"#)
+        XCTAssertEqual(service.phase, .recording)
+        // Exact boundary 0.90 with matching request_id commits and sends cmd=audio.
+        transport.emitLine("{\"type\":\"eot_result\",\"request_id\":\"\(req1)\",\"complete\":true,\"probability\":0.90,\"smart_turn_used\":true}")
+        XCTAssertEqual(service.phase, .processing)
+        let audioCmd = try decodeCommand(try XCTUnwrap(transport.sentLines.last))
+        XCTAssertEqual(audioCmd["cmd"] as? String, "audio")
+        let sentCountAfterCommit = transport.sentLines.count
+        // Duplicate eot_result after commit must be a no-op.
+        transport.emitLine("{\"type\":\"eot_result\",\"request_id\":\"\(req1)\",\"complete\":true,\"probability\":0.95,\"smart_turn_used\":true}")
+        XCTAssertEqual(transport.sentLines.count, sentCountAfterCommit)
+
+        // 2. Incomplete thought extends pause ONLY for valid probability in [0, 1] (including 0.0);
+        //    malformed/out-of-range complete=false keeps regular VAD and clears only matching pending probe.
+        transport.emitLine(#"{"type":"turn_done","user_text":"Привет","answer_text":"Слушаю","intent":"chitchat","error":"","interrupted":false,"paused_for_meeting":false,"session_no_lookup":false}"#)
+        scheduler.advance(by: 0.5)
+        XCTAssertEqual(service.phase, .recording)
+        capture.speechRevisionToReturn = 2
+        for badIncompleteClause in [
+            "",
+            "\"probability\":null,",
+            "\"probability\":\"0.18\",",
+            "\"probability\":false,",
+            "\"probability\":-0.2,",
+            "\"probability\":1.2,",
+        ] {
+            capture.callbacks?.onEOTProbe?(0.42, 2)
+            let reqBadInc = try XCTUnwrap(try decodeCommand(try XCTUnwrap(transport.sentLines.last))["request_id"] as? String)
+            transport.emitLine("{\"type\":\"eot_result\",\"request_id\":\"\(reqBadInc)\",\"complete\":false,\(badIncompleteClause)\"smart_turn_used\":true}")
+            XCTAssertEqual(service.phase, .recording)
+            XCTAssertTrue(capture.extendPauseRevisions.isEmpty, "malformed complete=false (\(badIncompleteClause)) must not extend pause")
+            // Pending probe was cleared -> subsequent valid complete=false for same id must be ignored.
+            transport.emitLine("{\"type\":\"eot_result\",\"request_id\":\"\(reqBadInc)\",\"complete\":false,\"probability\":0.0,\"smart_turn_used\":true}")
+            XCTAssertTrue(capture.extendPauseRevisions.isEmpty)
+        }
+        capture.callbacks?.onEOTProbe?(0.42, 2)
+        let reqZero = try XCTUnwrap(try decodeCommand(try XCTUnwrap(transport.sentLines.last))["request_id"] as? String)
+        // Foreign malformed complete=false must NOT clear reqZero.
+        transport.emitLine(#"{"type":"eot_result","request_id":"foreign-id","complete":false,"probability":null,"smart_turn_used":true}"#)
+        transport.emitLine("{\"type\":\"eot_result\",\"request_id\":\"\(reqZero)\",\"complete\":false,\"probability\":0.0,\"smart_turn_used\":true}")
+        XCTAssertEqual(service.phase, .recording)
+        XCTAssertEqual(capture.extendPauseRevisions, [2], "valid probability 0.0 on complete=false must extend pause")
+
+        capture.callbacks?.onEOTProbe?(0.42, 2)
+        let req2 = try XCTUnwrap(try decodeCommand(try XCTUnwrap(transport.sentLines.last))["request_id"] as? String)
+        transport.emitLine("{\"type\":\"eot_result\",\"request_id\":\"\(req2)\",\"complete\":false,\"probability\":0.18,\"smart_turn_used\":true}")
+        XCTAssertEqual(service.phase, .recording)
+        XCTAssertEqual(capture.extendPauseRevisions, [2, 2])
+
+        // 3. Speech resumption invalidates in-flight check_eot so late complete=true never cuts off speech.
+        capture.callbacks?.onEOTProbe?(0.42, 2)
+        let req3 = try XCTUnwrap(try decodeCommand(try XCTUnwrap(transport.sentLines.last))["request_id"] as? String)
+        capture.speechRevisionToReturn = 3
+        capture.callbacks?.onSpeechResumed?(3)
+        transport.emitLine("{\"type\":\"eot_result\",\"request_id\":\"\(req3)\",\"complete\":true,\"probability\":0.92,\"smart_turn_used\":true}")
+        XCTAssertEqual(service.phase, .recording, "late eot_result after speech resumed must never commit")
+
+        // 4. Timeout drops pending probe and falls back cleanly to deterministic endpoint detector.
+        capture.callbacks?.onEOTProbe?(0.42, 3)
+        let req4 = try XCTUnwrap(try decodeCommand(try XCTUnwrap(transport.sentLines.last))["request_id"] as? String)
+        scheduler.advance(by: 0.40) // past 0.35 s eotTimeout
+        transport.emitLine("{\"type\":\"eot_result\",\"request_id\":\"\(req4)\",\"complete\":true,\"probability\":0.99,\"smart_turn_used\":true}")
+        XCTAssertEqual(service.phase, .recording, "timed-out eot_result must be discarded")
+
+        // 5. smart_turn_used: false (fallback/error in Python) must NOT early-commit.
+        capture.callbacks?.onEOTProbe?(0.42, 3)
+        let req5 = try XCTUnwrap(try decodeCommand(try XCTUnwrap(transport.sentLines.last))["request_id"] as? String)
+        transport.emitLine("{\"type\":\"eot_result\",\"request_id\":\"\(req5)\",\"complete\":true,\"probability\":0.75,\"smart_turn_used\":false}")
+        XCTAssertEqual(service.phase, .recording, "fallback eot_result without smart_turn_used must keep deterministic detector")
+
+        // 6. Concurrent audio-thread resumption caught atomically inside stopAndTakePCMIfSpeechRevisionMatches
+        //    must keep recording untouched without stopping capture or sending audio.
+        capture.callbacks?.onEOTProbe?(0.42, 3)
+        let req6 = try XCTUnwrap(try decodeCommand(try XCTUnwrap(transport.sentLines.last))["request_id"] as? String)
+        let sentBeforeRace = transport.sentLines.count
+        capture.atomicCommitReturnsNil = true
+        transport.emitLine("{\"type\":\"eot_result\",\"request_id\":\"\(req6)\",\"complete\":true,\"probability\":0.96,\"smart_turn_used\":true}")
+        XCTAssertEqual(service.phase, .recording, "atomic revision mismatch must leave recording running")
+        XCTAssertTrue(capture.isCapturing)
+        XCTAssertEqual(transport.sentLines.count, sentBeforeRace)
+        capture.atomicCommitReturnsNil = false
+        service.closeSession()
+
+        // 7. When smart_turn_available is false, probing stays completely disabled.
+        let offTransport = FakeTransport()
+        let offCapture = FakeCapture()
+        let offService = VoiceModeService(
+            reserveCapture: { .nullDevice },
+            makeTransport: { offTransport },
+            makeCapture: { offCapture },
+            requestMicPermission: { $0(true) },
+            isMeetingActive: { false }
+        )
+        offService.setHostVisible(UUID(), visible: true)
+        offService.toggleRecordOrSend()
+        offTransport.emitLine(#"{"type":"ready","state":"idle","meeting_active":false,"smart_turn_available":false}"#)
+        XCTAssertEqual(offCapture.callbacks?.smartTurnProbeDuration, 0.0)
+        XCTAssertNil(offCapture.callbacks?.onEOTProbe)
+        offService.closeSession()
+    }
+
+    func testVoiceBargeInNarrowTailRetentionExpiryReturnFalseReactionAndReset() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let clock = VoiceTestScheduler()
+        let transport = FakeTransport()
+        let mainCapture = FakeCapture()
+        let bargeIn = FakeCapture()
+        var micPermissionChecks = 0
+        let service = VoiceModeService(
+            reserveCapture: { VoiceOutputBarrier.recordingLock(root: dir) },
+            reserveBargeInLease: { VoiceOutputBarrier.sharedVoiceLease(root: dir) },
+            makeTransport: { transport },
+            makeCapture: { mainCapture },
+            makeBargeInCapture: { bargeIn },
+            requestMicPermission: { cb in
+                micPermissionChecks += 1
+                cb(true)
+            },
+            isMeetingActive: { false },
+            scheduleTimer: clock.schedule
+        )
+        service.setHostVisible(UUID(), visible: true)
+        service.toggleRecordOrSend()
+        transport.emitLine(#"{"type":"ready","state":"idle","meeting_active":false}"#)
+        let mainStartsInit = mainCapture.startCount
+
+        // 1. Quiet on speech_state(false) closes monitor immediately (no background tail in silence).
+        service.toggleRecordOrSend()
+        transport.emitLine(#"{"type":"speech_state","speaking":true}"#)
+        XCTAssertTrue(bargeIn.isCapturing)
+        bargeIn.hasActiveBargeInSpeechCandidate = false
+        transport.emitLine(#"{"type":"speech_state","speaking":false}"#)
+        XCTAssertFalse(bargeIn.isCapturing, "silence on speech_state(false) must close monitor immediately")
+
+        // 2. Live speech candidate retains monitor <= 2.57 s (2.50 s window + 0.07 s tap slack);
+        //    repeated false does NOT extend the timer; real speech_state(true) resumes seamlessly AND
+        //    protects the next true->false pair.
+        transport.emitLine(#"{"type":"speech_state","speaking":true}"#)
+        let bargeStartsBeforeResume = bargeIn.startCount
+        bargeIn.hasActiveBargeInSpeechCandidate = true
+        transport.emitLine(#"{"type":"speech_state","speaking":false}"#)
+        XCTAssertTrue(bargeIn.isCapturing, "active speech candidate must keep bounded <=2.57s tail")
+        clock.advance(by: 1.60)
+        XCTAssertTrue(bargeIn.isCapturing, "candidate survives slow multi-burst phrase past 1.4 s")
+        transport.emitLine(#"{"type":"speech_state","speaking":false}"#)
+        clock.advance(by: 1.00)
+        XCTAssertFalse(bargeIn.isCapturing, "repeated speech_state(false) must not extend tail past 2.57 s")
+
+        transport.emitLine(#"{"type":"speech_state","speaking":true}"#)
+        let startsAfterRestart = bargeIn.startCount
+        bargeIn.hasActiveBargeInSpeechCandidate = true
+        transport.emitLine(#"{"type":"speech_state","speaking":false}"#)
+        clock.advance(by: 1.00)
+        transport.emitLine(#"{"type":"speech_state","speaking":true}"#)
+        XCTAssertEqual(bargeIn.startCount, startsAfterRestart, "speech_state(true) must resume without restarting monitor")
+        clock.advance(by: 2.70)
+        XCTAssertTrue(bargeIn.isCapturing, "cancelled tail timer must not kill monitor after speech_state(true)")
+        transport.emitLine(#"{"type":"speech_state","speaking":false}"#)
+        XCTAssertTrue(bargeIn.isCapturing, "next true->false after real speech_state(true) must also be protected")
+        XCTAssertEqual(bargeStartsBeforeResume + 1, startsAfterRestart)
+
+        // 3. During tail, .backchannelEnded preserves candidate without barge_in (when not ducked);
+        //    actual .candidateExpired closes immediately without waiting for the 2.57 s ceiling.
+        let sentBeforeBackchannel = transport.sentLines.count
+        bargeIn.callbacks?.onBargeInEvent?(.backchannelEnded(durationSeconds: 0.18))
+        XCTAssertTrue(bargeIn.isCapturing, "backchannelEnded during tail must preserve candidate through pause")
+        XCTAssertEqual(transport.sentLines.count, sentBeforeBackchannel)
+        bargeIn.hasActiveBargeInSpeechCandidate = false
+        bargeIn.callbacks?.onBargeInEvent?(.candidateExpired)
+        XCTAssertFalse(bargeIn.isCapturing, "actual candidate expiry must close tail immediately before 2.57 s")
+
+        // 4. On turn_done with continuous auto-listen eligible and active candidate, immediately re-checks
+        //    mic permission and promotes the SAME AEC session (SH -> EX) into normal listening.
+        transport.emitLine(#"{"type":"turn_done","user_text":"Тест","answer_text":"Ок","intent":"chitchat","error":"","interrupted":false,"paused_for_meeting":false}"#)
+        clock.advance(by: 0.35)
+        XCTAssertEqual(service.phase, .recording)
+        service.toggleRecordOrSend()
+        transport.emitLine(#"{"type":"speech_state","speaking":true}"#)
+        bargeIn.hasActiveBargeInSpeechCandidate = true
+        transport.emitLine(#"{"type":"speech_state","speaking":false}"#)
+        XCTAssertTrue(bargeIn.isCapturing)
+        let startsBeforeTurnDonePromote = mainCapture.startCount
+        let promotesBefore = bargeIn.promoteCount
+        let permBefore = micPermissionChecks
+        transport.emitLine(#"{"type":"turn_done","user_text":"Тест","answer_text":"Ок","intent":"chitchat","error":"","interrupted":false,"paused_for_meeting":false}"#)
+        XCTAssertEqual(service.phase, .recording, "auto-listen turn_done with candidate promotes directly to recording")
+        XCTAssertFalse(service.speechDetected, "unconfirmed candidate must wait for real speech before hearing state")
+        XCTAssertEqual(micPermissionChecks, permBefore + 1, "turn_done handoff must re-verify mic permission")
+        XCTAssertEqual(bargeIn.promoteCount, promotesBefore + 1, "turn_done handoff promotes same AEC session in place")
+        XCTAssertEqual(mainCapture.startCount, startsBeforeTurnDonePromote, "turn_done handoff must not restart fresh capture")
+
+        // 5. Farewell turn_done clears tail immediately without promoting.
+        service.toggleRecordOrSend()
+        transport.emitLine(#"{"type":"speech_state","speaking":true}"#)
+        bargeIn.hasActiveBargeInSpeechCandidate = true
+        transport.emitLine(#"{"type":"speech_state","speaking":false}"#)
+        XCTAssertTrue(bargeIn.isCapturing)
+        transport.emitLine(#"{"type":"turn_done","user_text":"Пока","answer_text":"До связи","intent":"chitchat","error":"","interrupted":false,"paused_for_meeting":false}"#)
+        XCTAssertEqual(service.phase, .ready)
+        XCTAssertFalse(bargeIn.isCapturing, "farewell turn_done must close monitor immediately")
+        XCTAssertEqual(mainCapture.startCount, mainStartsInit + 1)
+        service.closeSession()
+    }
+
+    func testVoiceBargeInNarrowTailResetsOnBarriersAndIgnoresStaleTimer() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. Stale tail timer from an older session/monitor must never stop a newer monitor.
+        var savedTailActions: [@MainActor () -> Void] = []
+        let tailCeiling = VoiceModeService.defaultBargeInConfig.multiBurstWindowDuration
+            + VoiceBargeInDetector.Config.tapDeliverySlackDuration
+        let scheduler: VoiceModeService.TimerScheduler = { delay, action in
+            if abs(delay - tailCeiling) < 0.01 {
+                savedTailActions.append(action)
+            }
+            return {}
+        }
+        var transports: [FakeTransport] = []
+        var bargeIns: [FakeCapture] = []
+        let hostId = UUID()
+        var meetingActive = false
+        var dictationActive = false
+        let svc = VoiceModeService(
+            reserveCapture: { VoiceOutputBarrier.recordingLock(root: dir) },
+            reserveBargeInLease: { VoiceOutputBarrier.sharedVoiceLease(root: dir) },
+            makeTransport: {
+                let t = FakeTransport()
+                transports.append(t)
+                return t
+            },
+            makeCapture: { FakeCapture() },
+            makeBargeInCapture: {
+                let b = FakeCapture()
+                bargeIns.append(b)
+                return b
+            },
+            requestMicPermission: { $0(true) },
+            isMeetingActive: { meetingActive },
+            isDictationActive: { dictationActive },
+            scheduleTimer: scheduler
+        )
+        svc.setHostVisible(hostId, visible: true)
+        svc.toggleRecordOrSend()
+        transports[0].emitLine(#"{"type":"ready","state":"idle","meeting_active":false}"#)
+        svc.toggleRecordOrSend()
+        transports[0].emitLine(#"{"type":"speech_state","speaking":true}"#)
+        bargeIns[0].hasActiveBargeInSpeechCandidate = true
+        transports[0].emitLine(#"{"type":"speech_state","speaking":false}"#)
+        XCTAssertEqual(savedTailActions.count, 1)
+        let staleTailFire = savedTailActions[0]
+
+        // Close old session and open a fresh session + fresh monitor, then fire stale tail timer.
+        svc.closeSession()
+        svc.toggleRecordOrSend()
+        transports[1].emitLine(#"{"type":"ready","state":"idle","meeting_active":false}"#)
+        svc.toggleRecordOrSend()
+        transports[1].emitLine(#"{"type":"speech_state","speaking":true}"#)
+        let freshMonitor = bargeIns[1]
+        XCTAssertTrue(freshMonitor.isCapturing)
+        staleTailFire()
+        XCTAssertTrue(freshMonitor.isCapturing, "stale tail timer must never close a newer monitor")
+
+        // 2. Active tail resets immediately on cancel, hide window, meeting, dictation, or continuousMode == false.
+        freshMonitor.hasActiveBargeInSpeechCandidate = true
+        transports[1].emitLine(#"{"type":"speech_state","speaking":false}"#)
+        XCTAssertTrue(freshMonitor.isCapturing)
+        svc.cancelCurrent()
+        XCTAssertFalse(freshMonitor.isCapturing, "cancelCurrent must clear active tail immediately")
+        svc.closeSession()
+
+        // Non-continuous mode: turn_done must NOT retain tail because auto-listen is disabled.
+        let tNC = FakeTransport()
+        let bNC = FakeCapture()
+        let sNC = VoiceModeService(
+            reserveCapture: { VoiceOutputBarrier.recordingLock(root: dir) },
+            reserveBargeInLease: { VoiceOutputBarrier.sharedVoiceLease(root: dir) },
+            makeTransport: { tNC },
+            makeCapture: { FakeCapture() },
+            makeBargeInCapture: { bNC },
+            requestMicPermission: { $0(true) },
+            isMeetingActive: { false },
+            scheduleTimer: VoiceTestScheduler().schedule,
+            continuousMode: false
+        )
+        sNC.setHostVisible(UUID(), visible: true)
+        sNC.toggleRecordOrSend()
+        tNC.emitLine(#"{"type":"ready","state":"idle","meeting_active":false}"#)
+        sNC.toggleRecordOrSend()
+        tNC.emitLine(#"{"type":"speech_state","speaking":true}"#)
+        bNC.hasActiveBargeInSpeechCandidate = true
+        tNC.emitLine(#"{"type":"speech_state","speaking":false}"#)
+        XCTAssertTrue(bNC.isCapturing)
+        tNC.emitLine(#"{"type":"turn_done","user_text":"Привет","answer_text":"Ок","intent":"chitchat","error":"","interrupted":false,"paused_for_meeting":false}"#)
+        XCTAssertFalse(bNC.isCapturing, "turn_done without auto-listen must clear tail immediately")
+        sNC.closeSession()
+
+        // Meeting start or host hide during active tail clears immediately.
+        let tBar = FakeTransport()
+        let bBar = FakeCapture()
+        let hBar = UUID()
+        let sBar = VoiceModeService(
+            reserveCapture: { VoiceOutputBarrier.recordingLock(root: dir) },
+            reserveBargeInLease: { VoiceOutputBarrier.sharedVoiceLease(root: dir) },
+            makeTransport: { tBar },
+            makeCapture: { FakeCapture() },
+            makeBargeInCapture: { bBar },
+            requestMicPermission: { $0(true) },
+            isMeetingActive: { meetingActive },
+            isDictationActive: { dictationActive },
+            scheduleTimer: VoiceTestScheduler().schedule
+        )
+        sBar.setHostVisible(hBar, visible: true)
+        sBar.toggleRecordOrSend()
+        tBar.emitLine(#"{"type":"ready","state":"idle","meeting_active":false}"#)
+        sBar.toggleRecordOrSend()
+        tBar.emitLine(#"{"type":"speech_state","speaking":true}"#)
+        bBar.hasActiveBargeInSpeechCandidate = true
+        tBar.emitLine(#"{"type":"speech_state","speaking":false}"#)
+        XCTAssertTrue(bBar.isCapturing)
+        sBar.setHostVisible(hBar, visible: false)
+        XCTAssertFalse(bBar.isCapturing, "hiding last host must clear active tail immediately")
+        meetingActive = false
+        dictationActive = false
+    }
+
     // MARK: - Helpers
 
     private func decodeCommand(_ data: Data) throws -> [String: Any] {
@@ -972,7 +1609,7 @@ final class VoiceModeTests: XCTestCase {
     }
 }
 
-private extension VoiceModeTests {
+extension VoiceModeTests {
     final class TestWindow: NSWindow {
         var simulatedVisible = true
         var simulatedMiniaturized = false
@@ -1043,11 +1680,19 @@ private extension VoiceModeTests {
     final class FakeCapture: VoiceAudioCapturing {
         private(set) var isCapturing = false
         var aecEnabled = true
+        var hasActiveBargeInSpeechCandidate = false
+        var hasConfirmedBargeInInterrupt = false
         var startError: Error?
         var pcmToReturn = Data([0x01, 0x00, 0xFF, 0x7F])
+        var snapshotPCMToReturn = Data()
+        var extendPauseRevisions: [Int] = []
+        var speechRevisionToReturn = 0
         var trimmedStartSampleToReturn = 0
         var lastFromSample: Int?
         var startCount = 0
+        var promoteCount = 0
+        var supportsInPlacePromotion = true
+        var atomicCommitReturnsNil = false
         var stopTakeCount = 0
         var stopDiscardCount = 0
         var onLimitReached: (@MainActor () -> Void)?
@@ -1066,6 +1711,14 @@ private extension VoiceModeTests {
             self.callbacks = callbacks
         }
 
+        func promoteToRecording(callbacks: VoiceCaptureCallbacks) -> Bool {
+            guard supportsInPlacePromotion, isCapturing, aecEnabled else { return false }
+            promoteCount += 1
+            self.onLimitReached = callbacks.onLimitReached
+            self.callbacks = callbacks
+            return true
+        }
+
         func stopAndTakePCM() -> Data {
             stopAndTakePCM(fromSample: 0)
         }
@@ -1076,6 +1729,22 @@ private extension VoiceModeTests {
             isCapturing = false
             onStopTake?()
             return pcmToReturn
+        }
+
+        func stopAndTakePCMIfSpeechRevisionMatches(_ expectedRevision: Int) -> Data? {
+            if atomicCommitReturnsNil || speechRevisionToReturn != expectedRevision {
+                return nil
+            }
+            return stopAndTakePCM(fromSample: trimmedStartSampleToReturn)
+        }
+
+        func snapshotRecentPCM(maxSeconds: Double) -> Data {
+            _ = maxSeconds
+            return snapshotPCMToReturn
+        }
+
+        func extendCurrentPause(forRevision revision: Int) {
+            extendPauseRevisions.append(revision)
         }
 
         func currentTrimmedStartSample() -> Int {

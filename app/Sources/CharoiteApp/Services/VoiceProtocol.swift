@@ -6,6 +6,7 @@ import Foundation
 enum VoiceCommand: Equatable {
     case audio(pcmS16LE: Data)
     case bargeIn(partialText: String = "", durationSeconds: Double, ended: Bool = false, micRMS: Double, vadSpeech: Bool = true)
+    case checkEOT(requestId: String, silenceSeconds: Double, pcmS16LE: Data)
     case cancel
     case cancelBarrier(id: String)
     case stop
@@ -30,6 +31,14 @@ enum VoiceCommand: Equatable {
                 "ended": ended,
                 "mic_rms": safeRMS,
                 "vad_speech": vadSpeech,
+            ]
+        case .checkEOT(let requestId, let silenceSeconds, let pcm):
+            let safeSilence = silenceSeconds.isFinite ? max(0.0, silenceSeconds) : 0.0
+            payload = [
+                "cmd": "check_eot",
+                "request_id": requestId,
+                "silence_s": safeSilence,
+                "pcm_s16le": pcm.base64EncodedString(),
             ]
         case .cancel:
             payload = ["cmd": "cancel"]
@@ -86,12 +95,13 @@ struct VoiceTurnEntry: Identifiable, Equatable {
 
 /// Events emitted by `src/voice.py --mode ndjson --force` on stdout.
 enum VoiceEvent: Equatable {
-    case ready(state: String, meetingActive: Bool)
+    case ready(state: String, meetingActive: Bool, smartTurnAvailable: Bool = false)
     case answerReady(VoiceTurnEntry)
     case turnDone(VoiceTurnEntry)
     case speechState(speaking: Bool)
     case speechLevel(Double)
     case bargeIn(action: String, state: String, epoch: Int)
+    case eotResult(requestId: String?, complete: Bool, probability: Double?, smartTurnUsed: Bool)
     case cancelled(cancelId: String?, audioStopped: Bool, sessionNoLookup: Bool)
     case sessionNoLookupConfirmed
     case error(String)
@@ -155,7 +165,8 @@ enum VoiceEvent: Equatable {
                     "语音进程就绪信号无效"
                 ))
             }
-            return .ready(state: state, meetingActive: meetingActive)
+            let smartTurnAvailable = strictBool(obj["smart_turn_available"]) ?? false
+            return .ready(state: state, meetingActive: meetingActive, smartTurnAvailable: smartTurnAvailable)
         case "answer_ready", "turn_done":
             let paths = (obj["source_rels"] as? [String]) ?? []
             let sources = paths.prefix(2).compactMap { rel -> MemoryScreenPolicy.Source? in
@@ -209,6 +220,26 @@ enum VoiceEvent: Equatable {
             }
             let epoch = (obj["epoch"] as? NSNumber)?.intValue ?? 0
             return .bargeIn(action: action, state: state, epoch: epoch)
+        case "eot_result":
+            guard let complete = strictBool(obj["complete"]) else {
+                return .ignored(type: type)
+            }
+            let requestId = obj["request_id"] as? String
+            let smartTurnUsed = strictBool(obj["smart_turn_used"]) ?? false
+            var probability: Double?
+            if let num = obj["probability"] as? NSNumber,
+               CFGetTypeID(num) != CFBooleanGetTypeID() {
+                let raw = num.doubleValue
+                if raw.isFinite {
+                    probability = raw
+                }
+            }
+            return .eotResult(
+                requestId: requestId,
+                complete: complete,
+                probability: probability,
+                smartTurnUsed: smartTurnUsed
+            )
         case "error":
             let code = (obj["error"] as? String) ?? "unknown"
             if code == "meeting_active" { return .meetingPaused(reason: code) }

@@ -19,7 +19,7 @@ import Foundation
 final class VoiceModeService: ObservableObject {
     static let shared = VoiceModeService.makeShared()
 
-    private enum CancelFollowUp {
+    enum CancelFollowUp {
         case pause
         case listen
     }
@@ -28,6 +28,7 @@ final class VoiceModeService: ObservableObject {
         let id: String
         let followUp: CancelFollowUp
         let generation: UInt64
+        let keepBargeInCapture: Bool
     }
 
     @Published private(set) var phase: Phase = .idle
@@ -43,9 +44,9 @@ final class VoiceModeService: ObservableObject {
     let levelMeter = VoiceAudioLevelMeter()
 
     private let reserveCapture: @MainActor () -> FileHandle?
-    let reserveBargeInCapture: (@MainActor () -> FileHandle?)?
-    private var captureLock: FileHandle?
-    var bargeInLock: FileHandle?
+    let reserveBargeInLease: (@MainActor () -> VoiceOutputBarrier.SharedVoiceLease?)?
+    var captureLock: FileHandle?
+    var bargeInLease: VoiceOutputBarrier.SharedVoiceLease?
     private let makeTransport: @MainActor () -> VoiceProcessTransporting
     let makeCapture: @MainActor () -> VoiceAudioCapturing
     let makeBargeInCapture: (@MainActor () -> VoiceAudioCapturing)?
@@ -57,37 +58,51 @@ final class VoiceModeService: ObservableObject {
     private let turnTimeout: TimeInterval
     private let cancelBarrierTimeout: TimeInterval
     private let maxRecordingDuration: TimeInterval
-    private let continuousMode: Bool
+    let continuousMode: Bool
     private let postSpeechDelayWithAEC: TimeInterval
     private let postSpeechDelayNoAEC: TimeInterval
+    static let defaultBargeInConfig = VoiceBargeInDetector.Config()
     let speechHoldOffDelay: TimeInterval
+    let smartTurnProbeDelay: TimeInterval
+    let eotTimeout: TimeInterval
     private let maxConsecutiveEmptyTurns: Int
 
     var transport: VoiceProcessTransporting?
     var capture: VoiceAudioCapturing?
     var bargeInCapture: VoiceAudioCapturing?
     var bargeInToken: UInt64 = 0
-    private var parser = VoiceNDJSONParser()
+    var bargeInTailCancel: TimerCanceller?
+    var bargeInTailUsedForSpeechSegment: Bool = false
+    var bargeInDuckActive: Bool = false
+    var hasMicPermission: Bool = false
+    var smartTurnAvailable: Bool = false
+    var pendingEOTProbe: PendingEOTProbe?
+    var eotTimeoutCancel: TimerCanceller?
+    var parser = VoiceNDJSONParser()
     var sessionGeneration: UInt64 = 0
     var operationToken: UInt64 = 0
-    private var phaseTimeoutCancel: TimerCanceller?
-    private var autoListenCancel: TimerCanceller?
+    var phaseTimeoutCancel: TimerCanceller?
+    var autoListenCancel: TimerCanceller?
     var speechHoldOffCancel: TimerCanceller?
     private var cancelBarrierCancel: TimerCanceller?
     private var pendingCancel: PendingCancel?
     var hasPendingCancel: Bool { pendingCancel != nil }
     func setSpeakingOutput(_ value: Bool) { isSpeakingOutput = value }
     func markAECDisabled() { aecEnabled = false }
-    private var awaitingNoLookupAck = false
+    func updateListeningSpeechDetected(_ active: Bool) {
+        speechDetected = active
+        statusText = active ? VoiceStatus.hearing : VoiceStatus.listening
+    }
+    var awaitingNoLookupAck = false
     private var consecutiveEmptyTurns = 0
     private var turnBeforeCurrentRequest: VoiceTurnEntry?
-    private var activeHosts: Set<UUID> = []
+    var activeHosts: Set<UUID> = []
 
     init(
         reserveCapture: @escaping @MainActor () -> FileHandle? = {
             VoiceOutputBarrier.recordingLock(root: AppSettings.charoiteRoot)
         },
-        reserveBargeInCapture: (@MainActor () -> FileHandle?)? = nil,
+        reserveBargeInLease: (@MainActor () -> VoiceOutputBarrier.SharedVoiceLease?)? = nil,
         makeTransport: @escaping @MainActor () -> VoiceProcessTransporting = { PythonVoiceTransport() },
         makeCapture: @escaping @MainActor () -> VoiceAudioCapturing = { AVEngineVoiceAudioCapture() },
         makeBargeInCapture: (@MainActor () -> VoiceAudioCapturing)? = nil,
@@ -103,10 +118,12 @@ final class VoiceModeService: ObservableObject {
         postSpeechDelayWithAEC: TimeInterval = 0.28,
         postSpeechDelayNoAEC: TimeInterval = 0.55,
         speechHoldOffDelay: TimeInterval = 0.22,
+        smartTurnProbeDelay: TimeInterval = 0.42,
+        eotTimeout: TimeInterval = 0.35,
         maxConsecutiveEmptyTurns: Int = 3
     ) {
         self.reserveCapture = reserveCapture
-        self.reserveBargeInCapture = reserveBargeInCapture
+        self.reserveBargeInLease = reserveBargeInLease
         self.makeTransport = makeTransport
         self.makeCapture = makeCapture
         self.makeBargeInCapture = makeBargeInCapture
@@ -122,98 +139,13 @@ final class VoiceModeService: ObservableObject {
         self.postSpeechDelayWithAEC = postSpeechDelayWithAEC
         self.postSpeechDelayNoAEC = postSpeechDelayNoAEC
         self.speechHoldOffDelay = speechHoldOffDelay
+        self.smartTurnProbeDelay = smartTurnProbeDelay
+        self.eotTimeout = eotTimeout
         self.maxConsecutiveEmptyTurns = max(1, maxConsecutiveEmptyTurns)
     }
 }
 
 extension VoiceModeService {
-    /// Whether the global voice dialog dock should be displayed.
-    var isDockVisible: Bool {
-        phase != .idle || currentTurn != nil
-    }
-
-    /// True whenever Voice Mode owns or is about to re-open the microphone (blocks global dictation).
-    var blocksDictation: Bool {
-        phase.canCancel || autoListenCancel != nil
-    }
-
-    // MARK: - Window / host lifecycle
-
-    /// Updates actual window/host visibility. Never auto-starts voice when a window becomes visible;
-    /// immediately tears down capture and worker when the last visible representation is lost.
-    func setHostVisible(_ id: UUID, visible: Bool) {
-        if visible {
-            activeHosts.insert(id)
-        } else {
-            let removed = activeHosts.remove(id) != nil
-            if removed && activeHosts.isEmpty {
-                stopImmediately(reason: .viewDisappeared)
-            }
-        }
-    }
-
-    var hasVisibleHost: Bool {
-        !activeHosts.isEmpty
-    }
-
-    // MARK: - Primary user actions
-
-    /// Start, resume, or stop the microphone before sending a turn.
-    func toggleRecordOrSend() {
-        switch phase {
-        case .idle, .error, .pausedForMeeting:
-            beginSessionAndRecord()
-        case .ready:
-            guard !isMeetingActive() else {
-                stopImmediately(reason: .meetingStarted)
-                return
-            }
-            guard !isDictationActive() else { return }
-            cancelAutoListen()
-            beginPermissionAndCapture(generation: sessionGeneration)
-        case .recording:
-            let startSample = capture?.currentTrimmedStartSample() ?? 0
-            finishRecordingAndSend(generation: sessionGeneration, fromSample: startSample)
-        case .startingProcess, .requestingPermission, .processing:
-            break
-        }
-    }
-
-    /// Interactive orb tap: starts or resumes listening, sends early while speaking,
-    /// or interrupts the assistant mid-answer and resumes after confirmed silence.
-    func handleOrbTap() {
-        switch phase {
-        case .idle, .error, .pausedForMeeting, .ready:
-            toggleRecordOrSend()
-        case .recording:
-            if speechDetected {
-                let startSample = capture?.currentTrimmedStartSample() ?? 0
-                finishRecordingAndSend(generation: sessionGeneration, fromSample: startSample)
-            } else {
-                pauseListening()
-            }
-        case .processing:
-            interruptAndListen()
-        case .startingProcess, .requestingPermission:
-            cancelCurrent()
-        }
-    }
-
-    /// Interrupts the current assistant answer in-process via a confirmed cancel barrier
-    /// (preserving conversation history and session no-lookup), then listens for the next question.
-    func interruptAndListen() {
-        guard phase == .processing else {
-            toggleRecordOrSend()
-            return
-        }
-        guard !isMeetingActive() else {
-            stopImmediately(reason: .meetingStarted)
-            return
-        }
-        guard !isDictationActive() else { return }
-        requestInProcessCancel(followUp: .listen)
-    }
-
     /// Pauses live listening while keeping the dialog dock and latest reply visible.
     func pauseListening() {
         cancelAutoListen()
@@ -221,6 +153,7 @@ extension VoiceModeService {
         case .recording:
             operationToken &+= 1
             cancelTimeout()
+            clearPendingEOTProbe()
             stopAndDiscardCapture()
             speechDetected = false
             levelMeter.updateInputLevel(0)
@@ -232,6 +165,7 @@ extension VoiceModeService {
                 statusText = ""
             }
         case .ready:
+            stopAndDiscardBargeInMonitor()
             statusText = VoiceStatus.resumeHint
         default:
             break
@@ -243,6 +177,8 @@ extension VoiceModeService {
     /// no-lookup; a second cancel while awaiting confirmation tears down immediately.
     func cancelCurrent() {
         cancelAutoListen()
+        clearPendingEOTProbe()
+        bargeInTailUsedForSpeechSegment = false
         clearSpeechOutputState()
         switch phase {
         case .startingProcess, .requestingPermission:
@@ -254,6 +190,7 @@ extension VoiceModeService {
         case .recording:
             operationToken &+= 1
             cancelTimeout()
+            clearPendingEOTProbe()
             stopAndDiscardCapture()
             speechDetected = false
             levelMeter.updateInputLevel(0)
@@ -314,7 +251,7 @@ extension VoiceModeService {
     }
 }
 
-private extension VoiceModeService {
+extension VoiceModeService {
     // MARK: - Internal state transitions
 
     func beginSessionAndRecord() {
@@ -355,7 +292,11 @@ private extension VoiceModeService {
         armTimeout(readyTimeout, for: .startingProcess)
     }
 
-    func beginPermissionAndCapture(generation gen: UInt64) {
+    func beginPermissionAndCapture(
+        generation gen: UInt64,
+        promoteBargeIn: Bool = false,
+        confirmedBargeInSpeech: Bool = true
+    ) {
         guard gen == sessionGeneration, transport != nil else { return }
         guard hasVisibleHost else {
             stopImmediately(reason: .viewDisappeared)
@@ -365,7 +306,10 @@ private extension VoiceModeService {
             stopImmediately(reason: .meetingStarted)
             return
         }
-        guard !isDictationActive() else { return }
+        guard !isDictationActive() else {
+            if promoteBargeIn { stopAndDiscardBargeInMonitor() }
+            return
+        }
         cancelAutoListen()
         operationToken &+= 1
         let op = operationToken
@@ -374,6 +318,7 @@ private extension VoiceModeService {
 
         requestMicPermission { [weak self] granted in
             guard let self else { return }
+            // A late permission callback for a stale generation/operation must never touch a newer monitor.
             guard gen == self.sessionGeneration,
                   op == self.operationToken,
                   self.phase == .requestingPermission,
@@ -389,19 +334,32 @@ private extension VoiceModeService {
                 return
             }
             guard !self.isDictationActive() else {
+                self.stopAndDiscardBargeInMonitor()
                 self.phase = .ready
                 self.statusText = VoiceStatus.dictationPaused
                 return
             }
             guard granted else {
+                self.hasMicPermission = false
                 self.failAndTerminate(VoiceStatus.permissionDenied)
                 return
             }
-            self.startAudioCapture(generation: gen, operation: op)
+            self.hasMicPermission = true
+            self.startAudioCapture(
+                generation: gen,
+                operation: op,
+                promoteBargeIn: promoteBargeIn,
+                confirmedBargeInSpeech: confirmedBargeInSpeech
+            )
         }
     }
 
-    func startAudioCapture(generation gen: UInt64, operation op: UInt64) {
+    func startAudioCapture(
+        generation gen: UInt64,
+        operation op: UInt64,
+        promoteBargeIn: Bool = false,
+        confirmedBargeInSpeech: Bool = true
+    ) {
         guard gen == sessionGeneration, op == operationToken, transport != nil else { return }
         guard hasVisibleHost else {
             stopImmediately(reason: .viewDisappeared)
@@ -412,14 +370,84 @@ private extension VoiceModeService {
             return
         }
         guard !isDictationActive() else {
+            stopAndDiscardBargeInMonitor()
             phase = .ready
+            statusText = VoiceStatus.dictationPaused
             return
         }
         speechDetected = false
         levelMeter.updateInputLevel(0)
+
+        if promoteBargeIn {
+            // Voice barge-in promotion must always pass through the transition-locked SharedVoiceLease
+            // with zero unprotected fallback and fail closed on any error.
+            guard let lease = bargeInLease,
+                  let activeBargeIn = bargeInCapture,
+                  activeBargeIn.isCapturing,
+                  activeBargeIn.aecEnabled else {
+                stopAndDiscardBargeInMonitor()
+                failAndTerminate(VoiceStatus.stopUnconfirmed)
+                return
+            }
+            bargeInLease = nil
+            var promotedCapture: VoiceAudioCapturing?
+            var promotedConfirmedInterrupt = false
+            let exclusiveLock = lease.promoteToRecording(
+                commit: { [weak self] _ in
+                    guard let self,
+                          gen == self.sessionGeneration,
+                          op == self.operationToken,
+                          self.transport != nil,
+                          self.hasVisibleHost,
+                          !self.isMeetingActive(),
+                          !self.isDictationActive(),
+                          self.bargeInCapture === activeBargeIn,
+                          activeBargeIn.isCapturing,
+                          activeBargeIn.aecEnabled else {
+                        return false
+                    }
+                    promotedConfirmedInterrupt = activeBargeIn.hasConfirmedBargeInInterrupt
+                    let callbacks = self.makeRecordingCallbacks(generation: gen, operation: op)
+                    guard activeBargeIn.promoteToRecording(callbacks: callbacks) else {
+                        return false
+                    }
+                    promotedCapture = activeBargeIn
+                    return true
+                },
+                onFailure: { [weak self] in
+                    // Tear down running capture completely BEFORE releasing locks.
+                    self?.stopAndDiscardBargeInMonitor()
+                }
+            )
+            guard let lock = exclusiveLock, let promoted = promotedCapture else {
+                stopAndDiscardBargeInMonitor()
+                if isMeetingActive() {
+                    stopImmediately(reason: .meetingStarted)
+                } else if !hasVisibleHost {
+                    stopImmediately(reason: .viewDisappeared)
+                } else if isDictationActive() {
+                    phase = .ready
+                    statusText = VoiceStatus.dictationPaused
+                } else {
+                    failAndTerminate(VoiceStatus.stopUnconfirmed)
+                }
+                return
+            }
+            let confirmedSpeech = confirmedBargeInSpeech || promotedConfirmedInterrupt
+            captureLock = lock
+            bargeInToken &+= 1
+            bargeInCapture = nil
+            capture = promoted
+            aecEnabled = promoted.aecEnabled
+            speechDetected = confirmedSpeech
+            phase = .recording
+            statusText = confirmedSpeech ? VoiceStatus.hearing : VoiceStatus.listening
+            armTimeout(maxRecordingDuration, for: .recording)
+            return
+        }
+
         // Release any shared barge-in monitor lock before acquiring the exclusive capture lock.
         stopAndDiscardBargeInMonitor()
-
         // A detached player can outlive the worker's acknowledgement.
         guard let lock = reserveCapture() else {
             failAndTerminate(VoiceStatus.stopUnconfirmed)
@@ -428,57 +456,7 @@ private extension VoiceModeService {
         captureLock = lock
         let cap = makeCapture()
         capture = cap
-        let callbacks = VoiceCaptureCallbacks(
-            onLimitReached: { [weak self] in
-                guard let self else { return }
-                guard gen == self.sessionGeneration,
-                      op == self.operationToken,
-                      self.phase == .recording else {
-                    return
-                }
-                let startSample = self.capture?.currentTrimmedStartSample() ?? 0
-                self.finishRecordingAndSend(generation: gen, fromSample: startSample)
-            },
-            onAutoCommit: { [weak self] startSample in
-                guard let self else { return }
-                guard gen == self.sessionGeneration,
-                      op == self.operationToken,
-                      self.phase == .recording else {
-                    return
-                }
-                self.finishRecordingAndSend(generation: gen, fromSample: startSample)
-            },
-            onIdleTimeout: { [weak self] in
-                guard let self else { return }
-                guard gen == self.sessionGeneration,
-                      op == self.operationToken,
-                      self.phase == .recording else {
-                    return
-                }
-                self.handleIdleListenTimeout(generation: gen)
-            },
-            onSpeechDetected: { [weak self] active in
-                guard let self else { return }
-                guard gen == self.sessionGeneration,
-                      op == self.operationToken,
-                      self.phase == .recording else {
-                    return
-                }
-                self.speechDetected = active
-                self.statusText = active
-                    ? VoiceStatus.hearing
-                    : VoiceStatus.listening
-            },
-            onLevel: { [weak self] level in
-                guard let self else { return }
-                guard gen == self.sessionGeneration,
-                      op == self.operationToken,
-                      self.phase == .recording else {
-                    return
-                }
-                self.levelMeter.updateInputLevel(level)
-            }
-        )
+        let callbacks = makeRecordingCallbacks(generation: gen, operation: op)
 
         do {
             try cap.start(callbacks: callbacks)
@@ -490,15 +468,19 @@ private extension VoiceModeService {
         }
 
         aecEnabled = cap.aecEnabled
+        speechDetected = false
         phase = .recording
         statusText = VoiceStatus.listening
         armTimeout(maxRecordingDuration, for: .recording)
     }
+}
 
+extension VoiceModeService {
     func handleIdleListenTimeout(generation gen: UInt64) {
         guard gen == sessionGeneration, phase == .recording else { return }
         operationToken &+= 1
         cancelTimeout()
+        clearPendingEOTProbe()
         stopAndDiscardCapture()
         speechDetected = false
         levelMeter.updateInputLevel(0)
@@ -516,16 +498,35 @@ private extension VoiceModeService {
         operationToken &+= 1
         cancelTimeout()
         cancelAutoListen()
+        clearPendingEOTProbe()
         speechDetected = false
         levelMeter.updateInputLevel(0)
 
         // Strictly close microphone capture BEFORE encoding or sending audio.
         let pcm = stopAndTakeCapture(fromSample: fromSample)
+        sendCapturedPCM(pcm, generation: gen)
+    }
 
+    func finishRecordingIfSpeechRevisionMatches(generation gen: UInt64, expectedRevision: Int) {
+        guard gen == sessionGeneration, phase == .recording else { return }
+        guard let activeCapture = capture,
+              let pcm = activeCapture.stopAndTakePCMIfSpeechRevisionMatches(expectedRevision) else {
+            return
+        }
+        capture = nil
+        captureLock = nil
+        operationToken &+= 1
+        cancelTimeout()
+        cancelAutoListen()
+        clearPendingEOTProbe()
+        speechDetected = false
+        levelMeter.updateInputLevel(0)
+        sendCapturedPCM(pcm, generation: gen)
+    }
+
+    private func sendCapturedPCM(_ pcm: Data, generation gen: UInt64) {
         guard gen == sessionGeneration, !isMeetingActive(), let activeTransport = transport else {
-            if isMeetingActive() {
-                stopImmediately(reason: .meetingStarted)
-            }
+            if isMeetingActive() { stopImmediately(reason: .meetingStarted) }
             return
         }
         guard !pcm.isEmpty else {
@@ -538,20 +539,23 @@ private extension VoiceModeService {
             failAndTerminate(VoiceStatus.audioSendFailed)
             return
         }
-
         turnBeforeCurrentRequest = currentTurn
         currentTurn = nil
+        bargeInTailUsedForSpeechSegment = false
         clearSpeechOutputState()
         phase = .processing
         statusText = VoiceStatus.thinking
         armTimeout(turnTimeout, for: .processing)
     }
+}
 
+extension VoiceModeService {
     func handleRecordingWallClockLimit(generation gen: UInt64) {
         guard gen == sessionGeneration, phase == .recording else { return }
         operationToken &+= 1
         cancelTimeout()
         cancelAutoListen()
+        clearPendingEOTProbe()
         stopAndDiscardCapture()
         speechDetected = false
         levelMeter.updateInputLevel(0)
@@ -563,12 +567,14 @@ private extension VoiceModeService {
         phase = .ready
         statusText = VoiceStatus.captureLimit
     }
+}
 
-    private func requestInProcessCancel(followUp: CancelFollowUp) {
+extension VoiceModeService {
+    func requestInProcessCancel(followUp: CancelFollowUp, keepBargeInCapture: Bool = false) {
         guard phase == .processing else { return }
         if let existing = pendingCancel, existing.generation == sessionGeneration {
             if followUp == .listen && existing.followUp != .listen {
-                pendingCancel = PendingCancel(id: existing.id, followUp: .listen, generation: existing.generation)
+                pendingCancel = PendingCancel(id: existing.id, followUp: .listen, generation: existing.generation, keepBargeInCapture: existing.keepBargeInCapture || keepBargeInCapture)
             }
             return
         }
@@ -579,7 +585,12 @@ private extension VoiceModeService {
         operationToken &+= 1
         cancelTimeout()
         cancelAutoListen()
-        clearSpeechOutputState()
+        let keepMonitor = followUp == .listen && keepBargeInCapture && aecEnabled && bargeInCapture != nil
+        if keepMonitor {
+            clearSpeechPlaybackIndicatorsOnly()
+        } else {
+            clearSpeechOutputState()
+        }
         turnBeforeCurrentRequest = nil
 
         let cancelId = UUID().uuidString
@@ -590,7 +601,7 @@ private extension VoiceModeService {
         }
 
         let gen = sessionGeneration
-        pendingCancel = PendingCancel(id: cancelId, followUp: followUp, generation: gen)
+        pendingCancel = PendingCancel(id: cancelId, followUp: followUp, generation: gen, keepBargeInCapture: keepMonitor)
         statusText = VoiceStatus.stopping
         cancelBarrierCancel?()
         cancelBarrierCancel = scheduleTimer(cancelBarrierTimeout) { [weak self] in
@@ -605,7 +616,9 @@ private extension VoiceModeService {
             self.handleUnconfirmedCancel(followUp: pending.followUp)
         }
     }
+}
 
+private extension VoiceModeService {
     private func handleUnconfirmedCancel(followUp: CancelFollowUp) {
         // Never open the microphone without confirmed stop of previous audio.
         // Preserve sessionNoLookup across teardown so restart restores it.
@@ -619,24 +632,16 @@ private extension VoiceModeService {
             statusText = VoiceStatus.replyCancelled
         }
     }
-
-    func handleOutput(_ data: Data, generation gen: UInt64) {
-        guard gen == sessionGeneration else { return }
-        for event in parser.append(data) {
-            handleEvent(event, generation: gen)
-            guard gen == sessionGeneration else { return }
-        }
-    }
 }
 
 // MARK: - Voice worker events
 
-private extension VoiceModeService {
+extension VoiceModeService {
     func handleEvent(_ event: VoiceEvent, generation gen: UInt64) {
         guard gen == sessionGeneration else { return }
         switch event {
-        case .ready(let state, let meetingActive):
-            handleReady(state, meetingActive: meetingActive, generation: gen)
+        case .ready(let state, let meetingActive, let smartTurn):
+            handleReady(state, meetingActive: meetingActive, smartTurnAvailable: smartTurn, generation: gen)
 
         case .sessionNoLookupConfirmed:
             sessionNoLookup = true
@@ -657,6 +662,8 @@ private extension VoiceModeService {
         case .speechState(let speaking):
             guard pendingCancel == nil, phase == .processing else { return }
             if speaking {
+                cancelBargeInTailTimer()
+                bargeInTailUsedForSpeechSegment = false
                 speechHoldOffCancel?()
                 speechHoldOffCancel = nil
                 isSpeakingOutput = true
@@ -668,15 +675,15 @@ private extension VoiceModeService {
                 }
                 startBargeInMonitorIfEligible(generation: gen)
             } else {
-                stopAndDiscardBargeInMonitor()
+                handleSpeechEndedWithOptionalBargeInTail(generation: gen)
                 scheduleSpeechOutputHoldOff(generation: gen)
             }
 
         case .bargeIn(let action, _, _):
-            if action == "interrupt", phase == .processing, pendingCancel == nil {
-                stopAndDiscardBargeInMonitor()
-                interruptAndListen()
-            }
+            handleBargeInEventFromWorker(action: action)
+
+        case .eotResult(let requestId, let complete, let probability, let smartTurnUsed):
+            handleEOTResult(requestId: requestId, complete: complete, probability: probability, smartTurnUsed: smartTurnUsed, generation: gen)
 
         case .speechLevel(let level):
             guard pendingCancel == nil, phase == .processing else { return }
@@ -713,11 +720,12 @@ private extension VoiceModeService {
         }
     }
 
-    func handleReady(_ state: String, meetingActive: Bool, generation gen: UInt64) {
+    func handleReady(_ state: String, meetingActive: Bool, smartTurnAvailable: Bool, generation gen: UInt64) {
         if meetingActive || state == "paused_meeting" || isMeetingActive() {
             stopImmediately(reason: .meetingPausedEvent)
             return
         }
+        self.smartTurnAvailable = smartTurnAvailable
         if phase == .startingProcess {
             if sessionNoLookup {
                 guard let activeTransport = transport,
@@ -760,17 +768,25 @@ private extension VoiceModeService {
         case .listen:
             phase = .ready
             if isDictationActive() {
+                stopAndDiscardBargeInMonitor()
                 statusText = VoiceStatus.dictationPaused
             } else if !hasVisibleHost {
                 stopImmediately(reason: .viewDisappeared)
             } else if aecEnabled {
-                beginPermissionAndCapture(generation: gen)
+                if pending.keepBargeInCapture {
+                    beginPermissionAndCapture(generation: gen, promoteBargeIn: true)
+                } else {
+                    stopAndDiscardBargeInMonitor()
+                    beginPermissionAndCapture(generation: gen)
+                }
             } else {
+                stopAndDiscardBargeInMonitor()
                 // Allow output already buffered by a non-AEC device to drain.
                 statusText = VoiceStatus.listeningAgain
                 scheduleAutoListen(generation: gen)
             }
         case .pause:
+            stopAndDiscardBargeInMonitor()
             currentTurn = VoiceTurnEntry(interrupted: true)
             phase = .ready
             statusText = VoiceStatus.replyCancelled
@@ -783,13 +799,14 @@ private extension VoiceModeService {
         }
         guard pendingCancel == nil, phase == .processing else { return }
         cancelTimeout()
-        clearSpeechOutputState()
         if entry.pausedForMeeting {
+            clearSpeechOutputState()
             stopImmediately(reason: .meetingPausedEvent)
             return
         }
 
         if entry.errorCode == "empty_utterance" {
+            clearSpeechOutputState()
             consecutiveEmptyTurns += 1
             if currentTurn == nil {
                 currentTurn = turnBeforeCurrentRequest
@@ -805,6 +822,33 @@ private extension VoiceModeService {
             return
         }
 
+        let canAutoListen = entry.error.isEmpty
+            && !entry.interrupted
+            && entry.intent != "control"
+            && !Self.isFarewell(entry.userText)
+            && continuousMode
+            && !isMeetingActive()
+            && !isDictationActive()
+            && hasVisibleHost
+        if canAutoListen && canPromoteBargeInOnTurnDone(generation: gen) {
+            bargeInDuckActive = false
+            cancelBargeInTailTimer()
+            bargeInTailUsedForSpeechSegment = false
+            clearSpeechPlaybackIndicatorsOnly()
+            consecutiveEmptyTurns = 0
+            turnBeforeCurrentRequest = nil
+            currentTurn = entry
+            phase = .ready
+            statusText = VoiceStatus.listeningAgain
+            beginPermissionAndCapture(
+                generation: gen,
+                promoteBargeIn: true,
+                confirmedBargeInSpeech: false
+            )
+            return
+        }
+
+        clearSpeechOutputState()
         consecutiveEmptyTurns = 0
         turnBeforeCurrentRequest = nil
         currentTurn = entry
@@ -816,7 +860,7 @@ private extension VoiceModeService {
             statusText = VoiceStatus.paused
         } else if Self.isFarewell(entry.userText) {
             statusText = VoiceStatus.farewell
-        } else if continuousMode && !isMeetingActive() && !isDictationActive() && hasVisibleHost {
+        } else if canAutoListen {
             statusText = VoiceStatus.listeningAgain
             scheduleAutoListen(generation: gen)
         } else {
@@ -827,7 +871,13 @@ private extension VoiceModeService {
 
 // MARK: - Timeouts and teardown
 
-private extension VoiceModeService {
+extension VoiceModeService {
+    func cancelAutoListen() {
+        autoListenCancel?()
+        autoListenCancel = nil
+        autoListenPending = false
+    }
+
     func scheduleAutoListen(generation gen: UInt64) {
         cancelAutoListen()
         guard gen == sessionGeneration, phase == .ready, transport != nil else { return }
@@ -856,18 +906,9 @@ private extension VoiceModeService {
             self.beginPermissionAndCapture(generation: gen)
         }
     }
+}
 
-    func cancelAutoListen() {
-        autoListenCancel?()
-        autoListenCancel = nil
-        autoListenPending = false
-    }
-
-    func handleSendFailure(generation gen: UInt64) {
-        guard gen == sessionGeneration else { return }
-        failAndTerminate(VoiceStatus.sendFailed)
-    }
-
+private extension VoiceModeService {
     func handleProcessClosed(exitCode: Int32?, generation gen: UInt64) {
         guard gen == sessionGeneration else { return }
         for event in parser.flush() {
@@ -881,8 +922,12 @@ private extension VoiceModeService {
         cancelBarrierCancel = nil
         cancelTimeout()
         cancelAutoListen()
+        clearPendingEOTProbe()
+        bargeInTailUsedForSpeechSegment = false
+        hasMicPermission = false
         clearSpeechOutputState()
         stopAndDiscardCapture()
+        smartTurnAvailable = false
         speechDetected = false
         levelMeter.reset()
         transport = nil
@@ -898,40 +943,6 @@ private extension VoiceModeService {
         failSession(msg)
     }
 
-    /// Starting, recording and processing never overlap. Only the active phase owns a deadline.
-    func armTimeout(_ timeout: TimeInterval, for expected: Phase) {
-        guard phase == expected else { return }
-        cancelTimeout()
-        let gen = sessionGeneration
-        let op = operationToken
-        phaseTimeoutCancel = scheduleTimer(timeout) { [weak self] in
-            guard let self,
-                  self.phase == expected,
-                  gen == self.sessionGeneration,
-                  op == self.operationToken else {
-                return
-            }
-            self.phaseTimeoutCancel = nil
-            switch expected {
-            case .startingProcess:
-                let msg = self.awaitingNoLookupAck
-                    ? VoiceStatus.restoreFailed
-                    : VoiceStatus.startTimeout
-                self.failAndTerminate(msg)
-            case .recording:
-                self.handleRecordingWallClockLimit(generation: gen)
-            case .processing:
-                self.failAndTerminate(VoiceStatus.replyTimeout)
-            default: break
-            }
-        }
-    }
-
-    func cancelTimeout() {
-        phaseTimeoutCancel?()
-        phaseTimeoutCancel = nil
-    }
-
     func teardownSession(graceful: Bool) {
         // The last utterance might have disabled lookup before stdout reached the UI.
         // Never keep a permissive default across loss of the worker in mid-turn.
@@ -945,8 +956,12 @@ private extension VoiceModeService {
         cancelBarrierCancel = nil
         cancelTimeout()
         cancelAutoListen()
+        clearPendingEOTProbe()
+        bargeInTailUsedForSpeechSegment = false
+        hasMicPermission = false
         clearSpeechOutputState()
         stopAndDiscardCapture()
+        smartTurnAvailable = false
         speechDetected = false
         levelMeter.reset()
         let active = transport
@@ -964,29 +979,19 @@ private extension VoiceModeService {
         phase = .pausedForMeeting
         statusText = VoiceStatus.meetingPaused
     }
+}
 
+extension VoiceModeService {
     func failAndTerminate(_ message: String) {
         teardownSession(graceful: false)
         failSession(message)
     }
+}
 
+private extension VoiceModeService {
     func failSession(_ message: String) {
         phase = .error(message)
         statusText = message
-    }
-
-    func stopAndTakeCapture(fromSample: Int = 0) -> Data {
-        let cap = capture
-        capture = nil
-        defer { captureLock = nil }
-        return cap?.stopAndTakePCM(fromSample: fromSample) ?? Data()
-    }
-
-    func stopAndDiscardCapture() {
-        let cap = capture
-        capture = nil
-        cap?.stopAndDiscard()
-        captureLock = nil
     }
 }
 

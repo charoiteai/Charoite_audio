@@ -32,191 +32,6 @@ enum VoiceAudioCaptureError: LocalizedError, Equatable {
     }
 }
 
-/// Pure, deterministic streaming Voice Activity / End-of-Turn detector over 16 kHz PCM chunks.
-///
-/// Tracks an adaptive room noise floor (fast drop, slow capped rise on non-speech frames),
-/// detects speech onset with hysteresis, keeps a pre-roll start sample so the opening syllable
-/// is never clipped, commits automatically after sustained post-speech silence, and signals
-/// `idleTimeout` if no speech arrives within the listen window.
-struct VoiceSpeechEndpoint: Equatable {
-    enum Event: Equatable {
-        case none
-        case speechStarted
-        case speechCancelled
-        case commit(startSample: Int)
-        case idleTimeout
-    }
-
-    struct Config: Equatable {
-        var sampleRate: Double = VoicePCMBuffer.targetSampleRate
-        var initialNoiseFloor: Double = 0.004
-        var maxNoiseFloor: Double = 0.035
-        var minOnsetThreshold: Double = 0.012
-        var minHoldThreshold: Double = 0.008
-        var onsetMultiplier: Double = 2.6
-        var holdMultiplier: Double = 1.8
-        var onsetDuration: Double = 0.10
-        var steadyNoiseDuration: Double = 1.0
-        // A softened initial consonant can leave only 110 ms of the vowel above threshold.
-        // Require one 10 ms frame beyond a single 100 ms impulse.
-        var minSpeechDuration: Double = 0.11
-        var onsetGapTolerance: Double = 0.09
-        var silenceCommitDuration: Double = 1.15
-        var preRollDuration: Double = 0.35
-        var idleTimeoutDuration: Double = 25.0
-        var ignoreInitialDuration: Double = 0.0
-    }
-
-    let config: Config
-    private(set) var noiseFloor: Double
-    private(set) var speechDetected: Bool = false
-    private(set) var speechOnsetSample: Int?
-    private(set) var totalSamples: Int = 0
-
-    private var candidateSpeechSamples: Int = 0
-    private var candidateStartSample: Int?
-    private var candidateGapSamples: Int = 0
-    private var candidatePeak: Double = 0
-    private var candidateMinimum: Double = 0
-    private var confirmedSpeechSamples: Int = 0
-    private var trailingSilenceSamples: Int = 0
-    private var finished: Bool = false
-
-    init(config: Config = Config()) {
-        self.config = config
-        self.noiseFloor = max(0.001, min(config.maxNoiseFloor, config.initialNoiseFloor))
-    }
-
-    var onsetThreshold: Double {
-        max(config.minOnsetThreshold, noiseFloor * config.onsetMultiplier)
-    }
-
-    var holdThreshold: Double {
-        max(config.minHoldThreshold, noiseFloor * config.holdMultiplier)
-    }
-
-    /// Suggested buffer start sample preserving pre-roll before speech onset (0 if no onset yet).
-    var trimmedStartSample: Int {
-        guard let onset = speechOnsetSample else { return 0 }
-        let preRoll = Int(config.preRollDuration * config.sampleRate)
-        return max(0, onset - preRoll)
-    }
-
-    mutating func ingest(rms rawRMS: Double, sampleCount: Int) -> Event {
-        guard !finished, sampleCount > 0 else { return .none }
-        let chunkStart = totalSamples
-        totalSamples += sampleCount
-
-        let rms = rawRMS.isFinite ? max(0.0, min(1.0, rawRMS)) : 0.0
-        let ignoreSamples = Int(config.ignoreInitialDuration * config.sampleRate)
-        if totalSamples <= ignoreSamples {
-            adaptNoiseFloor(rms: rms)
-            return .none
-        }
-
-        let gapLimit = max(0, Int(config.onsetGapTolerance * config.sampleRate))
-        if !speechDetected {
-            let idleLimit = Int(config.idleTimeoutDuration * config.sampleRate)
-            if idleLimit > 0 && totalSamples >= idleLimit {
-                finished = true
-                return .idleTimeout
-            }
-            let needed = max(1, Int(config.onsetDuration * config.sampleRate))
-            if rms >= (candidateStartSample == nil ? onsetThreshold : holdThreshold) {
-                if candidateStartSample == nil {
-                    candidateStartSample = chunkStart
-                    candidateMinimum = rms
-                    candidatePeak = rms
-                }
-                candidateMinimum = min(candidateMinimum, rms)
-                candidatePeak = max(candidatePeak, rms)
-                candidateGapSamples = 0
-                candidateSpeechSamples += sampleCount
-                guard candidateSpeechSamples >= needed else { return .none }
-                // A quiet vowel can be as steady as background over the first 100 ms.
-                // Keep the onset until we hear modulation, a pause or sustained noise.
-                let continuous = totalSamples - (candidateStartSample ?? chunkStart) == candidateSpeechSamples
-                if continuous && candidatePeak <= config.maxNoiseFloor && candidatePeak < 1.5 * candidateMinimum {
-                    if candidateSpeechSamples >= Int(config.steadyNoiseDuration * config.sampleRate) {
-                        noiseFloor = max(noiseFloor, candidateMinimum)
-                        candidateSpeechSamples = 0
-                        candidateStartSample = nil
-                    }
-                    return .none
-                }
-                return startSpeech(through: totalSamples, gapLimit: gapLimit)
-            }
-            if candidateSpeechSamples >= needed,
-               candidateSpeechSamples >= Int(config.minSpeechDuration * config.sampleRate) {
-                // A short quiet word ended before it could be classified as steady noise.
-                return startSpeech(through: chunkStart, gapLimit: gapLimit)
-            }
-            if candidateSpeechSamples > 0 {
-                candidateGapSamples += sampleCount
-                if candidateGapSamples <= gapLimit { return .none }
-                candidateSpeechSamples = 0
-                candidateStartSample = nil
-                candidateGapSamples = 0
-            }
-            adaptNoiseFloor(rms: rms)
-            return .none
-        }
-
-        // Speech already active.
-        if rms >= holdThreshold {
-            if trailingSilenceSamples <= gapLimit { confirmedSpeechSamples += trailingSilenceSamples }
-            confirmedSpeechSamples += sampleCount
-            trailingSilenceSamples = 0
-            return .none
-        }
-
-        trailingSilenceSamples += sampleCount
-        let minSpeech = Int(config.minSpeechDuration * config.sampleRate)
-        let commitSilence = max(1, Int(config.silenceCommitDuration * config.sampleRate))
-        if trailingSilenceSamples >= commitSilence {
-            if confirmedSpeechSamples >= minSpeech {
-                finished = true
-                return .commit(startSample: trimmedStartSample)
-            }
-            // Short noise burst (onsetDuration ..< minSpeechDuration): reset speech state
-            // so the detector never wedges in `speechDetected = true` until the 30s cap.
-            speechDetected = false
-            speechOnsetSample = nil
-            candidateSpeechSamples = 0
-            candidateStartSample = nil
-            candidateGapSamples = 0
-            confirmedSpeechSamples = 0
-            trailingSilenceSamples = 0
-            let idleLimit = Int(config.idleTimeoutDuration * config.sampleRate)
-            if idleLimit > 0 && totalSamples >= idleLimit {
-                finished = true
-                return .idleTimeout
-            }
-            return .speechCancelled
-        }
-        return .none
-    }
-
-    private mutating func startSpeech(through end: Int, gapLimit: Int) -> Event {
-        let onset = candidateStartSample ?? (end - candidateSpeechSamples)
-        speechDetected = true
-        speechOnsetSample = onset
-        // Count a short gap between syllables only after speech resumes.
-        confirmedSpeechSamples = candidateSpeechSamples + min(gapLimit, end - onset - candidateSpeechSamples)
-        trailingSilenceSamples = totalSamples - end
-        return .speechStarted
-    }
-
-    private mutating func adaptNoiseFloor(rms: Double) {
-        if rms < noiseFloor {
-            noiseFloor += (rms - noiseFloor) * 0.20
-        } else {
-            noiseFloor += (rms - noiseFloor) * 0.015
-        }
-        noiseFloor = max(0.001, min(config.maxNoiseFloor, noiseFloor))
-    }
-}
-
 /// In-memory audio pipeline:
 /// 1) Sanitizes Float32/Int16/Int32 input and deterministically extracts a clean mono Float32 signal
 ///    (selecting the active channel with hysteresis on multi-channel macOS devices so anti-phase pairs
@@ -247,6 +62,8 @@ final class VoicePCMBuffer: @unchecked Sendable {
     private var endpoint: VoiceSpeechEndpoint?
     private var bargeInDetector: VoiceBargeInDetector?
     private var endpointCursor = 0
+    private var bargeInRingStartSample = 0
+    private var bargeInOverflowed = false
     private var limitFired = false
     private var onLimitReached: (@Sendable () -> Void)?
     private var onAutoCommit: (@Sendable (Int) -> Void)?
@@ -254,6 +71,8 @@ final class VoicePCMBuffer: @unchecked Sendable {
     private var onSpeechDetected: (@Sendable (Bool) -> Void)?
     private var onLevel: (@Sendable (Double) -> Void)?
     private var onBargeInEvent: (@Sendable (VoiceBargeInDetector.Event) -> Void)?
+    private var onEOTProbe: (@Sendable (Double, Int) -> Void)?
+    private var onSpeechResumed: (@Sendable (Int) -> Void)?
     private var lastLevelReportUptime: TimeInterval = 0
 
     init(
@@ -265,17 +84,21 @@ final class VoicePCMBuffer: @unchecked Sendable {
         onIdleTimeout: (@Sendable () -> Void)? = nil,
         onSpeechDetected: (@Sendable (Bool) -> Void)? = nil,
         onLevel: (@Sendable (Double) -> Void)? = nil,
-        onBargeInEvent: (@Sendable (VoiceBargeInDetector.Event) -> Void)? = nil
+        onBargeInEvent: (@Sendable (VoiceBargeInDetector.Event) -> Void)? = nil,
+        onEOTProbe: (@Sendable (Double, Int) -> Void)? = nil,
+        onSpeechResumed: (@Sendable (Int) -> Void)? = nil
     ) {
         self.maxSamplesLimit = max(1, maxSamples)
-        self.endpoint = endpointConfig.map { VoiceSpeechEndpoint(config: $0) }
         self.bargeInDetector = bargeInConfig.map { VoiceBargeInDetector(config: $0) }
+        self.endpoint = endpointConfig.map { VoiceSpeechEndpoint(config: $0) }
         self.onLimitReached = onLimitReached
         self.onAutoCommit = onAutoCommit
         self.onIdleTimeout = onIdleTimeout
         self.onSpeechDetected = onSpeechDetected
         self.onLevel = onLevel
         self.onBargeInEvent = onBargeInEvent
+        self.onEOTProbe = onEOTProbe
+        self.onSpeechResumed = onSpeechResumed
     }
 
     /// Converts an `AVAudioPCMBuffer` to mono 16 kHz s16le in memory and updates VAD/level callbacks.
@@ -290,9 +113,14 @@ final class VoicePCMBuffer: @unchecked Sendable {
         var notifySpeech: ((@Sendable (Bool) -> Void), Bool)?
         var notifyLevel: ((@Sendable (Double) -> Void), Double)?
         var notifyBargeIn: ((@Sendable (VoiceBargeInDetector.Event) -> Void), VoiceBargeInDetector.Event)?
+        var notifyEOTProbe: ((@Sendable (Double, Int) -> Void), Double, Int)?
+        var notifySpeechResumed: ((@Sendable (Int) -> Void), Int)?
 
         lock.lock()
-        if sampleCount < maxSamplesLimit {
+        let sampleLimit = activeSampleLimitLocked
+        if bargeInDetector?.interrupted == true && (bargeInOverflowed || sampleCount >= sampleLimit) {
+            bargeInOverflowed = true
+        } else if sampleCount < sampleLimit {
             let mono = extractCleanMonoLocked(from: buffer)
             if !mono.isEmpty {
                 let prevSamples = sampleCount
@@ -309,7 +137,15 @@ final class VoicePCMBuffer: @unchecked Sendable {
                 }
 
                 if converted, added > 0, var bi = bargeInDetector {
-                    let event = bi.ingestInt16Stream(storage: &storage, sampleCount: &sampleCount, cursor: &endpointCursor)
+                    let event = bi.ingestInt16Stream(
+                        storage: &storage,
+                        sampleCount: &sampleCount,
+                        cursor: &endpointCursor,
+                        ringStartSample: &bargeInRingStartSample
+                    )
+                    if bi.postInterruptOverflowed {
+                        bargeInOverflowed = true
+                    }
                     bargeInDetector = bi
                     if event != .none, let cb = onBargeInEvent {
                         notifyBargeIn = (cb, event)
@@ -327,26 +163,36 @@ final class VoicePCMBuffer: @unchecked Sendable {
                         if let cb = onSpeechDetected {
                             notifySpeech = (cb, true)
                         }
+                    case .speechResumed(let revision):
+                        if let cb = onSpeechResumed {
+                            notifySpeechResumed = (cb, revision)
+                        }
                     case .speechCancelled:
                         if let cb = onSpeechDetected {
                             notifySpeech = (cb, false)
+                        }
+                    case .probeEndOfTurn(let silenceSeconds, let revision):
+                        if let cb = onEOTProbe {
+                            notifyEOTProbe = (cb, silenceSeconds, revision)
                         }
                     case .commit(let startSample):
                         if let cb = onAutoCommit {
                             notifyCommit = (cb, startSample)
                             onAutoCommit = nil
                             onIdleTimeout = nil
+                            onEOTProbe = nil
                         }
                     case .idleTimeout:
                         if let cb = onIdleTimeout {
                             notifyIdle = (cb)
                             onAutoCommit = nil
                             onIdleTimeout = nil
+                            onEOTProbe = nil
                         }
                     }
                 }
             }
-            if sampleCount >= maxSamplesLimit && !limitFired {
+            if bargeInDetector == nil, sampleCount >= maxSamplesLimit && !limitFired {
                 limitFired = true
                 notifyLimit = onLimitReached
                 onLimitReached = nil
@@ -354,16 +200,25 @@ final class VoicePCMBuffer: @unchecked Sendable {
                 onIdleTimeout = nil
             }
         }
+        if bargeInDetector?.interrupted == true, bargeInOverflowed, !limitFired {
+            limitFired = true
+            notifyLimit = onLimitReached
+            onLimitReached = nil
+            onBargeInEvent = nil
+        }
         lock.unlock()
 
         if let (cb, lvl) = notifyLevel { cb(lvl) }
         if let (cb, event) = notifyBargeIn {
             cb(event)
             if case .interrupt = event {
+                notifyLimit?()
                 return
             }
         }
         if let (cb, active) = notifySpeech { cb(active) }
+        if let (cb, revision) = notifySpeechResumed { cb(revision) }
+        if let (cb, silenceSeconds, revision) = notifyEOTProbe { cb(silenceSeconds, revision) }
         if let (cb, startSample) = notifyCommit {
             cb(startSample)
             return
@@ -394,7 +249,7 @@ final class VoicePCMBuffer: @unchecked Sendable {
                 let event = detector.ingest(rms: sqrt(energy / Double(frameLength)), sampleCount: frameLength)
                 switch event {
                 case .none: break
-                case .speechStarted, .speechCancelled: change = event
+                case .speechStarted, .speechResumed, .speechCancelled, .probeEndOfTurn: change = event
                 case .idleTimeout, .commit: return event
                 }
             }
@@ -407,28 +262,184 @@ final class VoicePCMBuffer: @unchecked Sendable {
         takeDataAndReset(fromSample: 0)
     }
 
-    /// Flushes converter and returns s16le bytes starting at `fromSample` (clamped safely to buffer bounds).
+    private var minExportSampleLocked: Int {
+        max(0, endpoint?.expiredPrefixFloorSample ?? 0)
+    }
+
+    /// Safely slices even 16-bit PCM bytes starting at `max(fromSample, minExportSampleLocked)`.
+    /// Never multiplies unbounded `Int` values (e.g. `Int.max`) and returns empty `Data()`
+    /// when the effective start is at or beyond the end of buffered samples.
+    private func sliceAvailablePCMLocked(fromSample: Int) -> Data {
+        let evenAvailable = storage.count & ~1
+        let availableSamples = evenAvailable / MemoryLayout<Int16>.size
+        let effectiveStart = max(max(0, fromSample), minExportSampleLocked)
+        guard effectiveStart < availableSamples else { return Data() }
+        let byteOffset = effectiveStart * MemoryLayout<Int16>.size
+        if byteOffset == 0 {
+            return evenAvailable == storage.count ? storage : Data(storage.prefix(evenAvailable))
+        }
+        let start = storage.index(storage.startIndex, offsetBy: byteOffset)
+        let end = storage.index(storage.startIndex, offsetBy: evenAvailable)
+        return Data(storage[start..<end])
+    }
+
+    /// Flushes converter and returns s16le bytes starting at `max(fromSample, expiredPrefixFloorSample)`.
     func takeDataAndReset(fromSample: Int) -> Data {
         lock.lock()
         defer { lock.unlock() }
         flushConverterLocked()
-        let out: Data
-        let safeStart = max(0, fromSample)
-        let byteOffset = safeStart * MemoryLayout<Int16>.size
-        if byteOffset > 0 && byteOffset < storage.count {
-            out = Data(storage.dropFirst(byteOffset))
-        } else {
-            out = storage
-        }
+        let out = sliceAvailablePCMLocked(fromSample: fromSample)
         resetLocked()
         return out
     }
 
-    /// Current VAD-suggested start sample (with pre-roll) if speech was detected, otherwise 0.
+    /// Current VAD-suggested start sample (with pre-roll) if speech was detected, or the expired-prefix floor.
     func currentTrimmedStartSample() -> Int {
         lock.lock()
         defer { lock.unlock() }
-        return endpoint?.speechDetected == true ? (endpoint?.trimmedStartSample ?? 0) : 0
+        guard let ep = endpoint else { return 0 }
+        return ep.speechDetected ? ep.trimmedStartSample : ep.expiredPrefixFloorSample
+    }
+
+    /// Non-destructive snapshot of the most recent `maxSeconds` (<= 8 s) of 16 kHz s16le PCM,
+    /// strictly bounded below by `expiredPrefixFloorSample`.
+    func snapshotRecentPCM(maxSeconds: Double = 8.0) -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        let evenAvailable = storage.count & ~1
+        let availableSamples = evenAvailable / MemoryLayout<Int16>.size
+        let floorSample = minExportSampleLocked
+        guard floorSample < availableSamples else { return Data() }
+        let boundedSeconds = max(0.1, min(8.0, maxSeconds.isFinite ? maxSeconds : 8.0))
+        let maxSamples = max(1, Int(boundedSeconds * Self.targetSampleRate))
+        let startSample = max(floorSample, availableSamples - maxSamples)
+        let startByte = startSample * MemoryLayout<Int16>.size
+        let start = storage.index(storage.startIndex, offsetBy: startByte)
+        let end = storage.index(storage.startIndex, offsetBy: evenAvailable)
+        return Data(storage[start..<end])
+    }
+
+    func extendCurrentPause(forRevision revision: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        endpoint?.extendCurrentPause(forRevision: revision)
+    }
+
+    func currentSpeechRevision() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return endpoint?.speechRevision ?? 0
+    }
+
+    func hasActiveBargeInSpeechCandidate() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !bargeInOverflowed && (bargeInDetector?.hasActiveSpeechCandidate ?? false)
+    }
+
+    func hasConfirmedBargeInInterrupt() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !bargeInOverflowed && (bargeInDetector?.hasConfirmedInterrupt ?? false)
+    }
+
+    /// Atomically verifies `expectedRevision` and the active probed pause under `lock` (the same
+    /// lock held by the audio tap thread). Commits and takes trimmed PCM once continuous silence
+    /// reached `min(smartTurnCommitDuration, silenceCommitDuration)`; if earlier, persists the
+    /// shortened `currentPauseCommitDuration` on `endpoint` and returns `nil` without teardown.
+    func tryTakeDataAndResetIfSpeechRevisionMatches(_ expectedRevision: Int) -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var ep = endpoint else {
+            return nil
+        }
+        let fromSample = ep.tryCommitProbedPause(expectedRevision: expectedRevision)
+        endpoint = ep
+        guard let fromSample else {
+            return nil
+        }
+        flushConverterLocked()
+        let out = sliceAvailablePCMLocked(fromSample: fromSample)
+        resetLocked()
+        return out
+    }
+
+    /// Promotes an active barge-in monitor accumulator in place to live recording under `lock`
+    /// with zero tap restart gap, keeping the frozen pre-roll and active converter intact.
+    func promoteBargeInToRecording(
+        endpointConfig: VoiceSpeechEndpoint.Config?,
+        onLimitReached: (@Sendable () -> Void)? = nil,
+        onAutoCommit: (@Sendable (Int) -> Void)? = nil,
+        onIdleTimeout: (@Sendable () -> Void)? = nil,
+        onSpeechDetected: (@Sendable (Bool) -> Void)? = nil,
+        onLevel: (@Sendable (Double) -> Void)? = nil,
+        onEOTProbe: (@Sendable (Double, Int) -> Void)? = nil,
+        onSpeechResumed: (@Sendable (Int) -> Void)? = nil
+    ) -> Bool {
+        lock.lock()
+        guard let detector = bargeInDetector, !bargeInOverflowed, !detector.postInterruptOverflowed else {
+            lock.unlock()
+            return false
+        }
+        let confirmedInterrupt = detector.interrupted
+        let hasLiveCandidate = detector.hasActiveSpeechCandidate
+        if !confirmedInterrupt && !hasLiveCandidate {
+            // Candidate expired before lock acquisition (e.g. during async mic permission check):
+            // start authorized normal recording in place from a clean empty buffer without restart.
+            storage.removeAll(keepingCapacity: true)
+            sampleCount = 0
+        } else if !detector.preRollFrozen {
+            let evenAvailable = min(storage.count, sampleCount * MemoryLayout<Int16>.size) & ~1
+            let offset = detector.preRollByteOffset(
+                ringStartSample: bargeInRingStartSample,
+                availableBytes: evenAvailable
+            )
+            if offset > 0 {
+                if offset >= storage.count {
+                    storage.removeAll(keepingCapacity: true)
+                } else {
+                    storage.removeFirst(offset)
+                }
+            }
+        }
+        let maxBytes = maxSamplesLimit * MemoryLayout<Int16>.size
+        let evenBytes = min(storage.count, maxBytes) & ~1
+        if storage.count > evenBytes {
+            storage.removeLast(storage.count - evenBytes)
+        }
+        sampleCount = evenBytes / MemoryLayout<Int16>.size
+        endpointCursor = sampleCount
+        let confirmedSpeech = confirmedInterrupt && sampleCount > 0
+        let promotedCandidate = (confirmedSpeech || !hasLiveCandidate)
+            ? nil
+            : detector.promotedCandidateState(sampleOffset: sampleCount)
+        let inheritedFloor = detector.noiseFloor
+        bargeInDetector = nil
+        bargeInRingStartSample = 0
+        onBargeInEvent = nil
+        limitFired = false
+        lastLevelReportUptime = 0
+        endpoint = endpointConfig.map { rawCfg in
+            var cfg = rawCfg
+            cfg.initialNoiseFloor = max(cfg.initialNoiseFloor, min(cfg.maxNoiseFloor, inheritedFloor))
+            return VoiceSpeechEndpoint(
+                config: cfg,
+                seededSpeechDetected: confirmedSpeech,
+                initialSampleOffset: sampleCount,
+                promotedCandidate: promotedCandidate
+            )
+        }
+        self.onLimitReached = onLimitReached
+        self.onAutoCommit = onAutoCommit
+        self.onIdleTimeout = onIdleTimeout
+        self.onSpeechDetected = onSpeechDetected
+        self.onLevel = onLevel
+        self.onEOTProbe = onEOTProbe
+        self.onSpeechResumed = onSpeechResumed
+        let notifyConfirmedSpeech = confirmedSpeech ? onSpeechDetected : nil
+        lock.unlock()
+        notifyConfirmedSpeech?(true)
+        return true
     }
 
     func discard() {
@@ -556,7 +567,7 @@ final class VoicePCMBuffer: @unchecked Sendable {
             let ratio = Self.targetSampleRate / sampleRate
             var offset = 0
             var failed = false
-            while offset < mono.count && sampleCount < maxSamplesLimit {
+            while offset < mono.count && sampleCount < activeSampleLimitLocked {
                 let chunkCount = min(maxInputChunk, mono.count - offset)
                 let capFrames = AVAudioFrameCount(max(64, Int(ceil(Double(chunkCount) * ratio)) + 128))
                 guard let inBuf = AVAudioPCMBuffer(pcmFormat: monoFmt, frameCapacity: AVAudioFrameCount(chunkCount)),
@@ -592,6 +603,9 @@ final class VoicePCMBuffer: @unchecked Sendable {
                 offset += chunkCount
             }
             if !failed {
+                if offset < mono.count && bargeInDetector?.interrupted == true {
+                    bargeInOverflowed = true
+                }
                 // Keep converter state intact even when a tiny fractional chunk yields 0 frames
                 // while priming the FIR filter; never duplicate it via the fallback resampler.
                 return true
@@ -683,11 +697,18 @@ final class VoicePCMBuffer: @unchecked Sendable {
         return created
     }
 
+    private var activeSampleLimitLocked: Int {
+        if let bi = bargeInDetector, bi.interrupted {
+            return min(maxSamplesLimit, bi.maxPostInterruptSamples)
+        }
+        return maxSamplesLimit
+    }
+
     private func flushConverterLocked() {
-        guard let conv = converter, sampleCount < maxSamplesLimit else { return }
+        guard let conv = converter, sampleCount < activeSampleLimitLocked else { return }
         guard let flushBuf = AVAudioPCMBuffer(pcmFormat: Self.targetFormat, frameCapacity: 4096) else { return }
         for _ in 0..<16 {
-            guard sampleCount < maxSamplesLimit else { break }
+            guard sampleCount < activeSampleLimitLocked else { break }
             flushBuf.frameLength = 0
             var convErr: NSError?
             let status = conv.convert(to: flushBuf, error: &convErr) { _, outStatus in
@@ -706,7 +727,11 @@ final class VoicePCMBuffer: @unchecked Sendable {
     private func appendConvertedLocked(_ outBuf: AVAudioPCMBuffer) {
         let produced = Int(outBuf.frameLength)
         guard produced > 0, let ptr = outBuf.int16ChannelData?[0] else { return }
-        let take = min(produced, maxSamplesLimit - sampleCount)
+        let remaining = activeSampleLimitLocked - sampleCount
+        if produced > remaining && bargeInDetector?.interrupted == true {
+            bargeInOverflowed = true
+        }
+        let take = min(produced, remaining)
         guard take > 0 else { return }
         storage.append(UnsafeRawPointer(ptr).assumingMemoryBound(to: UInt8.self),
                        count: take * MemoryLayout<Int16>.size)
@@ -714,7 +739,11 @@ final class VoicePCMBuffer: @unchecked Sendable {
     }
 
     private func appendInt16SamplesLocked(_ samples: [Int16]) {
-        let take = min(samples.count, maxSamplesLimit - sampleCount)
+        let remaining = activeSampleLimitLocked - sampleCount
+        if samples.count > remaining && bargeInDetector?.interrupted == true {
+            bargeInOverflowed = true
+        }
+        let take = min(samples.count, remaining)
         guard take > 0 else { return }
         samples.withUnsafeBufferPointer { buf in
             guard let base = buf.baseAddress else { return }
@@ -735,6 +764,8 @@ final class VoicePCMBuffer: @unchecked Sendable {
         endpoint = nil
         bargeInDetector = nil
         endpointCursor = 0
+        bargeInRingStartSample = 0
+        bargeInOverflowed = false
         limitFired = false
         onLimitReached = nil
         onAutoCommit = nil
@@ -742,6 +773,8 @@ final class VoicePCMBuffer: @unchecked Sendable {
         onSpeechDetected = nil
         onLevel = nil
         onBargeInEvent = nil
+        onEOTProbe = nil
+        onSpeechResumed = nil
         lastLevelReportUptime = 0
     }
 }
@@ -756,6 +789,9 @@ struct VoiceCaptureCallbacks {
     var requireAEC: Bool = false
     var bargeInConfig: VoiceBargeInDetector.Config?
     var onBargeInEvent: (@MainActor (VoiceBargeInDetector.Event) -> Void)?
+    var smartTurnProbeDuration: Double = 0.0
+    var onEOTProbe: (@MainActor (Double, Int) -> Void)?
+    var onSpeechResumed: (@MainActor (Int) -> Void)?
 }
 
 /// Testable microphone capture seam for Charoite Voice.
@@ -763,19 +799,32 @@ struct VoiceCaptureCallbacks {
 protocol VoiceAudioCapturing: AnyObject {
     var isCapturing: Bool { get }
     var aecEnabled: Bool { get }
+    var hasActiveBargeInSpeechCandidate: Bool { get }
+    var hasConfirmedBargeInInterrupt: Bool { get }
     func start(onLimitReached: @escaping @MainActor () -> Void) throws
     func start(callbacks: VoiceCaptureCallbacks) throws
+    func promoteToRecording(callbacks: VoiceCaptureCallbacks) -> Bool
     func stopAndTakePCM() -> Data
     func stopAndTakePCM(fromSample: Int) -> Data
+    func stopAndTakePCMIfSpeechRevisionMatches(_ expectedRevision: Int) -> Data?
+    func snapshotRecentPCM(maxSeconds: Double) -> Data
+    func extendCurrentPause(forRevision revision: Int)
     func currentTrimmedStartSample() -> Int
     func stopAndDiscard()
 }
 
 extension VoiceAudioCapturing {
     var aecEnabled: Bool { true }
+    var hasActiveBargeInSpeechCandidate: Bool { false }
+    var hasConfirmedBargeInInterrupt: Bool { false }
 
     func start(callbacks: VoiceCaptureCallbacks) throws {
         try start(onLimitReached: callbacks.onLimitReached)
+    }
+
+    func promoteToRecording(callbacks: VoiceCaptureCallbacks) -> Bool {
+        _ = callbacks
+        return false
     }
 
     func stopAndTakePCM(fromSample: Int) -> Data {
@@ -783,212 +832,19 @@ extension VoiceAudioCapturing {
         return stopAndTakePCM()
     }
 
+    func stopAndTakePCMIfSpeechRevisionMatches(_ expectedRevision: Int) -> Data? {
+        _ = expectedRevision
+        return nil
+    }
+
+    func snapshotRecentPCM(maxSeconds: Double) -> Data {
+        _ = maxSeconds
+        return Data()
+    }
+
+    func extendCurrentPause(forRevision revision: Int) { _ = revision }
+
     func currentTrimmedStartSample() -> Int { 0 }
-}
-
-/// Real macOS `AVAudioEngine` microphone capture:
-/// - Prefers hardware VoiceProcessingIO AEC.
-/// - If VoiceProcessingIO fails or is unavailable on the current microphone, discards that
-///   engine cleanly and falls back to a fresh `AVAudioEngine` without VoiceProcessingIO
-///   (`aecEnabled == false`), because the microphone stays closed during assistant speech.
-@MainActor
-final class AVEngineVoiceAudioCapture: VoiceAudioCapturing {
-    private var engine: AVAudioEngine?
-    private var pcmBuffer: VoicePCMBuffer?
-    private var tapInstalled = false
-    private var captureToken: UInt64 = 0
-    private(set) var isCapturing = false
-    private(set) var aecEnabled = false
-
-    func start(onLimitReached: @escaping @MainActor () -> Void) throws {
-        try start(callbacks: VoiceCaptureCallbacks(onLimitReached: onLimitReached))
-    }
-
-    func start(callbacks: VoiceCaptureCallbacks) throws {
-        stopAndDiscard()
-        captureToken &+= 1
-        let token = captureToken
-
-        let enableEndpoint = callbacks.onAutoCommit != nil || callbacks.onIdleTimeout != nil
-
-        // First attempt: hardware VoiceProcessingIO AEC on a fresh AVAudioEngine.
-        do {
-            try startEngine(useVoiceProcessing: true, enableEndpoint: enableEndpoint, token: token, callbacks: callbacks)
-            aecEnabled = true
-            return
-        } catch {
-            // Must discard the failed AVAudioEngine completely before fallback.
-            teardownEngine()
-            if callbacks.requireAEC {
-                throw error
-            }
-        }
-
-        // Second attempt: clean AVAudioEngine without VoiceProcessingIO (half-duplex safe).
-        try startEngine(useVoiceProcessing: false, enableEndpoint: enableEndpoint, token: token, callbacks: callbacks)
-        aecEnabled = false
-    }
-
-    private func startEngine(
-        useVoiceProcessing: Bool,
-        enableEndpoint: Bool,
-        token: UInt64,
-        callbacks: VoiceCaptureCallbacks
-    ) throws {
-        let engine = AVAudioEngine()
-        let input = engine.inputNode
-
-        if useVoiceProcessing {
-            do {
-                try input.setVoiceProcessingEnabled(true)
-            } catch {
-                engine.stop()
-                engine.reset()
-                throw VoiceAudioCaptureError.voiceProcessingUnavailable
-            }
-            guard input.isVoiceProcessingEnabled else {
-                engine.stop()
-                engine.reset()
-                throw VoiceAudioCaptureError.voiceProcessingUnavailable
-            }
-        }
-
-        let format = input.outputFormat(forBus: 0)
-        guard format.sampleRate.isFinite, format.sampleRate > 0, format.channelCount > 0 else {
-            engine.stop()
-            engine.reset()
-            throw VoiceAudioCaptureError.invalidInputFormat
-        }
-
-        var epConfig: VoiceSpeechEndpoint.Config?
-        if enableEndpoint {
-            var cfg = VoiceSpeechEndpoint.Config()
-            // Ignore the first 150 ms without AEC to avoid catching any residual audio tail.
-            cfg.ignoreInitialDuration = useVoiceProcessing ? 0.05 : 0.15
-            epConfig = cfg
-        }
-
-        let accumulator = VoicePCMBuffer(
-            endpointConfig: callbacks.bargeInConfig == nil ? epConfig : nil,
-            bargeInConfig: callbacks.bargeInConfig,
-            onLimitReached: { [weak self] in
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        guard let self, self.captureToken == token, self.isCapturing else { return }
-                        callbacks.onLimitReached()
-                    }
-                }
-            },
-            onAutoCommit: callbacks.onAutoCommit.map { cb -> (@Sendable (Int) -> Void) in
-                { [weak self] startSample in
-                    DispatchQueue.main.async {
-                        MainActor.assumeIsolated {
-                            guard let self, self.captureToken == token, self.isCapturing else { return }
-                            cb(startSample)
-                        }
-                    }
-                }
-            },
-            onIdleTimeout: callbacks.onIdleTimeout.map { cb -> (@Sendable () -> Void) in
-                { [weak self] in
-                    DispatchQueue.main.async {
-                        MainActor.assumeIsolated {
-                            guard let self, self.captureToken == token, self.isCapturing else { return }
-                            cb()
-                        }
-                    }
-                }
-            },
-            onSpeechDetected: callbacks.onSpeechDetected.map { cb -> (@Sendable (Bool) -> Void) in
-                { [weak self] active in
-                    DispatchQueue.main.async {
-                        MainActor.assumeIsolated {
-                            guard let self, self.captureToken == token, self.isCapturing else { return }
-                            cb(active)
-                        }
-                    }
-                }
-            },
-            onLevel: callbacks.onLevel.map { cb -> (@Sendable (Double) -> Void) in
-                { [weak self] level in
-                    DispatchQueue.main.async {
-                        MainActor.assumeIsolated {
-                            guard let self, self.captureToken == token, self.isCapturing else { return }
-                            cb(level)
-                        }
-                    }
-                }
-            },
-            onBargeInEvent: callbacks.onBargeInEvent.map { cb -> (@Sendable (VoiceBargeInDetector.Event) -> Void) in
-                { [weak self] event in
-                    DispatchQueue.main.async {
-                        MainActor.assumeIsolated {
-                            guard let self, self.captureToken == token, self.isCapturing else { return }
-                            cb(event)
-                        }
-                    }
-                }
-            }
-        )
-
-        // 1024 frames (~21 ms @ 48 kHz) keeps orb animation smooth and VAD onset responsive.
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
-            accumulator.append(buffer: buffer)
-        }
-        tapInstalled = true
-
-        engine.prepare()
-        do {
-            try engine.start()
-        } catch {
-            input.removeTap(onBus: 0)
-            tapInstalled = false
-            engine.stop()
-            engine.reset()
-            accumulator.discard()
-            throw VoiceAudioCaptureError.engineStartFailed(error.localizedDescription)
-        }
-
-        self.engine = engine
-        self.pcmBuffer = accumulator
-        self.isCapturing = true
-    }
-
-    func stopAndTakePCM() -> Data {
-        stopAndTakePCM(fromSample: 0)
-    }
-
-    func stopAndTakePCM(fromSample: Int) -> Data {
-        captureToken &+= 1
-        teardownEngine()
-        let data = pcmBuffer?.takeDataAndReset(fromSample: fromSample) ?? Data()
-        pcmBuffer = nil
-        return data
-    }
-
-    func currentTrimmedStartSample() -> Int {
-        pcmBuffer?.currentTrimmedStartSample() ?? 0
-    }
-
-    func stopAndDiscard() {
-        captureToken &+= 1
-        teardownEngine()
-        pcmBuffer?.discard()
-        pcmBuffer = nil
-    }
-
-    private func teardownEngine() {
-        isCapturing = false
-        if let engine {
-            if tapInstalled {
-                engine.inputNode.removeTap(onBus: 0)
-                tapInstalled = false
-            }
-            engine.stop()
-            engine.reset()
-        }
-        engine = nil
-    }
 }
 
 #endif

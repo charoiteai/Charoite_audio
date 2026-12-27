@@ -360,7 +360,10 @@ class LocalHttpTTSBackend:
     """Loopback-only OpenAI-compatible ``/v1/audio/speech`` backend (Qwen3-TTS MLX / ONNX).
 
     Enforces ``validate_loopback_url``, disables system proxies and redirects.
-    HTTP synthesis runs in ``prepare()`` outside ``SpeechOutput`` locks.
+    HTTP synthesis runs in ``prepare()`` outside ``SpeechOutput`` locks and allows
+    at most one in-flight HTTP request per instance via a non-blocking guard so
+    repeated cancels against a stalled server fall back to text without piling up
+    or blocking playback/cancellation.
     """
 
     name = "local_http"
@@ -394,54 +397,60 @@ class LocalHttpTTSBackend:
         self.samplerate = samplerate
         self.timeout_s = to
         self._session = session
+        self._inflight_lock = threading.Lock()
 
     def synthesize_pcm(self, text: str, *, cancel_event: threading.Event | None = None) -> bytes:
         """Fetch raw 16-bit mono PCM strictly from the loopback TTS endpoint."""
         safe_base = validate_loopback_url(self.base_url, field_name="voice.tts_url")
-        url = f"{safe_base}/v1/audio/speech"
-        payload: dict[str, str | float] = {
-            "model": self.model,
-            "voice": self.voice,
-            "input": text,
-            "response_format": "pcm",
-        }
-        if self.model.lower().startswith("mlx-community/qwen3-tts-"):
-            payload["lang_code"] = "russian"
-            payload["temperature"] = 0.3
-        timeout = (min(5.0, self.timeout_s), self.timeout_s)
-        if self._session is not None:
-            resp = self._session.post(
-                url,
-                json=payload,
-                stream=True,
-                timeout=timeout,
-                **privacy.proxies_for(url),
-            )
-        else:
-            resp = requests.post(
-                url,
-                json=payload,
-                stream=True,
-                timeout=timeout,
-                **privacy.proxies_for(url),
-            )
+        if not self._inflight_lock.acquire(blocking=False):
+            raise RuntimeError("local TTS busy")
         try:
-            if 300 <= resp.status_code < 400:
-                raise RuntimeError(f"local TTS refused HTTP redirect ({resp.status_code})")
-            if resp.status_code != 200:
-                raise RuntimeError(f"local TTS HTTP {resp.status_code}")
-            pcm = bytearray()
-            for block in resp.iter_content(chunk_size=16384):
-                if cancel_event is not None and cancel_event.is_set():
-                    return b""
-                pcm.extend(block)
-                if len(pcm) > self.samplerate * 120:  # 60 s, mono 16-bit
-                    raise ValueError("PCM payload too large")
-            if not pcm or len(pcm) % 2 or pcm.startswith(b"RIFF"):
-                raise ValueError("expected raw 16-bit PCM")
-            return bytes(pcm)
+            url = f"{safe_base}/v1/audio/speech"
+            payload: dict[str, str | float] = {
+                "model": self.model,
+                "voice": self.voice,
+                "input": text,
+                "response_format": "pcm",
+            }
+            if self.model.lower().startswith("mlx-community/qwen3-tts-"):
+                payload["lang_code"] = "russian"
+                payload["temperature"] = 0.3
+            timeout = (min(5.0, self.timeout_s), self.timeout_s)
+            if self._session is not None:
+                resp = self._session.post(
+                    url,
+                    json=payload,
+                    stream=True,
+                    timeout=timeout,
+                    **privacy.proxies_for(url),
+                )
+            else:
+                resp = requests.post(
+                    url,
+                    json=payload,
+                    stream=True,
+                    timeout=timeout,
+                    **privacy.proxies_for(url),
+                )
+            try:
+                if 300 <= resp.status_code < 400:
+                    raise RuntimeError(f"local TTS refused HTTP redirect ({resp.status_code})")
+                if resp.status_code != 200:
+                    raise RuntimeError(f"local TTS HTTP {resp.status_code}")
+                pcm = bytearray()
+                for block in resp.iter_content(chunk_size=16384):
+                    if cancel_event is not None and cancel_event.is_set():
+                        return b""
+                    pcm.extend(block)
+                    if len(pcm) > self.samplerate * 120:  # 60 s, mono 16-bit
+                        raise ValueError("PCM payload too large")
+                if not pcm or len(pcm) % 2 or pcm.startswith(b"RIFF"):
+                    raise ValueError("expected raw 16-bit PCM")
+                return bytes(pcm)
+            finally:
+                resp.close()
         finally:
-            resp.close()
+            self._inflight_lock.release()
 
     def prepare(self, text: str, *, cancel_event: threading.Event | None = None) -> bytes | None:
         if cancel_event is not None and cancel_event.is_set():
@@ -485,6 +494,7 @@ class _NullPlaybackHandle:
     @property
     def started_ts(self) -> float:
         return self._started_ts
+
     @property
     def stopped_confirmed(self) -> bool:
         return self.stopped and not self.active
@@ -521,6 +531,7 @@ class NullTTSBackend:
         self,
         *,
         char_duration_s: float = 0.0,
+        simulate_audible: bool = False,
         prepare_hook: Callable[[str], None] | None = None,
         stop_delay_s: float = 0.0,
         on_start: Callable[[str], None] | None = None,
@@ -528,6 +539,7 @@ class NullTTSBackend:
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.char_duration_s = float(char_duration_s)
+        self.is_audible = bool(simulate_audible)
         self.prepare_hook = prepare_hook
         self.stop_delay_s = float(stop_delay_s)
         self._on_start = on_start
@@ -610,6 +622,10 @@ class SpeechOutput:
     @property
     def backend_name(self) -> str:
         return str(getattr(self._backend, "name", ""))
+
+    @property
+    def is_audible(self) -> bool:
+        return bool(getattr(self._backend, "is_audible", self.backend_name != "null"))
 
     @property
     def is_speaking(self) -> bool:
@@ -710,10 +726,31 @@ class SpeechOutput:
             self._last_barge_in_to_silence_ms = silence_ms
         return silence_ms
 
-    def speak(
+    def prepare_text(
         self,
         epoch: int,
         text: str,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[str, Any] | None:
+        """Normalize text and run ``backend.prepare`` outside locks if epoch is still current."""
+        clean = pronunciation(text or "").strip()
+        if not clean:
+            return None
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+        with self._state_lock:
+            if self._paused_for_meeting or epoch != self._epoch:
+                return None
+        prepared = self._backend.prepare(clean, cancel_event=cancel_event)
+        if prepared is None or (cancel_event is not None and cancel_event.is_set()):
+            return None
+        return clean, prepared
+
+    def speak_prepared(
+        self,
+        epoch: int,
+        prepared: Any,
         *,
         cancel_event: threading.Event | None = None,
         meeting_probe: Callable[[], bool] | None = None,
@@ -721,22 +758,7 @@ class SpeechOutput:
         on_speaking_change: Callable[[bool], None] | None = None,
         level_interval_s: float = 0.065,
     ) -> SpeakResult:
-        """Synthesize outside locks, then atomically re-verify epoch and start playback."""
-        clean = pronunciation(text or "").strip()
-        if not clean:
-            return SpeakResult(False, False, "empty_text", epoch)
-
-        # Fast pre-synthesis check.
-        if cancel_event is not None and cancel_event.is_set():
-            return SpeakResult(False, True, "cancelled_before_prepare", epoch)
-        with self._state_lock:
-            if self._paused_for_meeting:
-                return SpeakResult(False, False, "paused_for_meeting", epoch)
-            if epoch != self._epoch:
-                return SpeakResult(False, False, "stale_epoch", epoch)
-
-        # Phase 1: prepare (e.g., HTTP PCM synthesis) OUTSIDE all locks.
-        prepared = self._backend.prepare(clean, cancel_event=cancel_event)
+        """Start an already-prepared utterance atomically under ``_playback_lock``."""
         if prepared is None or (cancel_event is not None and cancel_event.is_set()):
             return SpeakResult(False, True, "cancelled_during_prepare", epoch)
 
@@ -837,4 +859,41 @@ class SpeechOutput:
             epoch=epoch,
             first_audio_ts=started_ts,
             finished_ts=finished_ts,
+        )
+
+    def speak(
+        self,
+        epoch: int,
+        text: str,
+        *,
+        cancel_event: threading.Event | None = None,
+        meeting_probe: Callable[[], bool] | None = None,
+        on_level: Callable[[float], None] | None = None,
+        on_speaking_change: Callable[[bool], None] | None = None,
+        level_interval_s: float = 0.065,
+    ) -> SpeakResult:
+        """Synthesize outside locks, then atomically re-verify epoch and start playback."""
+        clean = pronunciation(text or "").strip()
+        if not clean:
+            return SpeakResult(False, False, "empty_text", epoch)
+
+        # Fast pre-synthesis check.
+        if cancel_event is not None and cancel_event.is_set():
+            return SpeakResult(False, True, "cancelled_before_prepare", epoch)
+        with self._state_lock:
+            if self._paused_for_meeting:
+                return SpeakResult(False, False, "paused_for_meeting", epoch)
+            if epoch != self._epoch:
+                return SpeakResult(False, False, "stale_epoch", epoch)
+
+        # Phase 1: prepare (e.g., HTTP PCM synthesis) OUTSIDE all locks.
+        prepared = self._backend.prepare(clean, cancel_event=cancel_event)
+        return self.speak_prepared(
+            epoch,
+            prepared,
+            cancel_event=cancel_event,
+            meeting_probe=meeting_probe,
+            on_level=on_level,
+            on_speaking_change=on_speaking_change,
+            level_interval_s=level_interval_s,
         )

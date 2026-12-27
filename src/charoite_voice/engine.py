@@ -18,11 +18,14 @@ import dataclasses
 import json
 import math
 import pathlib
+import queue
 import re
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
-from typing import TextIO
+from typing import Any, TextIO
+
+import numpy as np
 
 import privacy
 import threads
@@ -71,15 +74,21 @@ from charoite_voice.web_search import (
 
 FAST_SYSTEM_PROMPT = (
     "Ты Чароит. Веди непринуждённую беседу на русском, на «ты». "
-    "Говори коротко и по делу, одна-две фразы вслух без списков и воды. "
+    "Говори коротко и по делу, 1–3 короткие фразы вслух без списков и воды. "
     "Собеседник просит тему — предложи один конкретный вопрос о мире, "
     "который можно обсудить без знания его жизни. "
     "На согласие сразу ответь сам конкретным фактом или примером, без встречного вопроса. "
     "На «ещё» добавь новую деталь по контексту. На приветствие просто поздоровайся. "
+    "Если просьба неоднозначна, задай одно короткое уточнение. "
+    "Если реплика в истории помечена «[прервано пользователем]», собеседник успел услышать "
+    "только эту часть — опирайся на неё и не предполагай, что он слышал продолжение. "
     "Не приписывай человеку чувства, события и воспоминания. Не выдумывай личные и рабочие сведения. "
     "Если не уверен в факте, дате, цифре или актуальном событии — прямо скажи, что не знаешь, не додумывай. "
     "У тебя нет доступа к новостям, погоде и другим сервисам."
 )
+
+_INTERRUPTED_HISTORY_TAG = "[прервано пользователем]"
+_TTS_TEXT_ONLY = object()
 
 WEB_SYNTHESIS_SYSTEM_PROMPT = (
     "Ты Чароит. Ответь на вопрос на русском, на «ты», коротко вслух (1–2 фразы без списков), "
@@ -112,6 +121,18 @@ SYNTHESIS_SYSTEM_PROMPT = (
 
 
 _MAX_MESSAGE_CHARS = 1_281_024  # 30 seconds of 16 kHz s16le, base64 plus framing.
+
+
+def _decode_eot_pcm(raw_pcm: object) -> np.ndarray | None:
+    """Decode <= 8 s of 16 kHz s16le base64 PCM without retaining raw buffers in caller frame."""
+    if raw_pcm is None:
+        return None
+    if not isinstance(raw_pcm, str):
+        raise TypeError("pcm_s16le must be a base64 string")
+    pcm_bytes = base64.b64decode(raw_pcm, validate=True)
+    if not 2 <= len(pcm_bytes) <= 8 * 16000 * 2 or len(pcm_bytes) % 2:
+        raise ValueError("invalid pcm_s16le length")
+    return np.frombuffer(pcm_bytes, dtype="<i2").astype(np.float32) / 32768.0
 
 
 def _ndjson_lines(stream: Iterable[str]) -> Iterator[str | None]:
@@ -235,6 +256,7 @@ class TurnTelemetry:
     intent: str
     ack_text: str = ""
     answer_text: str = ""
+    heard_text: str = ""
     verdict: str = ""
     grounded: bool = True
     used_fallback: bool = False
@@ -335,6 +357,7 @@ class VoiceEngine:
         self._last_turn_intent: IntentKind | None = None
         self._session_no_lookup = False
         self._turn_counter = 0
+        self._eot_epoch = 0
         self._speech_ctrl_lock = threading.Lock()
         self._turn_lock = threading.Lock()
         self._active_cancel = threading.Event()
@@ -354,6 +377,7 @@ class VoiceEngine:
             if self._closed:
                 return
             self._closed = True
+            self._eot_epoch += 1
             self._input_cancel.set()
             self._active_cancel.set()
             self._history.clear()
@@ -400,6 +424,7 @@ class VoiceEngine:
     def _on_meeting_started(self, reason: str) -> None:
         with self._turn_lock:
             tr = self.duplex.pause_for_meeting(reason)
+            self._eot_epoch += 1
             self._input_cancel.set()
             self._active_cancel.set()
             self.stabilizer.reset()
@@ -697,15 +722,34 @@ class VoiceEngine:
             if self._is_stale(epoch, cancel_ev):
                 tel.interrupted = True
                 tel.paused_for_meeting = self.meeting_guard.is_meeting_active
+                if (
+                    intent is IntentKind.CHITCHAT
+                    and self._turn_counter == turn_id
+                    and not self._closed
+                    and not tel.paused_for_meeting
+                    and self.duplex.state is not VoiceState.PAUSED_MEETING
+                    and not tel.error
+                    and not tel.used_fallback
+                    and self.speech.is_audible
+                    and tel.heard_text
+                ):
+                    self._record_history(
+                        text,
+                        f"{tel.heard_text} {_INTERRUPTED_HISTORY_TAG}",
+                        web_public=used_web,
+                    )
+                    self._last_turn_intent = IntentKind.CHITCHAT
+                    self._work_history.clear()
                 return tel
+            history_reply = tel.heard_text if self.speech.is_audible else tel.answer_text
             if (
                 intent is IntentKind.CHITCHAT
                 and not tel.interrupted
                 and not tel.error
-                and tel.answer_text
+                and history_reply
                 and not tel.used_fallback
             ):
-                self._record_history(text, tel.answer_text, web_public=used_web)
+                self._record_history(text, history_reply, web_public=used_web)
                 self._last_turn_intent = IntentKind.CHITCHAT
                 self._work_history.clear()
             no_lookup = bool(self._session_no_lookup)
@@ -864,9 +908,8 @@ class VoiceEngine:
 
         metrics = StreamMetrics(model=self._llm.fast_model, tier="fast", epoch=epoch)
         chunker = SentenceChunker()
-        parts: list[str] = []
 
-        try:
+        def _sentence_iter() -> Iterator[str]:
             for token in self._llm.stream_chat(
                 tier="fast",
                 messages=messages,
@@ -876,26 +919,28 @@ class VoiceEngine:
                 metrics_out=metrics,
             ):
                 if self._is_stale(epoch, cancel_ev):
-                    tel.interrupted = True
-                    return used_web
+                    return
                 for sentence in chunker.feed(token):
                     spoken_sent = clean_for_speech(sentence)
-                    if not spoken_sent:
-                        continue
-                    parts.append(spoken_sent)
-                    if not self._speak_checked(epoch, spoken_sent, t_eot, tel, cancel_ev=cancel_ev):
-                        return used_web
+                    if spoken_sent:
+                        yield spoken_sent
             tail = clean_for_speech(chunker.flush())
             if tail and not self._is_stale(epoch, cancel_ev):
-                parts.append(tail)
-                self._speak_checked(epoch, tail, t_eot, tel, cancel_ev=cancel_ev)
-        except Exception as exc:  # noqa: BLE001 — isolate turn errors cleanly
-            tel.error = type(exc).__name__
-        finally:
-            tel.llm_ttft_ms = metrics.ttft_ms
-            tel.answer_text = " ".join(parts).strip()
-            if metrics.cancelled:
-                tel.interrupted = True
+                yield tail
+
+        parts, heard_parts = self._speak_sentence_stream(
+            _sentence_iter(),
+            epoch,
+            cancel_ev,
+            t_eot,
+            tel,
+            cancel_tier="fast",
+        )
+        tel.llm_ttft_ms = metrics.ttft_ms
+        tel.answer_text = " ".join(parts).strip()
+        tel.heard_text = " ".join(heard_parts).strip()
+        if metrics.cancelled:
+            tel.interrupted = True
         return used_web
 
     def _run_direct_reply(
@@ -914,7 +959,8 @@ class VoiceEngine:
         tel.used_fallback = True
         tel.answer_text = reply
         self._emit_answer(tel, cancel_ev)
-        self._speak_checked(epoch, reply, t_eot, tel, cancel_ev=cancel_ev)
+        _ok, heard_frag = self._speak_checked(epoch, reply, t_eot, tel, cancel_ev=cancel_ev)
+        tel.heard_text = heard_frag
 
     def _run_grounded_memory_turn(
         self,
@@ -955,7 +1001,8 @@ class VoiceEngine:
         ack = static_ack_for(intent, text)
         tel.ack_text = ack
         tel.eot_to_ack_ms = round((self._clock() - t_eot) * 1000.0, 2)
-        if not self._speak_checked(epoch, ack, t_eot, tel, cancel_ev=cancel_ev):
+        ack_ok, _ = self._speak_checked(epoch, ack, t_eot, tel, cancel_ev=cancel_ev)
+        if not ack_ok:
             return
         while worker.is_alive():
             if self._is_stale(epoch, cancel_ev):
@@ -988,7 +1035,8 @@ class VoiceEngine:
             tel.used_fallback = verified.used_fallback
             tel.answer_text = verified.spoken_text
             self._emit_answer(tel, cancel_ev)
-            self._speak_checked(epoch, verified.spoken_text, t_eot, tel, cancel_ev=cancel_ev)
+            _ok, heard_frag = self._speak_checked(epoch, verified.spoken_text, t_eot, tel, cancel_ev=cancel_ev)
+            tel.heard_text = heard_frag
             return
 
         if self.meeting_guard.check_once() or self._is_stale(epoch, cancel_ev):
@@ -1049,12 +1097,18 @@ class VoiceEngine:
         self._emit_answer(tel, cancel_ev)
 
         chunker = SentenceChunker()
-        for sent in chunker.feed(verified.spoken_text):
-            if not self._speak_checked(epoch, sent, t_eot, tel, cancel_ev=cancel_ev):
-                return
+        verified_sents = list(chunker.feed(verified.spoken_text))
         tail = chunker.flush()
         if tail:
-            self._speak_checked(epoch, tail, t_eot, tel, cancel_ev=cancel_ev)
+            verified_sents.append(tail)
+        _parts, heard_parts = self._speak_sentence_stream(
+            iter(verified_sents),
+            epoch,
+            cancel_ev,
+            t_eot,
+            tel,
+        )
+        tel.heard_text = " ".join(heard_parts).strip()
 
     def _emit_answer(self, tel: TurnTelemetry, cancel_ev: threading.Event) -> None:
         """Let the user verify a completed answer while speech is playing."""
@@ -1069,32 +1123,234 @@ class VoiceEngine:
                 "session_no_lookup": self._get_session_no_lookup(),
             }, cancel_ev=cancel_ev)
 
-    def _speak_checked(
+    def _speak_sentence_stream(
+        self,
+        sentences: Iterator[str],
+        epoch: int,
+        cancel_ev: threading.Event,
+        t_eot: float,
+        tel: TurnTelemetry,
+        *,
+        cancel_tier: str | None = None,
+    ) -> tuple[list[str], list[str]]:
+        """Pipeline sentence generation + TTS ``prepare()`` concurrently with active playback.
+
+        For casual chat, Qwen generates and prepares the next sentence while the current
+        sentence plays. For grounded work answers, callers pass only post-verification
+        sentences so unverified tokens can never be synthesized or spoken.
+        """
+        ready_q: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=2)
+        stop_prod = threading.Event()
+        tts_failed_ev = threading.Event()
+        if tel.error == "tts_unavailable":
+            tts_failed_ev.set()
+        parts: list[str] = []
+        heard_parts: list[str] = []
+        guard_ev = cancel_ev or self._active_cancel
+        emit_speech = (
+            self.speech.backend_name != "null"
+            and (self._event_sink is not None or self._guarded_event_sink is not None)
+        )
+        speaking_active = False
+
+        def _emit_stream_speaking(speaking: bool) -> None:
+            nonlocal speaking_active
+            if not emit_speech:
+                return
+            if speaking:
+                if not speaking_active and not self._is_stale(epoch, guard_ev):
+                    speaking_active = True
+                    self._emit({"type": "speech_state", "speaking": True, "epoch": epoch}, cancel_ev=guard_ev)
+            elif speaking_active:
+                speaking_active = False
+                if not self._is_stale(epoch, guard_ev):
+                    self._emit({"type": "speech_state", "speaking": False, "epoch": epoch}, cancel_ev=guard_ev)
+
+        def _on_sentence_speaking(speaking: bool) -> None:
+            if speaking:
+                _emit_stream_speaking(True)
+
+        def _enqueue(item: tuple[str, Any], *, force_on_stop: bool = False) -> bool:
+            while force_on_stop or not stop_prod.is_set():
+                try:
+                    ready_q.put(item, timeout=0.05)
+                    return True
+                except queue.Full:
+                    if not force_on_stop and (stop_prod.is_set() or self._is_stale(epoch, cancel_ev)):
+                        return False
+                    if force_on_stop and stop_prod.is_set():
+                        return False
+            return False
+
+        def _produce() -> None:
+            try:
+                for sent in sentences:
+                    if stop_prod.is_set() or self._is_stale(epoch, cancel_ev):
+                        break
+                    if tts_failed_ev.is_set():
+                        if not _enqueue(("item", (sent, _TTS_TEXT_ONLY))):
+                            break
+                        continue
+                    try:
+                        prep = self.speech.prepare_text(epoch, sent, cancel_event=cancel_ev)
+                    except Exception:  # noqa: BLE001 — isolate backend details from UI
+                        tts_failed_ev.set()
+                        if not _enqueue(("tts_error", sent)):
+                            break
+                        continue
+                    if prep is None:
+                        if stop_prod.is_set() or self._is_stale(epoch, cancel_ev):
+                            break
+                        if self.speech.epoch != epoch:
+                            _enqueue(("interrupted", None))
+                            break
+                        continue
+                    if not _enqueue(("item", (sent, prep[1]))):
+                        break
+            except Exception as exc:  # noqa: BLE001 — isolate stream errors cleanly
+                _enqueue(("error", type(exc).__name__))
+            finally:
+                _enqueue(("done", None), force_on_stop=True)
+
+        producer = threads.spawn(_produce, name="voice-tts-prefetch", role="process")
+        queued_next: tuple[str, Any] | None = None
+        try:
+            while True:
+                if queued_next is not None:
+                    kind, payload = queued_next
+                    queued_next = None
+                else:
+                    _emit_stream_speaking(False)
+                    try:
+                        kind, payload = ready_q.get(timeout=0.05)
+                    except queue.Empty:
+                        if self._is_stale(epoch, cancel_ev):
+                            tel.interrupted = True
+                            break
+                        if not producer.is_alive():
+                            break
+                        continue
+                if kind == "done":
+                    _emit_stream_speaking(False)
+                    break
+                if kind == "interrupted":
+                    _emit_stream_speaking(False)
+                    tel.interrupted = True
+                    break
+                if kind == "error":
+                    _emit_stream_speaking(False)
+                    tel.error = str(payload)
+                    break
+                if kind == "tts_error":
+                    tts_failed_ev.set()
+                    _emit_stream_speaking(False)
+                    sent = str(payload)
+                    tel.error = "tts_unavailable"
+                    parts.append(sent)
+                    if self.meeting_guard.check_once() or self._is_stale(epoch, cancel_ev):
+                        tel.interrupted = True
+                        break
+                    continue
+                sent, prepared = payload
+                if prepared is _TTS_TEXT_ONLY or tel.error == "tts_unavailable":
+                    _emit_stream_speaking(False)
+                    parts.append(sent)
+                    continue
+                ok, started, heard_frag = self._speak_prepared_checked(
+                    epoch,
+                    sent,
+                    prepared,
+                    t_eot,
+                    tel,
+                    cancel_ev=cancel_ev,
+                    on_speaking_change_override=_on_sentence_speaking if emit_speech else None,
+                )
+                if started or tel.error == "tts_unavailable":
+                    parts.append(sent)
+                if ok and heard_frag:
+                    heard_parts.append(heard_frag)
+                if tel.error == "tts_unavailable":
+                    tts_failed_ev.set()
+                if not ok or tel.error == "tts_unavailable":
+                    _emit_stream_speaking(False)
+                    if not ok:
+                        break
+                    continue
+                if self.meeting_guard.check_once():
+                    _emit_stream_speaking(False)
+                    tel.paused_for_meeting = True
+                    break
+                if self._is_stale(epoch, cancel_ev):
+                    _emit_stream_speaking(False)
+                    tel.interrupted = True
+                    break
+                # Keep speech_state open only when the next prepared sentence of this same turn
+                # is already ready for immediate playback; close before waiting or on non-audio items.
+                try:
+                    peek = ready_q.get_nowait()
+                except queue.Empty:
+                    _emit_stream_speaking(False)
+                    continue
+                queued_next = peek
+                next_kind, next_payload = peek
+                if next_kind != "item" or next_payload[1] is _TTS_TEXT_ONLY:
+                    _emit_stream_speaking(False)
+        finally:
+            _emit_stream_speaking(False)
+            stop_prod.set()
+            if tel.interrupted or tel.paused_for_meeting or self._is_stale(epoch, cancel_ev):
+                cancel_ev.set()
+                if cancel_tier is not None and hasattr(self._llm, "cancel_tier"):
+                    try:
+                        self._llm.cancel_tier(
+                            cancel_tier,
+                            wait_s=0.0,
+                            epoch=epoch,
+                            cancel_event=cancel_ev,
+                        )
+                    except TypeError:
+                        pass
+            while True:
+                try:
+                    ready_q.get_nowait()
+                except queue.Empty:
+                    break
+            producer.join(timeout=1.5)
+        return parts, heard_parts
+
+    def _speak_prepared_checked(
         self,
         epoch: int,
         sentence: str,
+        prepared: Any,
         t_eot: float,
         tel: TurnTelemetry,
         *,
         cancel_ev: threading.Event | None = None,
-    ) -> bool:
+        on_speaking_change_override: Callable[[bool], None] | None = None,
+    ) -> tuple[bool, bool, str]:
         if self.meeting_guard.check_once() or self.duplex.state is VoiceState.PAUSED_MEETING:
             tel.paused_for_meeting = True
-            return False
+            return False, False, ""
         if self._closed or self.duplex.epoch != epoch or (cancel_ev is not None and cancel_ev.is_set()):
             tel.interrupted = True
-            return False
+            return False, False, ""
         if tel.error == "tts_unavailable":
-            return True  # Keep the rest of this turn text-only, including after a failed acknowledgement.
+            return True, False, ""
         self.duplex.start_speaking(epoch)
         emit_speech = self.speech.backend_name != "null"
         guard_ev = cancel_ev or self._active_cancel
         on_speaking_change: Callable[[bool], None] | None = None
         on_level: Callable[[float], None] | None = None
         if emit_speech and (self._event_sink is not None or self._guarded_event_sink is not None):
-            def _emit_speaking(speaking: bool) -> None:
-                if not self._is_stale(epoch, guard_ev):
-                    self._emit({"type": "speech_state", "speaking": speaking, "epoch": epoch}, cancel_ev=guard_ev)
+            if on_speaking_change_override is not None:
+                on_speaking_change = on_speaking_change_override
+            else:
+                def _emit_speaking(speaking: bool) -> None:
+                    if not self._is_stale(epoch, guard_ev):
+                        self._emit({"type": "speech_state", "speaking": speaking, "epoch": epoch}, cancel_ev=guard_ev)
+
+                on_speaking_change = _emit_speaking
 
             def _emit_level(level: float) -> None:
                 if not self._is_stale(epoch, guard_ev):
@@ -1104,12 +1360,11 @@ class VoiceEngine:
                         drop_if_busy=True,
                     )
 
-            on_speaking_change = _emit_speaking
             on_level = _emit_level
         try:
-            res = self.speech.speak(
+            res = self.speech.speak_prepared(
                 epoch,
-                sentence,
+                prepared,
                 cancel_event=cancel_ev,
                 meeting_probe=self.meeting_guard.check_once,
                 on_level=on_level,
@@ -1117,16 +1372,50 @@ class VoiceEngine:
             )
         except Exception:  # noqa: BLE001 — no device paths or HTTP bodies in UI errors
             tel.error = "tts_unavailable"
-            return not self.meeting_guard.check_once() and not self._is_stale(epoch, guard_ev)
+            return (not self.meeting_guard.check_once() and not self._is_stale(epoch, guard_ev)), False, ""
         if res.first_audio_ts is not None and tel.eot_to_first_audio_ms is None:
             tel.eot_to_first_audio_ms = round(max(0.0, (res.first_audio_ts - t_eot) * 1000.0), 2)
         if res.reason == "paused_for_meeting":
             tel.paused_for_meeting = True
-            return False
+            return False, res.spoken, ""
         if res.interrupted or not res.spoken:
             tel.interrupted = True
-            return False
-        return True
+            return False, res.spoken, ""
+        return True, True, (sentence.strip() if self.speech.is_audible else "")
+
+    def _speak_checked(
+        self,
+        epoch: int,
+        sentence: str,
+        t_eot: float,
+        tel: TurnTelemetry,
+        *,
+        cancel_ev: threading.Event | None = None,
+    ) -> tuple[bool, str]:
+        if self.meeting_guard.check_once() or self.duplex.state is VoiceState.PAUSED_MEETING:
+            tel.paused_for_meeting = True
+            return False, ""
+        if self._closed or self.duplex.epoch != epoch or (cancel_ev is not None and cancel_ev.is_set()):
+            tel.interrupted = True
+            return False, ""
+        if tel.error == "tts_unavailable":
+            return True, ""  # Keep the rest of this turn text-only, including after a failed acknowledgement.
+        guard_ev = cancel_ev or self._active_cancel
+        try:
+            prep = self.speech.prepare_text(epoch, sentence, cancel_event=cancel_ev)
+        except Exception:  # noqa: BLE001 — no device paths or HTTP bodies in UI errors
+            tel.error = "tts_unavailable"
+            return (not self.meeting_guard.check_once() and not self._is_stale(epoch, guard_ev)), ""
+        if prep is None:
+            if self.meeting_guard.check_once() or self.duplex.state is VoiceState.PAUSED_MEETING:
+                tel.paused_for_meeting = True
+                return False, ""
+            if self._is_stale(epoch, guard_ev):
+                tel.interrupted = True
+                return False, ""
+            return True, ""
+        ok, _started, heard = self._speak_prepared_checked(epoch, sentence, prep[1], t_eot, tel, cancel_ev=cancel_ev)
+        return ok, heard
 
     def _known_entity_terms(self) -> frozenset[str]:
         getter = getattr(self._memory, "known_entity_terms", None)
@@ -1228,6 +1517,7 @@ class VoiceEngine:
         """Invalidate queued audio, an in-progress recognition, and any current reply."""
         with self._speech_ctrl_lock:
             with self._turn_lock:
+                self._eot_epoch += 1
                 self._input_cancel.set()
                 self._active_cancel.set()
                 self.stabilizer.reset()
@@ -1286,6 +1576,19 @@ class VoiceEngine:
         changed = threading.Condition()
         pending: tuple[str | bytes, threading.Event, float] | None = None
         stopping = False
+        eot_changed = threading.Condition()
+        eot_pending: tuple[int, int, str | None, float, str, np.ndarray | None] | None = None
+        eot_gen = 0
+        eot_stopping = False
+
+        def _invalidate_eot(*, stop: bool = False) -> None:
+            nonlocal eot_gen, eot_pending, eot_stopping
+            with eot_changed:
+                eot_gen += 1
+                eot_pending = None
+                if stop:
+                    eot_stopping = True
+                    eot_changed.notify()
 
         def _write(
             obj: dict,
@@ -1323,124 +1626,220 @@ class VoiceEngine:
                     del value
                     token.set()
 
+        def _process_eot() -> None:
+            """Single bounded worker for async check_eot (latest-slot only, never queues audio)."""
+            nonlocal eot_pending
+            while True:
+                with eot_changed:
+                    eot_changed.wait_for(lambda: eot_stopping or eot_pending is not None)
+                    if eot_stopping:
+                        return
+                    assert eot_pending is not None
+                    job_gen, job_eot_epoch, req_id, sil, partial_txt, audio_arr = eot_pending
+                    eot_pending = None
+                try:
+                    with self._turn_lock:
+                        aborted_before = (
+                            self._closed
+                            or self._eot_epoch != job_eot_epoch
+                            or self.duplex.state is VoiceState.PAUSED_MEETING
+                        )
+                    if aborted_before or self.meeting_guard.check_once():
+                        continue
+                    dec = self.turn_detector.check(
+                        silence_s=sil,
+                        partial_text=partial_txt,
+                        audio_16k=audio_arr,
+                    )
+                    with eot_changed:
+                        stale = eot_stopping or job_gen != eot_gen
+                    with self._turn_lock:
+                        aborted_after = (
+                            self._closed
+                            or self._eot_epoch != job_eot_epoch
+                            or self.duplex.state is VoiceState.PAUSED_MEETING
+                        )
+                    if stale or aborted_after or self.meeting_guard.check_once():
+                        continue
+                    eot_payload: dict[str, object] = {
+                        "type": "eot_result",
+                        "complete": dec.complete,
+                        "probability": float(dec.confidence),
+                        "reason": dec.reason,
+                        "required_pause_s": round(float(dec.required_pause_s), 3),
+                        "smart_turn_used": dec.reason in ("smart_turn_onnx", "smart_turn_incomplete"),
+                    }
+                    if req_id is not None:
+                        eot_payload["request_id"] = req_id
+                    _write(eot_payload)
+                except Exception:  # noqa: BLE001 — isolated EOT errors never crash voice loop
+                    continue
+                finally:
+                    del audio_arr
+
         self._guarded_event_sink = _write
         self._event_sink = lambda ev: _write(ev)
         self.start()
         worker = threads.spawn(_process, name="voice-ndjson-turn", role="process")
+        eot_worker = threads.spawn(_process_eot, name="voice-ndjson-eot", role="process")
         try:
             _write({
                 "type": "ready", "state": self.duplex.state.value, "aec_mode": self.cfg.aec_mode,
                 "meeting_active": self.meeting_guard.is_meeting_active,
                 "session_no_lookup": self._get_session_no_lookup(),
+                "smart_turn_available": self.turn_detector.smart_turn_configured,
             })
             for raw in _ndjson_lines(stdin):
-                if raw is None:
-                    _write({"type": "error", "error": "message_too_large"})
-                    continue
+                cmd: object = None
                 try:
-                    cmd = json.loads(raw)
-                except (ValueError, RecursionError):
-                    _write({"type": "error", "error": "invalid_json"})
-                    continue
-                if not isinstance(cmd, dict):
-                    _write({"type": "error", "error": "invalid_command"})
-                    continue
-                kind = cmd.get("cmd")
-                if kind == "stop":
-                    break
-                if kind == "cancel":
-                    cancel_id = cmd.get("cancel_id")
-                    if cancel_id is not None and (not isinstance(cancel_id, str) or len(cancel_id) > 128):
-                        _write({"type": "error", "error": "invalid_command"})
+                    if raw is None:
+                        _write({"type": "error", "error": "message_too_large"})
                         continue
-                    epoch, audio_stopped, no_lookup = self._cancel_input()
-                    with changed:
-                        pending = None
-                    payload: dict[str, object] = {
-                        "type": "cancelled",
-                        "epoch": epoch,
-                        "audio_stopped": audio_stopped,
-                        "session_no_lookup": no_lookup,
-                    }
-                    if cancel_id is not None:
-                        payload["cancel_id"] = cancel_id
-                    _write(payload)
-                    continue
-                if kind == "set_session_no_lookup":
-                    if cmd.get("enabled") is True:
-                        with self._turn_lock:
-                            self._session_no_lookup = True
-                            self._work_history.clear()
-                        _write({"type": "session_no_lookup", "enabled": True})
-                    else:
-                        _write({"type": "error", "error": "invalid_command"})
-                    continue
-                if kind == "status":
-                    _write({
-                        "type": "status",
-                        "state": self.duplex.state.value,
-                        "epoch": self.duplex.epoch,
-                        "meeting_active": self.meeting_guard.is_meeting_active,
-                        "session_no_lookup": self._get_session_no_lookup(),
-                        "evicted_llm": self._llm.evicted_count,
-                        "last_silence_ms": self.speech.last_barge_in_to_silence_ms,
-                    })
-                    continue
-                if self.meeting_guard.check_once():
-                    _write({"type": "error", "error": "meeting_active"})
-                    continue
-                text = cmd.get("text", "")
-                if not isinstance(text, str) or len(text) > 8192:
-                    _write({"type": "error", "error": "invalid_text"})
-                    continue
-                if kind in ("utterance", "audio"):
-                    received_at = self._clock()
-                    value: str | bytes = text
-                    if kind == "audio":
-                        try:
-                            value = base64.b64decode(cmd.get("pcm_s16le"), validate=True)
-                            if not 2 <= len(value) <= 30 * 16000 * 2 or len(value) % 2:
-                                raise ValueError
-                        except (TypeError, ValueError):
-                            _write({"type": "error", "error": "invalid_pcm"})
-                            continue
-                    if not self._input_cancel.is_set():
-                        self._cancel_input()
-                    with self._turn_lock:
-                        if self.duplex.state is VoiceState.PAUSED_MEETING:
-                            continue
-                        self._input_cancel = threading.Event()
-                    with changed:
-                        pending = (value, self._input_cancel, received_at)
-                        changed.notify()
-                    del value, cmd, raw
-                elif kind == "partial":
-                    self.handle_partial(text)
-                elif kind == "barge_in":
                     try:
-                        dur = float(cmd.get("duration_s", 0.0))
-                        rms = float(cmd.get("mic_rms", 0.05))
-                        if not (math.isfinite(dur) and dur >= 0 and 0 <= rms <= 1):
-                            raise ValueError
-                    except (TypeError, ValueError, OverflowError):
-                        _write({"type": "error", "error": "invalid_barge_in_number"})
+                        cmd = json.loads(raw)
+                    except (ValueError, RecursionError):
+                        _write({"type": "error", "error": "invalid_json"})
                         continue
-                    self.handle_barge_in(
-                        partial_text=text,
-                        speech_duration_s=dur,
-                        utterance_ended=bool(cmd.get("ended", False)),
-                        mic_rms=rms,
-                        vad_speech=bool(cmd.get("vad_speech", True)),
-                    )
-                else:
-                    _write({"type": "error", "error": "unknown_cmd"})
+                    if not isinstance(cmd, dict):
+                        _write({"type": "error", "error": "invalid_command"})
+                        continue
+                    kind = cmd.get("cmd")
+                    if kind == "stop":
+                        break
+                    if kind == "cancel":
+                        cancel_id = cmd.get("cancel_id")
+                        if cancel_id is not None and (not isinstance(cancel_id, str) or len(cancel_id) > 128):
+                            _write({"type": "error", "error": "invalid_command"})
+                            continue
+                        _invalidate_eot()
+                        epoch, audio_stopped, no_lookup = self._cancel_input()
+                        with changed:
+                            pending = None
+                        payload: dict[str, object] = {
+                            "type": "cancelled",
+                            "epoch": epoch,
+                            "audio_stopped": audio_stopped,
+                            "session_no_lookup": no_lookup,
+                        }
+                        if cancel_id is not None:
+                            payload["cancel_id"] = cancel_id
+                        _write(payload)
+                        continue
+                    if kind == "set_session_no_lookup":
+                        if cmd.get("enabled") is True:
+                            with self._turn_lock:
+                                self._session_no_lookup = True
+                                self._work_history.clear()
+                            _write({"type": "session_no_lookup", "enabled": True})
+                        else:
+                            _write({"type": "error", "error": "invalid_command"})
+                        continue
+                    if kind == "status":
+                        _write({
+                            "type": "status",
+                            "state": self.duplex.state.value,
+                            "epoch": self.duplex.epoch,
+                            "meeting_active": self.meeting_guard.is_meeting_active,
+                            "session_no_lookup": self._get_session_no_lookup(),
+                            "evicted_llm": self._llm.evicted_count,
+                            "last_silence_ms": self.speech.last_barge_in_to_silence_ms,
+                        })
+                        continue
+                    if self.meeting_guard.check_once():
+                        _write({"type": "error", "error": "meeting_active"})
+                        continue
+                    text = cmd.get("text", "")
+                    if not isinstance(text, str) or len(text) > 8192:
+                        _write({"type": "error", "error": "invalid_text"})
+                        continue
+                    if kind in ("utterance", "audio"):
+                        _invalidate_eot()
+                        received_at = self._clock()
+                        value: str | bytes | None = text
+                        try:
+                            if kind == "audio":
+                                try:
+                                    value = base64.b64decode(cmd.pop("pcm_s16le", None), validate=True)
+                                    if not 2 <= len(value) <= 30 * 16000 * 2 or len(value) % 2:
+                                        raise ValueError
+                                except (TypeError, ValueError):
+                                    _write({"type": "error", "error": "invalid_pcm"})
+                                    continue
+                            if not self._input_cancel.is_set():
+                                self._cancel_input()
+                            with self._turn_lock:
+                                if self.duplex.state is VoiceState.PAUSED_MEETING:
+                                    continue
+                                self._input_cancel = threading.Event()
+                            with changed:
+                                pending = (value, self._input_cancel, received_at)
+                                changed.notify()
+                        finally:
+                            value = None
+                    elif kind == "partial":
+                        self.handle_partial(text)
+                    elif kind == "check_eot":
+                        req_id = cmd.get("request_id")
+                        if req_id is not None and (not isinstance(req_id, str) or len(req_id) > 128):
+                            _write({"type": "error", "error": "invalid_command"})
+                            continue
+                        try:
+                            raw_sil = cmd.get("silence_s", 0.0)
+                            if isinstance(raw_sil, bool):
+                                raise TypeError
+                            sil = float(raw_sil)
+                            if not (math.isfinite(sil) and sil >= 0.0):
+                                raise ValueError
+                        except (TypeError, ValueError, OverflowError):
+                            _write({"type": "error", "error": "invalid_eot_number"})
+                            continue
+                        audio_arr: np.ndarray | None = None
+                        try:
+                            try:
+                                audio_arr = _decode_eot_pcm(cmd.pop("pcm_s16le", None))
+                            except (TypeError, ValueError):
+                                _write({"type": "error", "error": "invalid_pcm"})
+                                continue
+                            with self._turn_lock:
+                                if self._closed or self.duplex.state is VoiceState.PAUSED_MEETING:
+                                    continue
+                                cur_eot_epoch = self._eot_epoch
+                            with eot_changed:
+                                eot_gen += 1
+                                eot_pending = (eot_gen, cur_eot_epoch, req_id, sil, text, audio_arr)
+                                eot_changed.notify()
+                        finally:
+                            audio_arr = None
+                    elif kind == "barge_in":
+                        try:
+                            dur = float(cmd.get("duration_s", 0.0))
+                            rms = float(cmd.get("mic_rms", 0.05))
+                            if not (math.isfinite(dur) and dur >= 0 and 0 <= rms <= 1):
+                                raise ValueError
+                        except (TypeError, ValueError, OverflowError):
+                            _write({"type": "error", "error": "invalid_barge_in_number"})
+                            continue
+                        self.handle_barge_in(
+                            partial_text=text,
+                            speech_duration_s=dur,
+                            utterance_ended=bool(cmd.get("ended", False)),
+                            mic_rms=rms,
+                            vad_speech=bool(cmd.get("vad_speech", True)),
+                        )
+                    else:
+                        _write({"type": "error", "error": "unknown_cmd"})
+                finally:
+                    cmd = None
+                    raw = None
         finally:
+            _invalidate_eot(stop=True)
             with changed:
                 stopping = True
                 pending = None
                 changed.notify()
             self.close()  # Silence and cancel first, even when the peer disconnects at EOF.
             worker.join(timeout=0.5)
+            eot_worker.join(timeout=0.5)
             self._guarded_event_sink = None
             self._event_sink = None
         return 0

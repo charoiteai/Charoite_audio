@@ -933,3 +933,201 @@ def test_speaker_lock_never_follows_links(tmp_path, monkeypatch, kind):
         MacOSSayBackend(data_root=tmp_path).start_prepared("Стоп")
     assert original.read_text(encoding="utf-8") == "unchanged"
     assert list(outside.iterdir()) == [original]
+
+
+def test_local_http_tts_limits_stuck_inflight_across_cancels_and_recovers(monkeypatch):
+    """Repeated cancels while an HTTP TTS stream is stuck must keep <=1 in-flight request,
+    fall back to text without blocking playback/cancel, emit no stale audio, and recover."""
+    from charoite_voice.engine import VoiceEngine
+
+    stuck_entered = threading.Event()
+    release_stuck = threading.Event()
+    played_pcms: list[bytes] = []
+
+    class _FakePlayback:
+        _unconfirmed = None
+
+        def __init__(self, pcm_bytes: bytes, samplerate: int, *, started_ts: float, data_root=None):
+            _ = (samplerate, data_root)
+            self.started_ts = started_ts
+            self.stopped_confirmed = True
+            played_pcms.append(pcm_bytes)
+
+        def wait(self, timeout=None):
+            _ = timeout
+            return True
+
+        def set_ducked(self, ducked: bool) -> None:
+            _ = ducked
+
+        def stop_immediate(self) -> None:
+            self.stopped_confirmed = True
+
+    monkeypatch.setattr("charoite_voice.tts._PCMPlaybackHandle", _FakePlayback)
+
+    class _StuckResponse(_FakeResp):
+        def iter_content(self, chunk_size: int = 16384):
+            _ = chunk_size
+            stuck_entered.set()
+            release_stuck.wait(timeout=5.0)
+            yield b"\x01\x02" * 64
+
+    stuck_resp = _StuckResponse(200)
+    fresh_pcm = b"\x03\x04" * 128
+    fresh_resp = _FakeResp(200, content=fresh_pcm)
+
+    class _CountingSession:
+        def __init__(self):
+            self._lock = threading.Lock()
+            self.post_calls = 0
+            self.inflight = 0
+            self.max_inflight = 0
+
+        def post(self, url, **kwargs):
+            _ = (url, kwargs)
+            with self._lock:
+                self.post_calls += 1
+                call_num = self.post_calls
+                self.inflight += 1
+                self.max_inflight = max(self.max_inflight, self.inflight)
+            if call_num == 1:
+                class _TrackedStuck(_FakeResp):
+                    def __init__(self, inner, outer):
+                        super().__init__(200)
+                        self._inner = inner
+                        self._outer = outer
+
+                    def iter_content(self, chunk_size: int = 16384):
+                        return self._inner.iter_content(chunk_size=chunk_size)
+
+                    def close(self):
+                        if not self.closed:
+                            self.closed = True
+                            self.close_count += 1
+                            self._inner.close()
+                            with self._outer._lock:
+                                self._outer.inflight -= 1
+
+                return _TrackedStuck(stuck_resp, self)
+            if call_num == 2:
+                with self._lock:
+                    self.inflight -= 1
+                raise requests.ConnectionError("local tts restarting")
+
+            class _TrackedFresh(_FakeResp):
+                def __init__(self, inner, outer):
+                    super().__init__(200, content=inner.content)
+                    self._inner = inner
+                    self._outer = outer
+
+                def close(self):
+                    if not self.closed:
+                        self.closed = True
+                        self.close_count += 1
+                        self._inner.close()
+                        with self._outer._lock:
+                            self._outer.inflight -= 1
+
+            return _TrackedFresh(fresh_resp, self)
+
+    class _ScriptedLLM:
+        fast_model = "qwen3.5:4b"
+        deep_model = "qwen4:35b-a3b"
+        evicted_count = 0
+
+        def __init__(self, replies: list[str]):
+            self._replies = list(replies)
+            self._idx = 0
+
+        def cancel_all(self, *, wait_s: float = 0.0) -> None:
+            _ = wait_s
+
+        def cancel_tier(self, tier: str, *, wait_s: float = 0.0, **_kw) -> None:
+            _ = (tier, wait_s)
+
+        def close(self) -> None:
+            pass
+
+        def stream_chat(self, **_kw):
+            text = self._replies[self._idx]
+            self._idx += 1
+            yield text
+
+    sess = _CountingSession()
+    backend = LocalHttpTTSBackend(base_url="http://127.0.0.1:8880", session=sess)
+    llm = _ScriptedLLM([
+        "Первый зависший ответ.",
+        "Второй резервный текст.",
+        "Третий резервный текст.",
+        "Четвёртый текст при сбое.",
+        "Свежий ответ работает.",
+    ])
+    engine = VoiceEngine(
+        VoiceConfig(enabled=True, tts_backend="local_http"),
+        llm_client=llm,
+        tts_backend=backend,
+        meeting_probe=lambda: False,
+    )
+    engine.start()
+    try:
+        # 1. Start turn 1 and cancel while iter_content is stuck.
+        c1 = threading.Event()
+        box1: dict = {}
+        t1 = threading.Thread(
+            target=lambda: box1.update(tel=engine.handle_utterance("Расскажи о море", cancel_event=c1))
+        )
+        t1.start()
+        assert stuck_entered.wait(timeout=3.0)
+        c1.set()
+        engine._cancel_input()
+
+        # Non-blocking guard refuses a second concurrent synthesize_pcm immediately with exact message.
+        with pytest.raises(RuntimeError) as busy_exc:
+            backend.synthesize_pcm("Параллельный запрос")
+        assert str(busy_exc.value) == "local TTS busy"
+        assert sess.post_calls == 1 and sess.max_inflight == 1
+
+        # 2 & 3. Two more turns + cancels while turn 1 HTTP is still stuck fall back to text immediately
+        #        without opening additional HTTP requests or blocking.
+        tel2 = engine.handle_utterance("Расскажи о горах")
+        assert tel2.intent == "chitchat"
+        assert tel2.error == "tts_unavailable"
+        assert "Второй резервный текст." in tel2.answer_text
+        assert tel2.heard_text == ""
+        engine._cancel_input()
+
+        tel3 = engine.handle_utterance("Расскажи о звёздах")
+        assert tel3.intent == "chitchat"
+        assert tel3.error == "tts_unavailable"
+        assert "Третий резервный текст." in tel3.answer_text
+        assert tel3.heard_text == ""
+        engine._cancel_input()
+
+        assert sess.post_calls == 1 and sess.max_inflight == 1
+        assert played_pcms == []
+
+        # Release stuck HTTP response: cancelled turn 1 closes response, emits zero audio, frees guard.
+        release_stuck.set()
+        t1.join(timeout=5.0)
+        assert not t1.is_alive()
+        assert box1["tel"].interrupted is True
+        assert stuck_resp.closed is True
+        assert played_pcms == []
+
+        # 4. Transport error in post() also releases the guard in finally -> fallback text, no wedge.
+        tel4 = engine.handle_utterance("Расскажи о лесе")
+        assert tel4.error == "tts_unavailable"
+        assert "Четвёртый текст при сбое." in tel4.answer_text
+        assert played_pcms == []
+
+        # 5. Once released, a fresh response synthesizes and plays audio normally.
+        tel5 = engine.handle_utterance("Расскажи о солнце")
+        assert tel5.intent == "chitchat"
+        assert tel5.error == "" and tel5.interrupted is False
+        assert tel5.heard_text == "Свежий ответ работает."
+        assert played_pcms == [fresh_pcm]
+        assert fresh_resp.closed is True
+        assert sess.post_calls == 3 and sess.max_inflight == 1
+    finally:
+        release_stuck.set()
+        engine.close()
