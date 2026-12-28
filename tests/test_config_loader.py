@@ -56,7 +56,7 @@ def test_fingerprint_sees_an_edit_with_the_same_mtime(tmp_path):
 
 
 def test_fingerprint_sees_a_same_length_edit_in_place(tmp_path):
-    """Тот же inode, та же длина, прежнее время — ловит только ctime (выход n807-out9)."""
+    """Тот же inode, та же длина, прежнее время — ловит отпечаток содержимого (№807, №1569)."""
     own = _config_dir(tmp_path) / "config.yaml"
     own.write_text("llm:\n  ledger_keep_days: 7\n", encoding="utf-8")
     os.utime(own, (1_000_000, 1_000_000))
@@ -67,6 +67,73 @@ def test_fingerprint_sees_a_same_length_edit_in_place(tmp_path):
     os.utime(own, (1_000_000, 1_000_000))
     assert (own.stat().st_ino, own.stat().st_mtime) == (ino, 1_000_000)
     assert fingerprint(tmp_path, code=tmp_path) != before
+
+
+def test_fingerprint_and_ledger_see_same_length_edit_with_identical_metadata(tmp_path, monkeypatch):
+    """Детерминированная регрессия №1569: одинаковые ctime_ns, mtime_ns, size и ino
+    (коллизия внутри одного такта ФС) не скрывают правку конфига у потребителей."""
+    import config_loader
+    import model_ledger
+
+    own = _config_dir(tmp_path) / "config.yaml"
+    own.write_text("llm:\n  ledger_keep_days: 7\n", encoding="utf-8")
+    frozen = own.stat()
+
+    orig_path_stat = pathlib.Path.stat
+    orig_fstat = os.fstat
+
+    def fake_path_stat(self, *args, **kwargs):
+        if self == own:
+            return frozen
+        return orig_path_stat(self, *args, **kwargs)
+
+    def fake_fstat(fd):
+        real = orig_fstat(fd)
+        if real.st_ino == frozen.st_ino and real.st_dev == frozen.st_dev:
+            return frozen
+        return real
+
+    monkeypatch.setattr(pathlib.Path, "stat", fake_path_stat)
+    monkeypatch.setattr(config_loader.os, "fstat", fake_fstat)
+
+    fp_on = fingerprint(tmp_path, code=tmp_path)
+    assert model_ledger.switched_off(tmp_path) is False
+
+    # Правка той же длины на месте при замороженных ctime_ns/mtime_ns/size/ino: выключаем журнал
+    with open(own, "r+", encoding="utf-8") as f:
+        f.write("llm:\n  ledger_keep_days: 0\n")
+    fp_off = fingerprint(tmp_path, code=tmp_path)
+    assert fp_off != fp_on
+    assert model_ledger.switched_off(tmp_path) is True
+
+    # Обратная правка той же длины: включаем журнал обратно
+    with open(own, "r+", encoding="utf-8") as f:
+        f.write("llm:\n  ledger_keep_days: 7\n")
+    fp_back = fingerprint(tmp_path, code=tmp_path)
+    assert fp_back == fp_on
+    assert model_ledger.switched_off(tmp_path) is False
+
+
+def test_fingerprint_tracks_missing_files_and_source_switch(tmp_path):
+    """Сохраняется обработка отсутствующих файлов и смены источника config.example.yaml <-> config.yaml."""
+    данные, код = _две_папки(tmp_path)
+    fp_empty = fingerprint(данные, code=код)
+    assert fp_empty == (данные, None, None)
+
+    ex = код / "config" / "config.example.yaml"
+    ex.write_text("source: example\n", encoding="utf-8")
+    fp_example = fingerprint(данные, code=код)
+    assert fp_example != fp_empty
+    assert fp_example[1] is None and fp_example[2] is not None
+
+    own = данные / "config" / "config.yaml"
+    own.write_text("source: user\n", encoding="utf-8")
+    fp_user = fingerprint(данные, code=код)
+    assert fp_user != fp_example
+    assert fp_user[1] is not None and fp_user[2] is not None
+
+    own.unlink()
+    assert fingerprint(данные, code=код) == fp_example
 
 
 def test_user_config_wins_over_example(tmp_path):
