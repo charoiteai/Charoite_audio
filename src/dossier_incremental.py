@@ -81,6 +81,7 @@ def _check_budget() -> None:
     if guard is not None:
         stop = guard()
         if stop:
+            telemetry.refusal(telemetry.Reason.INTERRUPTED)
             raise BudgetExhausted(stop, reason=telemetry.Reason.INTERRUPTED)
 
 
@@ -90,8 +91,10 @@ def _remaining_budget_s(*, min_s: float = 5.0) -> float | None:
         return None
     rem = fn()
     if rem is not None and rem <= 0:
+        telemetry.refusal(telemetry.Reason.INTERRUPTED)
         raise BudgetExhausted("бюджет времени досье вышел", reason=telemetry.Reason.INTERRUPTED)
     if rem is not None and rem < min_s:
+        telemetry.refusal(telemetry.Reason.INTERRUPTED)
         raise BudgetExhausted(
             f"остаток бюджета ({rem:.1f} с) меньше минимального окна вызова ({min_s:.0f} с)",
             reason=telemetry.Reason.INTERRUPTED,

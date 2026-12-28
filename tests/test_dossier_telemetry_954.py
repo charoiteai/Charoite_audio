@@ -107,6 +107,54 @@ def test_each_completion_has_one_closed_outcome(provider, capsys, case, phase, r
     assert telemetry.current() is None
 
 
+@pytest.mark.parametrize("mode,phase,entries", [
+    ("guard_before", "preflight", 0),
+    ("rem_zero", "preflight", 0),
+    ("rem_tiny", "preflight", 0),
+    ("stream_timeout_overridden", "stream", 1),
+])
+def test_budget_exhausted_reports_interrupted_instead_of_unknown(provider, capsys, mode, phase, entries):
+    state = {"expired": mode == "guard_before"}
+
+    def guard():
+        return "бюджет темы досье вышел (600 с)" if state["expired"] else None
+
+    def remaining():
+        if mode == "rem_zero":
+            return 0.0
+        if mode == "rem_tiny":
+            return 2.0
+        return 100.0
+
+    def reply(*a, **k):
+        if mode == "stream_timeout_overridden":
+            state["expired"] = True
+            raise requests.Timeout(SENTINEL)
+        return SENTINEL
+
+    provider.reply = reply
+    collector = telemetry.Collector()
+    with collector.activate(), inc.budget_guard(guard, remaining_s=remaining):
+        with pytest.raises(inc.BudgetExhausted):
+            inc.local_complete(SENTINEL, LOCAL, system=SENTINEL)
+    data = aggregate(capsys)
+    assert data["adapter_stream_entries"] == entries
+    assert data["request_outcomes"] == {phase: {"interrupted": 1}}
+
+
+def test_explicit_refusal_reason_in_stream_is_preserved_over_unknown(provider, capsys):
+    def reply(*a, **k):
+        raise inc.Refused("context", reason=telemetry.Reason.CONTEXT)
+
+    provider.reply = reply
+    collector = telemetry.Collector()
+    with collector.activate():
+        with pytest.raises(inc.Refused):
+            inc.local_complete(SENTINEL, LOCAL, system=SENTINEL)
+    data = aggregate(capsys)
+    assert data["request_outcomes"] == {"stream": {"context_budget": 1}}
+
+
 def test_unknown_freeform_values_cannot_enter_projection(capsys):
     collector = telemetry.Collector()
     with collector.activate():

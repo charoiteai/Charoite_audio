@@ -17,6 +17,7 @@ Sleep-time-подход: ночью (после Tier3-ревизии) собра
 from __future__ import annotations
 
 import argparse
+from contextvars import ContextVar
 import datetime as dt
 import json
 import pathlib
@@ -232,7 +233,10 @@ def _dossier_quarantine_alert(graph: pathlib.Path) -> list[str]:
             "(пересобрать: nightly_dossier.py --full)"]
 
 
-def build_brief(graph: pathlib.Path) -> str | None:
+_BRIEF_PROJ_CACHE: ContextVar[list | None] = ContextVar("morning_brief_proj_cache", default=None)
+
+
+def build_brief(graph: pathlib.Path, *, fast: bool = False) -> str | None:
     archive = graph / "Встречи-архив"
     cores_dir = graph / "Ядра"
     if not archive.is_dir():
@@ -345,55 +349,65 @@ def build_brief(graph: pathlib.Path) -> str | None:
                 lines += ["## Потерянные хвосты (ночная ревизия)"] + tails + [link, ""]
             break
 
-    # Локальная NLI-сверка противоречий активных решений (только review, без автозамещения).
-    conflicts = []
-    try:
-        if nli.is_available():
-            proj = graphs.open_projection(graph, sync=True, min_sync_interval_s=30.0)
-            conflicts = temporal_ledger.find_decision_conflicts(
-                proj, contradict_scorer=nli.contradict_prob,
-            )
-            if conflicts:
-                lines += ["## Возможные противоречия решений (на проверку)"]
-                for c in conflicts:
-                    lines.append(
-                        f"- ({c.score:.2f}) «{c.old_entry.text[:100]}» ({c.old_entry.source}) "
-                        f"↔ «{c.new_entry.text[:100]}» ({c.new_entry.source})"
-                    )
-                lines.append("")
-    except Exception as exc:  # noqa: BLE001 — optional diagnostic layer never blocks the morning brief
-        print(f"  [nli-conflicts skipped: {type(exc).__name__}]")
+    if not fast:
+        proj = None
+        proj_out = _BRIEF_PROJ_CACHE.get()
 
-    # Wave 5 opt-in shadow proactive engine + Curiosity Loop (никогда не ломает утренний бриф).
-    try:
-        cfg = graphs.load_config()
-        if proactive_shadow_enabled(cfg):
-            proj = graphs.open_projection(graph, sync=True, min_sync_interval_s=30.0)
-            ops = proactive_ops.open_ops_store(resolve_root(__file__) / "data")
-            profile = owner_profile.read_owner_profile(graph)
-            if profile.errors:
-                print(
-                    f"morning_brief: owner profile ignored ({'; '.join(profile.errors)})",
-                    file=sys.stderr,
+        def _get_proj():
+            nonlocal proj
+            if proj is None:
+                proj = graphs.open_projection(graph, sync=True, min_sync_interval_s=30.0)
+                if proj_out is not None:
+                    proj_out.append(proj)
+            return proj
+
+        # Локальная NLI-сверка противоречий активных решений (только review, без автозамещения).
+        conflicts = []
+        try:
+            if nli.is_available():
+                conflicts = temporal_ledger.find_decision_conflicts(
+                    _get_proj(), contradict_scorer=nli.contradict_prob,
                 )
-            gid = temporal_ledger.graph_identity_hash(graph)
-            proactive.run_morning_console(
-                proj, graph_id=gid, ops=ops, profile=profile, shadow_only=True,
-            )
-            deliver_curiosity = curiosity_in_brief_enabled(cfg)
-            q_run = proactive.curiosity_questions(
-                proj,
-                graph_id=gid,
-                ops=ops,
-                profile=profile,
-                conflicts=conflicts,
-                merge_candidates=sorted(set(to_merge)),
-                shadow_only=not deliver_curiosity,
-            )
-            if deliver_curiosity and q_run.admitted:
-                lines += proactive.render_curiosity_markdown(q_run.admitted)
-    except Exception as exc:  # noqa: BLE001 — optional shadow layer never blocks the morning brief
-        print(f"  [proactive-shadow skipped: {type(exc).__name__}]")
+                if conflicts:
+                    lines += ["## Возможные противоречия решений (на проверку)"]
+                    for c in conflicts:
+                        lines.append(
+                            f"- ({c.score:.2f}) «{c.old_entry.text[:100]}» ({c.old_entry.source}) "
+                            f"↔ «{c.new_entry.text[:100]}» ({c.new_entry.source})"
+                        )
+                    lines.append("")
+        except Exception as exc:  # noqa: BLE001 — optional diagnostic layer never blocks the morning brief
+            print(f"  [nli-conflicts skipped: {type(exc).__name__}]")
+
+        # Wave 5 opt-in shadow proactive engine + Curiosity Loop (никогда не ломает утренний бриф).
+        try:
+            cfg = graphs.load_config()
+            if proactive_shadow_enabled(cfg):
+                ops = proactive_ops.open_ops_store(resolve_root(__file__) / "data")
+                profile = owner_profile.read_owner_profile(graph)
+                if profile.errors:
+                    print(
+                        f"morning_brief: owner profile ignored ({'; '.join(profile.errors)})",
+                        file=sys.stderr,
+                    )
+                gid = temporal_ledger.graph_identity_hash(graph)
+                proactive.run_morning_console(
+                    _get_proj(), graph_id=gid, ops=ops, profile=profile, shadow_only=True,
+                )
+                deliver_curiosity = curiosity_in_brief_enabled(cfg)
+                q_run = proactive.curiosity_questions(
+                    _get_proj(),
+                    graph_id=gid,
+                    ops=ops,
+                    profile=profile,
+                    conflicts=conflicts,
+                    merge_candidates=sorted(set(to_merge)),
+                    shadow_only=not deliver_curiosity,
+                )
+                if deliver_curiosity and q_run.admitted:
+                    lines += proactive.render_curiosity_markdown(q_run.admitted)
+        except Exception as exc:  # noqa: BLE001 — optional shadow layer never blocks the morning brief
+            print(f"  [proactive-shadow skipped: {type(exc).__name__}]")
 
     return "\n".join(lines)
 
@@ -403,6 +417,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--graph", type=pathlib.Path, default=None,
                     help="один граф (default: все графы vault с Встречи-архив)")
+    ap.add_argument("--fast", action="store_true",
+                    help="быстрый проход без проекции, NLI-сверки и проактивного контура (для раннего брифа ночи)")
     args = ap.parse_args()
 
     found = [args.graph.expanduser()] if args.graph else graphs.all_graphs("Встречи-архив")
@@ -413,20 +429,27 @@ def main() -> None:
         print(f"нет графов с папкой «Встречи-архив» — искал в {graphs.where()}")
         return
     for g in found:
-        brief = build_brief(g)
+        proj_cache: list = []
+        tok = _BRIEF_PROJ_CACHE.set(proj_cache)
+        try:
+            brief = build_brief(g, fast=True) if args.fast else build_brief(g)
+        finally:
+            _BRIEF_PROJ_CACHE.reset(tok)
         if brief is None:
             print(f"{g.name}: встреч нет — пропуск")
             continue
         out = g / "_Сегодня.md"
         safe_write.write_text(out, brief + "\n")   # обрыв не оставит обрезанный бриф (аудит 13.09, GLM M3)
         print(f"{g.name}: бриф записан ({out})")
+        if args.fast:
+            continue
         # Sleep-time предсборка под старт демона (связана с датой и graph_id).
         try:
             cfg = graphs.load_config()
             primary = graphs.graph_dir(cfg)
             if ((cfg.get("sufler") or {}).get("daily_graph_prep") is True
                     and primary is not None and g.resolve() == primary.resolve()):
-                proj = graphs.open_projection(g, sync=True, min_sync_interval_s=30.0)
+                proj = proj_cache[0] if proj_cache else graphs.open_projection(g, sync=True, min_sync_interval_s=30.0)
                 prep_path = resolve_root(__file__) / "data" / "meeting_prep_today.md"
                 gid = temporal_ledger.graph_identity_hash(g)
                 prep_doc = temporal_ledger.compile_meeting_prep_doc(

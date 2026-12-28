@@ -641,5 +641,261 @@ def test_failed_add_charges_elapsed_time_only(tmp_path, monkeypatch, env, failur
     assert nd._build(candidate, CFG) == 7
     assert run.built == 0
     assert (run.skipped, run.late, run.отказы) == ((1, 1, 0) if failure == "timeout" else (0, 0, 1))
+    assert run.budget_stopped == (1 if failure == "timeout" else 0)
     assert bool(run.quarantine_failures) == (failure == "rejected")
     assert (graph / CHAROITE.dossier_dir / "Шлюз.md").read_bytes() == before
+
+
+@pytest.mark.parametrize("elapsed_second,expect_stop", [
+    (210.0, True),   # 150 + 210 = 360 => remaining 240.0 == RELEVANCE_APPEND_RESERVE_S -> stop
+    (209.0, False),  # 150 + 209 = 359 => remaining 241.0 > RELEVANCE_APPEND_RESERVE_S -> continue
+])
+def test_add_relevance_reserves_append_budget_and_commits_partial_progress(
+    tmp_path, monkeypatch, env, elapsed_second, expect_stop,
+):
+    _, nd, clk, _ = env
+    g = _make_graph(
+        tmp_path, f"rel_reserve_{int(elapsed_second)}",
+        new_meetings=(
+            ("этап1кварц", "Факт один."),
+            ("этап2циркон", "Шум два."),
+            ("этап3топаз", "Факт три."),
+        ),
+    )
+    dpath = g / CHAROITE.dossier_dir / "Шлюз.md"
+    seen_rel: list[str] = []
+    seen_app: list[list[str]] = []
+
+    def fake_rel(theme, loaded, name, meta, c):
+        seen_rel.append(name)
+        if name == "этап1кварц":
+            clk.t += 150.0
+            return True
+        if name == "этап2циркон":
+            clk.t += elapsed_second
+            return False
+        clk.t += 10.0
+        return True
+
+    def fake_app(theme, cur, names, files, c, **kw):
+        seen_app.append(list(names))
+        body = cur.parsed.body
+        for n in names:
+            body = body.replace("## Как пришли", f"- Факт {n}. [[{n}]]\n\n## Как пришли")
+        return body
+
+    monkeypatch.setattr(nd.dossier_incremental, "source_relevance", fake_rel)
+    monkeypatch.setattr(nd.dossier_incremental, "append", fake_app)
+
+    out1 = nd.run_all([g], CFG, full=False, dry=False, budget_s=2400.0)
+    g1 = out1.graphs[0]
+    reloaded1 = dossier.load_dossier(dpath)
+
+    if expect_stop:
+        assert seen_rel == ["этап1кварц", "этап2циркон"]
+        assert seen_app == [["этап1кварц"]]
+        assert (g1.built, g1.late, g1.skipped, g1.budget_stopped, g1.отказы) == (1, 1, 0, 0, 0)
+        assert dossier.read_fingerprint(reloaded1) == "old-fp"
+        assert dossier.composition(reloaded1.text, schema=CHAROITE) == ["база_старт", "этап1кварц"]
+        snap1 = dossier.scan_snapshot(g, schema=CHAROITE, strict=True)
+        members = dossier.clusters(snap1.files, snap1.backlinks, schema=CHAROITE)["Шлюз"]
+        plan_next = dossier.plan(reloaded1, members, snap1, schema=CHAROITE, on_disk=False)
+        assert plan_next.action == "add"
+        # этап1кварц is already committed; этап2циркон was rejected against the old body
+        # and is intentionally re-evaluated once the body changes, while этап3топаз was deferred.
+        assert plan_next.new == ("этап2циркон", "этап3топаз")
+
+        # Next run processes only the remaining sources and seals the full fingerprint.
+        seen_rel.clear()
+        seen_app.clear()
+        out2 = nd.run_all([g], CFG, full=False, dry=False, budget_s=2400.0)
+        g2 = out2.graphs[0]
+        assert seen_rel == ["этап2циркон", "этап3топаз"]
+        assert seen_app == [["этап3топаз"]]
+        assert (g2.built, g2.late, g2.budget_stopped) == (1, 0, 0)
+        reloaded2 = dossier.load_dossier(dpath)
+        assert dossier.read_fingerprint(reloaded2) == dossier.fingerprint(members, snap1.files)
+    else:
+        assert seen_rel == ["этап1кварц", "этап2циркон", "этап3топаз"]
+        assert seen_app == [["этап1кварц", "этап3топаз"]]
+        assert (g1.built, g1.late, g1.budget_stopped) == (1, 0, 0)
+        assert dossier.read_fingerprint(reloaded1) != "old-fp"
+
+
+def test_add_relevance_truncated_validation_refusal_does_not_quarantine(tmp_path, monkeypatch, env):
+    data_root, nd, clk, wall = env
+    g = _make_graph(
+        tmp_path, "rel_trunc_refused",
+        new_meetings=(("этап1кварц", "Факт один."), ("этап2циркон", "Факт два.")),
+    )
+    dpath = g / CHAROITE.dossier_dir / "Шлюз.md"
+    before = dpath.read_bytes()
+
+    def fake_rel(theme, loaded, name, meta, c):
+        clk.t += 400.0  # remaining 200 <= 240 triggers relevance_stop before second source
+        return True
+
+    def refuse_append(*a, **k):
+        raise nd.dossier_incremental.Refused("audit", detail=nd.telemetry.Detail.AUDIT_SUPPORT_REJECTED)
+
+    monkeypatch.setattr(nd.dossier_incremental, "source_relevance", fake_rel)
+    monkeypatch.setattr(nd.dossier_incremental, "append", refuse_append)
+
+    out = nd.run_all([g], CFG, full=False, dry=False, budget_s=2400.0)
+    g1 = out.graphs[0]
+    assert (g1.built, g1.отказы, g1.budget_stopped) == (0, 1, 0)
+    assert g1.quarantine_failures == {}
+    assert nd.graphs.read_dossier_quarantine(data_root, now=wall()) == {}
+    assert dpath.read_bytes() == before
+
+
+@pytest.mark.parametrize("stop_in", ["relevance", "relevance_with_accepted", "append"])
+def test_add_budget_exhausted_commits_already_rejected_sources(tmp_path, monkeypatch, env, stop_in):
+    _, nd, clk, _ = env
+    meetings = (
+        (("этап0топаз", "Факт 0."), ("этап1кварц", "Шум."), ("этап2циркон", "Факт."))
+        if stop_in == "relevance_with_accepted"
+        else (("этап1кварц", "Шум."), ("этап2циркон", "Факт."))
+    )
+    g = _make_graph(tmp_path, f"commit_rejected_{stop_in}", new_meetings=meetings)
+    dpath = g / CHAROITE.dossier_dir / "Шлюз.md"
+    append_called = []
+
+    def fake_rel(theme, loaded, name, meta, c):
+        if name == "этап0топаз":
+            clk.t += 20.0
+            return True
+        if name == "этап1кварц":
+            clk.t += 50.0
+            return False
+        if stop_in in ("relevance", "relevance_with_accepted"):
+            clk.t += nd.TOPIC_BUDGET_S
+            nd.dossier_incremental._check_budget()
+        return True
+
+    def fake_app(theme, cur, names, files, c, **kw):
+        append_called.append(list(names))
+        clk.t += nd.TOPIC_BUDGET_S
+        nd.dossier_incremental._check_budget()
+        return cur.parsed.body
+
+    monkeypatch.setattr(nd.dossier_incremental, "source_relevance", fake_rel)
+    monkeypatch.setattr(nd.dossier_incremental, "append", fake_app)
+
+    out = nd.run_all([g], CFG, full=False, dry=False, budget_s=2400.0)
+    g1 = out.graphs[0]
+    assert (g1.built, g1.late, g1.skipped, g1.budget_stopped, g1.отказы) == (1, 1, 0, 0, 0)
+    assert append_called == ([["этап2циркон"]] if stop_in == "append" else [])
+
+    reloaded = dossier.load_dossier(dpath)
+    assert dossier.read_fingerprint(reloaded) == "old-fp"
+    assert reloaded.parsed.body == GOOD_BODY.strip()
+    assert "Первичный" in " ".join(g1.entries["Шлюз"]["ключи"]) or "согласован" in " ".join(g1.entries["Шлюз"]["ключи"])
+    snap = dossier.scan_snapshot(g, schema=CHAROITE, strict=True)
+    members = dossier.clusters(snap.files, snap.backlinks, schema=CHAROITE)["Шлюз"]
+    plan_next = dossier.plan(reloaded, members, snap, schema=CHAROITE, on_disk=False)
+    assert plan_next.action == "add"
+    expected_next = ("этап0топаз", "этап2циркон") if stop_in == "relevance_with_accepted" else ("этап2циркон",)
+    assert plan_next.new == expected_next
+
+
+def test_add_relevance_truncated_and_presplit_tail_stop_commits_verified_prefix(tmp_path, monkeypatch, env):
+    _, nd, clk, _ = env
+    large = "м" * 12_500
+    g = _make_graph(
+        tmp_path, "rel_trunc_presplit",
+        new_meetings=(
+            ("этап1кварц", large),
+            ("этап2циркон", large),
+            ("этап3топаз", large),
+        ),
+    )
+    dpath = g / CHAROITE.dossier_dir / "Шлюз.md"
+
+    def fake_rel(theme, loaded, name, meta, c):
+        if name == "этап1кварц":
+            clk.t += 100.0
+            return True
+        if name == "этап2циркон":
+            clk.t += 265.0  # remaining 235 <= 240 -> stops before этап3топаз
+            return True
+        pytest.fail("third source should not be evaluated after reserve stop")
+
+    def fake_app(theme, cur, names, files, c, **kw):
+        if names == ["этап2циркон"]:
+            clk.t += nd.TOPIC_BUDGET_S
+            nd.dossier_incremental._check_budget()
+        return _with_fact(cur, f"Факт {names[0]}.", names[0])
+
+    monkeypatch.setattr(nd.dossier_incremental, "source_relevance", fake_rel)
+    monkeypatch.setattr(nd.dossier_incremental, "append", fake_app)
+
+    out = nd.run_all([g], CFG, full=False, dry=False, budget_s=2400.0)
+    g1 = out.graphs[0]
+    assert (g1.built, g1.late, g1.budget_stopped) == (1, 1, 0)
+    reloaded = dossier.load_dossier(dpath)
+    assert dossier.composition(reloaded.text, schema=CHAROITE) == ["база_старт", "этап1кварц"]
+    assert dossier.read_fingerprint(reloaded) == "old-fp"
+
+
+@pytest.mark.parametrize("n_themes,n_ok,n_refuse,expected_rc", [
+    (3, 0, 0, 3),  # 3/3 budget-stopped, 0 built -> exit 3
+    (2, 0, 0, 0),  # 2/2 below mass threshold (3) -> exit 0
+    (4, 1, 0, 0),  # 1 built + 3 budget-stopped -> progress made -> exit 0
+    (4, 0, 2, 3),  # 2 refusals + 2 budget-stopped, 0 built -> combined stall >= 3 -> exit 3
+    (2, 0, 2, 0),  # 2 refusals + 0 budget-stopped -> existing threshold unchanged -> exit 0
+])
+def test_main_exits_3_only_on_mass_budget_stall_with_zero_built(
+    tmp_path, monkeypatch, env, n_themes, n_ok, n_refuse, expected_rc,
+):
+    _, nd, clk, _ = env
+    g = tmp_path / "stall_graph"
+    for d in ("Ядра", "Встречи", CHAROITE.dossier_dir):
+        (g / d).mkdir(parents=True, exist_ok=True)
+    for idx in range(n_themes):
+        t = f"Тема{idx}"
+        (g / "Ядра" / f"{t}.md").write_text(f"# {t}\nОписание.\n", encoding="utf-8")
+        (g / "Встречи" / f"база{idx}.md").write_text(
+            f"# База {idx}\nУпоминание [[Ядра/{t}]].\n", encoding="utf-8",
+        )
+        (g / "Встречи" / f"встр{idx}.md").write_text(
+            f"# Встреча {idx}\nУпоминание [[Ядра/{t}]].\n", encoding="utf-8",
+        )
+
+    calls = {"n": 0}
+
+    def fake_gen(theme, members, files, c, *, temperature=None, fell_back=None):
+        calls["n"] += 1
+        if calls["n"] <= n_ok:
+            clk.t += 10.0
+            return GOOD_BODY
+        if calls["n"] <= n_ok + n_refuse:
+            clk.t += 10.0
+            raise nd.dossier_incremental.Refused("format", detail=nd.telemetry.Detail.FORMAT_REFUSED)
+        clk.t += nd.TOPIC_BUDGET_S
+        nd.dossier_incremental._check_budget()
+        return GOOD_BODY
+
+    monkeypatch.setattr(nd, "generate", fake_gen)
+    monkeypatch.setattr(nd, "cfg", lambda: CFG)
+    monkeypatch.setattr(sys, "argv", ["nightly_dossier.py", "--graph", str(g), "--budget-s", "7200"])
+    assert nd.main() == expected_rc
+
+
+def test_rebuild_budget_stop_tracks_budget_stopped_only_when_model_called(tmp_path, monkeypatch, env):
+    _, nd, clk, _ = env
+    g = _make_graph(tmp_path, "rebuild_bs", existing=False)
+    run0, (cand0,) = nd._scan(g, False, "2026-09-10", "s1")
+    monkeypatch.setattr(nd, "generate", lambda *a, **k: pytest.fail("must not call model"))
+    assert nd._build(cand0, CFG, lock_wait=lambda: 0, budget_check=lambda: TOPIC) is None
+    assert run0.budget_stopped == 0
+
+    run1, (cand1,) = nd._scan(g, False, "2026-09-10", "s1")
+
+    def boom(*a, **k):
+        clk.t += 10.0
+        raise nd.dossier_incremental.BudgetExhausted(TOPIC)
+
+    monkeypatch.setattr(nd, "generate", boom)
+    assert nd._build(cand1, CFG, lock_wait=lambda: 0, budget_check=lambda: None) == 10.0
+    assert run1.budget_stopped == 1

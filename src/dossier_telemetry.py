@@ -431,11 +431,16 @@ def observe_request(refusal_type: type[Exception]):
                 return result
             except BaseException as exc:
                 if isinstance(exc, refusal_type):
-                    reason = request.reason or {
-                        Phase.PREFLIGHT: Reason.PREFLIGHT,
-                        Phase.CONTRACT: Reason.CONTRACT,
-                        Phase.FALLBACK: Reason.CONTRACT,
-                    }.get(request.phase, Reason.UNKNOWN)
+                    explicit = getattr(exc, "reason", None)
+                    reason = (
+                        request.reason
+                        or (explicit if isinstance(explicit, Reason) else None)
+                        or {
+                            Phase.PREFLIGHT: Reason.PREFLIGHT,
+                            Phase.CONTRACT: Reason.CONTRACT,
+                            Phase.FALLBACK: Reason.CONTRACT,
+                        }.get(request.phase, Reason.UNKNOWN)
+                    )
                 else:
                     reason = request.reason or exception_reason(exc)
                 raise
