@@ -5,6 +5,14 @@ All notable changes to Charoite are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.106.1](https://github.com/charoiteai/Charoite_audio/compare/v0.106.0...v0.106.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* **ci:** reject incomplete macOS release uploads on automatic retries ([#1052](https://github.com/charoiteai/Charoite_audio/issues/1052)) ([1b4a88d](https://github.com/charoiteai/Charoite_audio/commit/1b4a88d22c30ff2dc7222789b2312dd330ac6216))
+* **nightly:** preserve dossier budget progress, report stalls, and reuse morning brief projection ([4013095](https://github.com/charoiteai/Charoite_audio/commit/4013095ba3b7f2bfbbc2f8e31b6fe200b77d1781))
+
 ## [0.106.0](https://github.com/charoiteai/Charoite_audio/compare/v0.105.0...v0.106.0) (2026-12-27)
 
 
