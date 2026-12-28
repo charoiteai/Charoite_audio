@@ -385,6 +385,89 @@ def test_dossier_refusals_are_not_a_success_or_model_silence(tmp_path, code):
     assert ("досье(отказы-сборки) досье" in s["failed"]) == (code == 4)
 
 
+def test_dossier_budget_stall_marks_night_failed_with_zero_rc(tmp_path):
+    """Если все попытки досье оборвались по бюджету и ничего не собралось (код 3),
+    nightly.json фиксирует failed с меткой досье(бюджет), а не ложный ok."""
+    result = _run(tmp_path, _stub_exit("nightly_dossier.py", 3))
+    assert result.returncode == 0, result.stdout + result.stderr
+    s = _status(tmp_path)
+    assert s["state"] == "failed", s
+    assert "досье(бюджет)" in s["failed"], s
+    assert "остановлены по бюджету" in result.stdout
+
+
+def test_early_morning_brief_passes_fast_and_final_runs_full(tmp_path):
+    """Ранний бриф запускается с --fast, а итоговый — полным проходом без --fast."""
+    (tmp_path / "logs").mkdir(parents=True, exist_ok=True)
+    r = _run(tmp_path, LOG_ARGV)
+    assert r.returncode == 0, r.stdout + r.stderr
+    brief_calls = [
+        line for line in (tmp_path / "logs" / "argv.log").read_text(encoding="utf-8").splitlines()
+        if "morning_brief.py" in line
+    ]
+    assert len(brief_calls) == 2, brief_calls
+    assert "--fast" in brief_calls[0].split(), brief_calls
+    assert "--fast" not in brief_calls[1].split(), brief_calls
+
+
+def test_morning_brief_reuses_single_projection_and_fast_skips_heavy_passes(tmp_path, monkeypatch):
+    """Полный бриф открывает SQLite-проекцию один раз на граф (общую для NLI,
+    proactive и daily_graph_prep); --fast пропускает все три тяжёлых слоя."""
+    g = tmp_path / "vault" / "Work"
+    m = g / "Встречи-архив" / "2026-12-27 — Синк"
+    m.mkdir(parents=True)
+    (m / "Саммари.md").write_text("# Синк\n\n## Суть\nКороткий итог.\n", encoding="utf-8")
+
+    open_calls = []
+    nli_calls = []
+    proactive_calls = []
+    prep_calls = []
+
+    class _FakeProj:
+        pass
+
+    monkeypatch.setattr(morning_brief, "resolve_root", lambda _f: tmp_path)
+    monkeypatch.setattr(morning_brief.graphs, "load_config", lambda: {
+        "sufler": {"graph_dir": str(g), "proactive_shadow": True, "daily_graph_prep": True},
+    })
+    monkeypatch.setattr(morning_brief.graphs, "graph_dir", lambda _c: g)
+    monkeypatch.setattr(morning_brief.graphs, "open_projection",
+                        lambda graph, **kw: open_calls.append((graph, kw)) or _FakeProj())
+    monkeypatch.setattr(morning_brief.nli, "is_available", lambda: True)
+    monkeypatch.setattr(morning_brief.temporal_ledger, "find_decision_conflicts",
+                        lambda proj, **kw: nli_calls.append(proj) or [])
+    monkeypatch.setattr(morning_brief.proactive_ops, "open_ops_store", lambda _d: object())
+    monkeypatch.setattr(morning_brief.proactive, "run_morning_console",
+                        lambda proj, **kw: proactive_calls.append(("console", proj)))
+    monkeypatch.setattr(morning_brief.proactive, "curiosity_questions",
+                        lambda proj, **kw: proactive_calls.append(("curiosity", proj))
+                        or type("R", (), {"admitted": ()})())
+    monkeypatch.setattr(morning_brief.temporal_ledger, "compile_meeting_prep_doc",
+                        lambda proj, **kw: prep_calls.append(proj) or "# Prep\n")
+
+    # 1) Full pass: exactly ONE open_projection call shared by NLI, proactive, and daily prep.
+    monkeypatch.setattr(sys, "argv", ["morning_brief.py", "--graph", str(g)])
+    morning_brief.main()
+    assert len(open_calls) == 1
+    assert len(nli_calls) == 1
+    assert len(proactive_calls) == 2
+    assert len(prep_calls) == 1
+    assert nli_calls[0] is proactive_calls[0][1] is proactive_calls[1][1] is prep_calls[0]
+    assert (g / "_Сегодня.md").exists()
+    assert (tmp_path / "data" / "meeting_prep_today.md").exists()
+
+    # 2) Fast pass: ZERO projection/NLI/proactive/prep calls, brief still written.
+    open_calls.clear()
+    nli_calls.clear()
+    proactive_calls.clear()
+    prep_calls.clear()
+    (g / "_Сегодня.md").unlink()
+    monkeypatch.setattr(sys, "argv", ["morning_brief.py", "--graph", str(g), "--fast"])
+    morning_brief.main()
+    assert open_calls == [] and nli_calls == [] and proactive_calls == [] and prep_calls == []
+    assert (g / "_Сегодня.md").exists()
+
+
 def test_sudden_death_leaves_a_failure_not_a_forever_running(tmp_path):
     """set -e выносит скрипт из любой необработанной команды: статус не
     должен остаться «идёт» навсегда — это поломка под видом работы."""

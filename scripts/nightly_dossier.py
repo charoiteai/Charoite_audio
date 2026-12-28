@@ -275,6 +275,7 @@ class _GraphRun:
         # Раздельно, иначе ночь с занятым графом выглядит как «всё без
         # изменений» (круг-2 по PR #438, DS Minor 9).
         self.unchanged = self.over_limit = self.locked = self.late = 0
+        self.budget_stopped = 0   # попыток с моделью, оборванных по бюджету с нулевым коммитом
         self.changed = self.broken_manual = 0
         self.labeled = 0          # метка в теле при тех же источниках — эту ночь не трогаем
         self.revised = 0          # тело правила облачная ревизия (`ревизия:` в шапке) — не пересобираем
@@ -611,6 +612,9 @@ def _should_presplit(loaded: dossier.DossierLoad, accepted: list[str], files: di
 # Потолок времени внутри одной темы при ограниченном бюджете шага (№1306):
 # не сжигает весь 40-минутный прогон на одной тяжёлой теме и не карантинит при обрыве.
 TOPIC_BUDGET_S = 600.0
+# Резерв внутри бюджета темы на фазу append после source_relevance: при длинной очереди
+# новых источников не даёт source_relevance сжечь весь бюджет темы в ноль без коммита.
+RELEVANCE_APPEND_RESERVE_S = 240.0
 
 
 def _append_sequential(theme: str, loaded: dossier.DossierLoad, accepted: list[str],
@@ -746,42 +750,72 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT, *,
     if decision.action == "add":
         with dossier_incremental.budget_guard(budget_check, remaining_s=remaining_s), \
              dossier_incremental.batch_audit_mode(True):
+            relevance_stop: dossier_incremental.BudgetExhausted | None = None
+            relevance_budget_exhausted = False
             try:
                 accepted, rejected = [], []
                 # Judge independently and finish every source before candidate
                 # generation: a bad candidate cannot reject any source.
-                for name in decision.new:
-                    with telemetry.stage(telemetry.Stage.SOURCE_RELEVANCE):
-                        relevant = dossier_incremental.source_relevance(theme, loaded, name, g.files[name], c)
-                        if type(relevant) is not bool:
-                            raise dossier_incremental.Refused(
-                                "source relevance did not return a literal boolean",
-                                detail=telemetry.Detail.RELEVANCE_INCOMPLETE,
+                for idx, name in enumerate(decision.new):
+                    if idx > 0 and accepted and remaining_s is not None:
+                        rem = remaining_s()
+                        if rem is not None and rem <= RELEVANCE_APPEND_RESERVE_S:
+                            relevance_stop = dossier_incremental.BudgetExhausted(
+                                f"резерв бюджета темы на добавку (осталось {rem:.0f} с)",
+                                reason=telemetry.Reason.INTERRUPTED,
                             )
+                            break
+                    try:
+                        with telemetry.stage(telemetry.Stage.SOURCE_RELEVANCE):
+                            relevant = dossier_incremental.source_relevance(theme, loaded, name, g.files[name], c)
+                            if type(relevant) is not bool:
+                                raise dossier_incremental.Refused(
+                                    "source relevance did not return a literal boolean",
+                                    detail=telemetry.Detail.RELEVANCE_INCOMPLETE,
+                                )
+                    except dossier_incremental.BudgetExhausted as exc:
+                        if rejected:
+                            relevance_stop = exc
+                            relevance_budget_exhausted = True
+                            break
+                        raise
                     (accepted if relevant else rejected).append(name)
-                committed_accepted = accepted
-                if accepted:
-                    split = _should_presplit(loaded, accepted, g.files)
-                    if not split:
-                        try:
-                            body = dossier_incremental.append(theme, loaded, accepted, g.files, c)
-                        except dossier_incremental.BudgetExhausted:
-                            raise
-                        except dossier_incremental.Refused as exc:
-                            split = len(accepted) > 1 and (
-                                exc.reason == telemetry.Reason.CONTEXT
-                                or _refusal_detail(exc) in _SPLITTABLE_DETAILS
-                            )
-                            if not split:
+                committed_accepted = [] if relevance_budget_exhausted else accepted
+                if committed_accepted:
+                    try:
+                        split = _should_presplit(loaded, committed_accepted, g.files)
+                        if not split:
+                            try:
+                                body = dossier_incremental.append(theme, loaded, committed_accepted, g.files, c)
+                            except dossier_incremental.BudgetExhausted:
                                 raise
-                    if split:
-                        committed_accepted = []
-                        tail_stop: list[Exception] = []
-                        body = _append_sequential(theme, loaded, accepted, g.files, c,
-                                                  committed=committed_accepted, stop_exc=tail_stop)
-                        # Only budget exhaustion can return a prefix. Validation failures propagate.
-                        if tail_stop:
-                            partial_progress = (len(committed_accepted), len(accepted), tail_stop[0])
+                            except dossier_incremental.Refused as exc:
+                                split = len(committed_accepted) > 1 and (
+                                    exc.reason == telemetry.Reason.CONTEXT
+                                    or _refusal_detail(exc) in _SPLITTABLE_DETAILS
+                                )
+                                if not split:
+                                    raise
+                        if split:
+                            src_batch = committed_accepted
+                            committed_accepted = []
+                            tail_stop: list[Exception] = []
+                            body = _append_sequential(theme, loaded, src_batch, g.files, c,
+                                                      committed=committed_accepted, stop_exc=tail_stop)
+                            # Only budget exhaustion can return a prefix. Validation failures propagate.
+                            if tail_stop:
+                                total_n = len(decision.new) if relevance_stop is not None else len(src_batch)
+                                partial_progress = (len(committed_accepted), total_n, tail_stop[0])
+                    except dossier_incremental.BudgetExhausted as exc:
+                        if rejected:
+                            committed_accepted = []
+                            body = ""
+                            partial_progress = (len(rejected), len(decision.new), exc)
+                        else:
+                            raise
+                if not partial_progress and relevance_stop is not None:
+                    done_n = len(committed_accepted) if committed_accepted else len(rejected)
+                    partial_progress = (done_n, len(decision.new), relevance_stop)
                 with telemetry.stage(telemetry.Stage.APPEND_COMMIT):
                     text = _append_result(loaded, body if committed_accepted else None,
                                           committed_accepted, rejected, g, fp, partial=bool(partial_progress))
@@ -795,13 +829,14 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT, *,
                 print(f"  ⏹ {theme}: остановлено по бюджету ({e}) — без карантина, продолжим позже")
                 g.skipped += 1
                 g.late += 1
+                g.budget_stopped += 1
                 return clock() - g0
             except Exception as e:  # noqa: BLE001
                 with _commit_section():
                     g.отказы += 1
                     if isinstance(e, dossier_incremental.Refused):
                         q_detail = _refusal_detail(e)
-                        if q_detail in _QUARANTINABLE_DETAILS and topic_key and input_key:
+                        if relevance_stop is None and q_detail in _QUARANTINABLE_DETAILS and topic_key and input_key:
                             g.quarantine_failures[topic_key] = (g.graph_key, input_key, q_detail.value)
                 if isinstance(e, dossier_incremental.Refused):
                     if e.detail is not None:
@@ -872,6 +907,8 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT, *,
                 print(f"  … {theme}: ответ не по формату (температура {temperature})")
                 body = ""
         if budget_stopped:
+            if called_model:
+                g.budget_stopped += 1
             return (clock() - g0) if called_model else None
     if not body and decision.action != "add":
         # Брак дважды подряд — тот же отказ, что и исключение: тема
@@ -951,10 +988,11 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT, *,
             print(f"  ✗ {theme}: копия прежнего досье не сделана ({e}) — не перезаписываю")
             return gen_s
         stored_fp = dossier.read_fingerprint(loaded) if partial_progress else fp
+        body_for_keys = body if body else loaded.parsed.body
         entry = {
             "тема": theme, "файл": f"{CHAROITE.dossier_dir}/{theme}.md",
             "источников": len(entry_members), "собрано": g.today, "отпечаток": stored_fp,
-            "ключи": dossier.keywords(theme + " " + " ".join(entry_members) + " " + body),
+            "ключи": dossier.keywords(theme + " " + " ".join(entry_members) + " " + body_for_keys),
         }
         try:
             input_refusal = _input_refusal(g, theme, members, loaded, decision, captured)
@@ -987,7 +1025,7 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT, *,
               f"(остановлено по бюджету: {stop}) — без карантина, остаток на следующую ночь")
     if copy is not None:
         print(f"  копия прежнего досье: {CHAROITE.dossier_dir}/.backup/{g.stamp}/")
-    print(f"  ✓ {g.graph.name} · {theme}: {len(entry_members)} источников, {len(body)} зн., {gen_s:.0f}с")
+    print(f"  ✓ {g.graph.name} · {theme}: {len(entry_members)} источников, {len(body_for_keys)} зн., {gen_s:.0f}с")
     return gen_s
 
 
@@ -1357,7 +1395,13 @@ def main() -> int:
         print(f"⚠️ скан не удался: {', '.join(result.scan_failed)}")
     if is_mass_refusal(попыток, отказов):
         return 4 if result.scan_failed else 2   # 4 — и то и другое (выход out3 №621)
-    return 1 if result.scan_failed or any(g.index_failed for g in result.graphs) else 0
+    if result.scan_failed or any(g.index_failed for g in result.graphs):
+        return 1
+    budget_stopped = sum(g.budget_stopped for g in result.graphs)
+    if total == 0 and budget_stopped and is_mass_refusal(попыток, отказов + budget_stopped):
+        print(f"⏹ ни одно досье не собрано: {budget_stopped} из {попыток} попыток остановлено по бюджету")
+        return 3
+    return 0
 
 
 if __name__ == "__main__":
