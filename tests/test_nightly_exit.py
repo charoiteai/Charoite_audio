@@ -468,6 +468,60 @@ def test_morning_brief_reuses_single_projection_and_fast_skips_heavy_passes(tmp_
     assert (g / "_Сегодня.md").exists()
 
 
+def test_morning_brief_decision_conflicts_renders_both_long_quotes_without_model(tmp_path, monkeypatch):
+    """Секция противоречий решений в build_brief режет до 100 символов обе цитаты
+    (старую и новую), не теряя вторую цитату и не вызывая реальную модель."""
+    g = tmp_path / "vault" / "Work"
+    m = g / "Встречи-архив" / "2026-12-27 — Синк"
+    m.mkdir(parents=True)
+    (m / "Саммари.md").write_text("# Синк\n\n## Суть\nКороткий итог.\n", encoding="utf-8")
+
+    old_prefix = "Старое решение по очереди обновлений: " + "А" * 62
+    new_prefix = "Новое решение по расписанию релизов: " + "Б" * 63
+    assert len(old_prefix) == 100 and len(new_prefix) == 100
+    assert old_prefix != new_prefix
+    old_text = old_prefix + "ХВОСТ_СТАРОГО_РЕШЕНИЯ"
+    new_text = new_prefix + "ХВОСТ_НОВОГО_РЕШЕНИЯ"
+
+    conflict = morning_brief.temporal_ledger.DecisionConflict(
+        old_entry=morning_brief.temporal_ledger.FactEntry(
+            kind="decision",
+            text=old_text,
+            valid_from="2026-12-20",
+            source="[[2026-12-20 — Архитектура]]",
+        ),
+        new_entry=morning_brief.temporal_ledger.FactEntry(
+            kind="decision",
+            text=new_text,
+            valid_from="2026-12-27",
+            source="[[2026-12-27 — Синк]]",
+        ),
+        score=0.87,
+        action="review",
+    )
+
+    monkeypatch.setattr(morning_brief.graphs, "load_config", lambda: {"sufler": {}})
+    monkeypatch.setattr(morning_brief.graphs, "open_projection", lambda *_a, **_kw: object())
+    monkeypatch.setattr(morning_brief.nli, "is_available", lambda: True)
+    monkeypatch.setattr(
+        morning_brief.temporal_ledger,
+        "find_decision_conflicts",
+        lambda _proj, **_kw: [conflict],
+    )
+
+    brief = morning_brief.build_brief(g, fast=False)
+    assert brief is not None
+    lines = brief.splitlines()
+    assert "## Возможные противоречия решений (на проверку)" in lines
+    expected_line = (
+        f"- (0.87) «{old_prefix}» ([[2026-12-20 — Архитектура]]) "
+        f"↔ «{new_prefix}» ([[2026-12-27 — Синк]])"
+    )
+    assert expected_line in lines
+    assert "ХВОСТ_СТАРОГО_РЕШЕНИЯ" not in brief
+    assert "ХВОСТ_НОВОГО_РЕШЕНИЯ" not in brief
+
+
 def test_sudden_death_leaves_a_failure_not_a_forever_running(tmp_path):
     """set -e выносит скрипт из любой необработанной команды: статус не
     должен остаться «идёт» навсегда — это поломка под видом работы."""
