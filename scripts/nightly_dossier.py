@@ -756,8 +756,8 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT, *,
                 accepted, rejected = [], []
                 # Judge independently and finish every source before candidate
                 # generation: a bad candidate cannot reject any source.
-                for idx, name in enumerate(decision.new):
-                    if idx > 0 and accepted and remaining_s is not None:
+                for name in decision.new:
+                    if accepted and remaining_s is not None:
                         rem = remaining_s()
                         if rem is not None and rem <= RELEVANCE_APPEND_RESERVE_S:
                             relevance_stop = dossier_incremental.BudgetExhausted(

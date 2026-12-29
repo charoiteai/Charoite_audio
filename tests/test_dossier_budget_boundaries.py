@@ -838,6 +838,111 @@ def test_add_relevance_truncated_and_presplit_tail_stop_commits_verified_prefix(
     assert dossier.read_fingerprint(reloaded) == "old-fp"
 
 
+@pytest.mark.parametrize("relevance_stopped,expected_fraction,unexpected_fraction", [
+    (True, "1/3", "1/2"),
+    (False, "1/2", "1/3"),
+])
+def test_add_presplit_partial_progress_denominator_tracks_relevance_stop(
+    tmp_path, monkeypatch, env, capsys,
+    relevance_stopped, expected_fraction, unexpected_fraction,
+):
+    _, nd, clk, _ = env
+    large = "м" * 12_500
+    g = _make_graph(
+        tmp_path, f"rel_denom_{int(relevance_stopped)}",
+        new_meetings=(
+            ("этап1кварц", large),
+            ("этап2циркон", large),
+            ("этап3топаз", large),
+        ),
+    )
+    dpath = g / CHAROITE.dossier_dir / "Шлюз.md"
+    seen_rel: list[str] = []
+
+    def fake_rel(theme, loaded, name, meta, c):
+        seen_rel.append(name)
+        if relevance_stopped:
+            if name == "этап1кварц":
+                clk.t += 100.0
+                return True
+            if name == "этап2циркон":
+                clk.t += 265.0  # remaining 235 <= 240 -> stops before этап3топаз
+                return True
+            pytest.fail("third source must not be judged after relevance reserve stop")
+        clk.t += 10.0
+        return name != "этап3топаз"
+
+    def fake_app(theme, cur, names, files, c, **kw):
+        if names == ["этап2циркон"]:
+            clk.t += nd.TOPIC_BUDGET_S
+            nd.dossier_incremental._check_budget()
+        return _with_fact(cur, f"Факт {names[0]}.", names[0])
+
+    monkeypatch.setattr(nd.dossier_incremental, "source_relevance", fake_rel)
+    monkeypatch.setattr(nd.dossier_incremental, "append", fake_app)
+
+    out = nd.run_all([g], CFG, full=False, dry=False, budget_s=2400.0)
+    stdout = capsys.readouterr().out
+    g1 = out.graphs[0]
+
+    assert seen_rel == (
+        ["этап1кварц", "этап2циркон"] if relevance_stopped
+        else ["этап1кварц", "этап2циркон", "этап3топаз"]
+    )
+    assert f"частичный прогресс {expected_fraction} источников" in stdout
+    assert f"частичный прогресс {unexpected_fraction} источников" not in stdout
+    assert (g1.built, g1.late, g1.skipped, g1.budget_stopped, g1.отказы) == (1, 1, 0, 0, 0)
+    reloaded = dossier.load_dossier(dpath)
+    assert dossier.composition(reloaded.text, schema=CHAROITE) == ["база_старт", "этап1кварц"]
+    assert dossier.read_fingerprint(reloaded) == "old-fp"
+
+
+def test_add_relevance_reserve_waits_for_accepted_source_even_with_low_remaining(
+    tmp_path, monkeypatch, env,
+):
+    _, nd, clk, _ = env
+    g = _make_graph(
+        tmp_path, "rel_reserve_empty_accepted",
+        new_meetings=(
+            ("этап1кварц", "Шум один."),
+            ("этап2циркон", "Факт два."),
+            ("этап3топаз", "Факт три."),
+        ),
+    )
+    dpath = g / CHAROITE.dossier_dir / "Шлюз.md"
+    seen_rel: list[str] = []
+    seen_app: list[list[str]] = []
+
+    def fake_rel(theme, loaded, name, meta, c):
+        seen_rel.append(name)
+        if name == "этап1кварц":
+            # Consumes enough time that remaining (200s) <= RELEVANCE_APPEND_RESERVE_S (240s),
+            # but accepted is still empty, so the next source must still be evaluated.
+            clk.t += 400.0
+            return False
+        if name == "этап2циркон":
+            clk.t += 10.0
+            return True
+        pytest.fail("third source must be deferred once accepted is non-empty and remaining <= reserve")
+
+    def fake_app(theme, cur, names, files, c, **kw):
+        seen_app.append(list(names))
+        return _with_fact(cur, f"Факт {names[0]}.", names[0])
+
+    monkeypatch.setattr(nd.dossier_incremental, "source_relevance", fake_rel)
+    monkeypatch.setattr(nd.dossier_incremental, "append", fake_app)
+
+    out = nd.run_all([g], CFG, full=False, dry=False, budget_s=2400.0)
+    g1 = out.graphs[0]
+
+    assert seen_rel == ["этап1кварц", "этап2циркон"]
+    assert seen_app == [["этап2циркон"]]
+    assert (g1.built, g1.late, g1.skipped, g1.budget_stopped, g1.отказы) == (1, 1, 0, 0, 0)
+    reloaded = dossier.load_dossier(dpath)
+    assert dossier.composition(reloaded.text, schema=CHAROITE) == ["база_старт", "этап2циркон"]
+    assert dossier.read_fingerprint(reloaded) == "old-fp"
+
+
 @pytest.mark.parametrize("n_themes,n_ok,n_refuse,expected_rc", [
     (3, 0, 0, 3),  # 3/3 budget-stopped, 0 built -> exit 3
     (2, 0, 0, 0),  # 2/2 below mass threshold (3) -> exit 0
