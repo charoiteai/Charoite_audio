@@ -16,8 +16,8 @@
 
 Примеры:
     .venv/bin/python scripts/rename_speaker.py 2026-08-03_1130 --list-json
-    .venv/bin/python scripts/rename_speaker.py 2026-08-03_1130 --map "Собеседник 1=Иван Петров" --plan-json
-    .venv/bin/python scripts/rename_speaker.py 2026-08-03_1130 --map "Собеседник 1=Иван Петров" --yes
+    .venv/bin/python scripts/rename_speaker.py 2026-08-03_1130 --map "Собеседник 1=Участник А" --plan-json
+    .venv/bin/python scripts/rename_speaker.py 2026-08-03_1130 --map "Собеседник 1=Участник А" --yes
 """
 
 from __future__ import annotations
@@ -37,7 +37,9 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 import channel_labels  # noqa: E402
 import charoite_paths  # noqa: E402
 from charoite_paths import resolve_root  # noqa: E402
-from charoite_graph import safe_write  # noqa: E402
+from charoite_graph import graph_projection, safe_write  # noqa: E402
+from charoite_graph.graph_schema import PLAIN  # noqa: E402
+from charoite_schema import CHAROITE  # noqa: E402
 import debrief_pipeline  # noqa: E402
 import file_locks  # noqa: E402
 import graphs  # noqa: E402
@@ -479,6 +481,17 @@ def apply_plan(
                         safe_write.copy_if_changed(src_minutes, docs_minutes)
                     except OSError as e:
                         warnings.append(f"копия минуток в Документации не обновилась: {e}")
+
+            data_dir = _root() / "data"
+            for cache_sub in ("graph_projection", "voice_cache"):
+                try:
+                    graph_projection.sync_graph_caches(
+                        data_dir / cache_sub,
+                        graph,
+                        schemas=(CHAROITE, PLAIN),
+                    )
+                except OSError as e:
+                    warnings.append(f"кэш проекции {cache_sub} не синхронизирован: {e}")
 
         try:
             MeetingStatusStore(_root()).refresh_names(live)
