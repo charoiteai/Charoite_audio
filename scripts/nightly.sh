@@ -122,14 +122,19 @@ if [ "${CHAROITE_SLOT:-}" = 1 ]; then
   esac
 fi
 
+# Связка текущего запуска с logs/dossier_telemetry.json без пользовательских
+# данных: по несовпадению run_id видно, что телеметрия досье от прошлой ночи.
+NIGHTLY_RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$-${RANDOM}"
+export CHAROITE_NIGHTLY_RUN_ID="$NIGHTLY_RUN_ID"
+
 # Пишем статус в любом случае — в том числе если прогон оборвут на середине:
 # незавершённый прогон это тоже факт, и человек должен его увидеть.
 write_status() {
   local state="$1"
   # «идёт» — не итог: после него статус ещё обязан быть переписан.
   [ "$state" = running ] || { STATUS_DONE=1; SLEPT_S=$(slept_seconds); }   # и для interrupted (GLM r1)
-  printf '{"started":"%s","finished":"%s","state":"%s","rc":%s,"failed":"%s","slept_s":%s}\n' \
-    "$STARTED" "$(date '+%F %T')" "$state" "$rc" "$FAILED" "${SLEPT_S:-0}" > "$STATUS"
+  printf '{"started":"%s","finished":"%s","state":"%s","rc":%s,"failed":"%s","slept_s":%s,"run_id":"%s"}\n' \
+    "$STARTED" "$(date '+%F %T')" "$state" "$rc" "$FAILED" "${SLEPT_S:-0}" "$NIGHTLY_RUN_ID" > "$STATUS"
 }
 # Заголовок шага со временем: по нему видно, сколько съел предыдущий, — без
 # этого «долго» и «встало» в логе выглядят одинаково.
@@ -150,7 +155,7 @@ skip_late() { echo "⏭️ $1 пропущен: время ночного про
 # write_status затирает «interrupted» на «ok» — прогон продолжал держать
 # машину после явного требования остановиться, и состояние «прервана» было
 # недостижимо через сигнал вовсе (аудит ночи 26.08, GLM Critical 1).
-trap 'write_status interrupted; exit 143' INT TERM
+trap 'rc=143; write_status interrupted; exit "$rc"' INT TERM
 # set -e выносит скрипт из любой необработанной команды, и статус остался бы
 # «идёт» навсегда — поломка, замаскированная под работу.
 trap '[ "$STATUS_DONE" = 1 ] || { rc=1; write_status failed; }' EXIT

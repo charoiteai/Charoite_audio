@@ -62,6 +62,7 @@ def env(tmp_path, monkeypatch):
             return base_dt + dt.timedelta(seconds=step)
 
     monkeypatch.delenv(nd.live_gate.NIGHTLY_UNTIL_ENV, raising=False)
+    monkeypatch.delenv("CHAROITE_NIGHTLY_RUN_ID", raising=False)
     monkeypatch.setattr(nd, "clock", clk)
     monkeypatch.setattr(nd, "wall_clock", wall)
     monkeypatch.setattr(nd, "datetime", _AdvancingDatetime)
@@ -136,15 +137,16 @@ NIGHT = "до конца ночи — только время шагов пос�
 ])
 def test_drive_uses_earliest_deadline(tmp_path, monkeypatch, env, budget, night, elapsed, remaining, reason):
     _, nd, clk, wall = env
-    _, queue = _stub_queue(nd, tmp_path, ("Т1",))
+    _, queue = _stub_queue(nd, tmp_path, ("Т1", "Т2", "Т3"))
     if night is not None:
         monkeypatch.setenv(nd.live_gate.NIGHTLY_UNTIL_ENV, str(wall.t + nd.live_gate.NIGHT_TAIL_S + night))
     seen = []
 
     def probe(cand, c, lock_wait, *, budget_check, remaining_s):
-        clk.t += elapsed
-        wall.t += elapsed
-        seen.append((remaining_s(), budget_check()))
+        if cand.theme == "Т1":
+            clk.t += elapsed
+            wall.t += elapsed
+            seen.append((remaining_s(), budget_check()))
         return elapsed
 
     monkeypatch.setattr(nd, "_build", probe)
@@ -154,52 +156,95 @@ def test_drive_uses_earliest_deadline(tmp_path, monkeypatch, env, budget, night,
 
 def test_drive_resets_topic_budget_window_for_each_candidate(tmp_path, monkeypatch, env):
     _, nd, clk, _ = env
-    _, cands = _stub_queue(nd, tmp_path, ("Т1", "Т2"))
+    _, cands = _stub_queue(nd, tmp_path, ("Т1", "Т2", "Т3", "Т4"))
     second: dict[str, object] = {}
+    t2_budget = 1900.0 / nd.TOPIC_QUEUE_SHARE_DIVISOR
 
     def fake_build(cand, c, lock_wait, *, budget_check=None, remaining_s=None):
         if cand.theme == "Т1":
             clk.t += 500.0
             return 500.0
-        # T2 starts at t=1500; +200s => 700s since started, but only 200s into T2
-        clk.t += 200.0
-        second["mid_rem"] = remaining_s()
-        second["mid_chk"] = budget_check()
-        clk.t += nd.TOPIC_BUDGET_S - 200.0
-        second["end_chk"] = budget_check()
-        return 100.0
+        if cand.theme == "Т2":
+            # T2 starts at t=1500 (step_rem=1900, 3 topics left => t2_budget); +200s into T2
+            clk.t += 200.0
+            second["mid_rem"] = remaining_s()
+            second["mid_chk"] = budget_check()
+            clk.t += t2_budget - 200.0
+            second["end_chk"] = budget_check()
+            return 100.0
+        return 0.0
 
     monkeypatch.setattr(nd, "_build", fake_build)
     clk.t = 1000.0
     nd._drive(cands, CFG, full=False, dry=False, limit=None, budget_s=2400.0, started=1000.0)
 
-    assert second["mid_rem"] == pytest.approx(nd.TOPIC_BUDGET_S - 200.0)
+    assert second["mid_rem"] == pytest.approx(t2_budget - 200.0)
     assert second["mid_chk"] is None
-    assert second["end_chk"] == f"бюджет темы досье вышел ({nd.TOPIC_BUDGET_S:.0f} с)"
+    assert second["end_chk"] == f"бюджет темы досье вышел ({t2_budget:.0f} с)"
 
 
-@pytest.mark.parametrize("elapsed,budget,attempts", [(None, 60, 0), (100, 150, 1)])
-def test_drive_counts_only_started_attempts(tmp_path, monkeypatch, env, elapsed, budget, attempts):
+@pytest.mark.parametrize(
+    "elapsed,budget,completed,attempts,expected_seen,expected_after,expected_g,expected_snap",
+    [
+        (None, 60, False, 0, [("Т1", 60)], [(30, None)], (0, 2, 2, 0, 0), (0, 0, 0)),
+        (100, 139, False, 1, [("Т1", 139)], [(39, None)], (1, 1, 2, 0, 0), (0, 1, 0)),
+        (100, 140, False, 2, [("Т1", 140), ("Т2", 40)], [(40, None), (0, STEP)], (1, 1, 2, 0, 1), (0, 1, 1)),
+        (100, 150, False, 2, [("Т1", 150), ("Т2", 50)], [(50, None), (0, STEP)], (1, 1, 2, 0, 1), (0, 1, 1)),
+        (100, 150, True, 1, [("Т1", 150)], [(50, None)], (1, 1, 1, 0, 0), (1, 0, 0)),
+    ],
+)
+def test_drive_counts_only_started_attempts(
+    tmp_path, monkeypatch, env, elapsed, budget, completed, attempts,
+    expected_seen, expected_after, expected_g, expected_snap,
+):
     _, nd, clk, _ = env
     g, queue = _stub_queue(nd, tmp_path, ("Т1", "Т2"))
+    started = clk.t
     seen = []
+    after = []
 
-    def stop(cand, *args, **kwargs):
-        seen.append(cand.theme)
-        clk.t += elapsed or 30
-        cand.g.skipped += 1
-        cand.g.late += 1
-        return elapsed
+    def stop(cand, *args, budget_check, remaining_s):
+        rem = remaining_s()
+        assert rem is not None
+        seen.append((cand.theme, rem))
+        step = 30 if elapsed is None else min(elapsed, rem)
+        clk.t += step
+        reason = budget_check()
+        after.append((remaining_s(), reason))
+        if elapsed is None:
+            cand.g.skipped += 1
+            cand.g.late += 1
+            return None
+        if reason is not None:
+            with nd.dossier_incremental.budget_guard(budget_check, remaining_s=remaining_s):
+                with pytest.raises(nd.dossier_incremental.BudgetExhausted, match=STEP):
+                    nd.dossier_incremental._check_budget()
+            cand.g.skipped += 1
+            cand.g.late += 1
+            cand.g.budget_stopped += 1
+            return step
+        cand.g.built += 1
+        if not completed:
+            cand.g.late += 1
+        return step
 
     monkeypatch.setattr(nd, "_build", stop)
     collector = nd.telemetry.Collector()
     with collector.activate():
-        assert nd._drive(queue, CFG, full=False, dry=False, limit=None, budget_s=budget, started=clk.t) == attempts
-    assert seen == ["Т1"]
-    assert (g.skipped, g.late, g.отказы) == (2, 2, 0)
+        assert nd._drive(queue, CFG, full=False, dry=False, limit=None, budget_s=budget, started=started) == attempts
+    assert seen == expected_seen
+    assert after == expected_after
+    assert clk.t - started <= budget
+    assert (g.built, g.skipped, g.late, g.отказы, g.budget_stopped) == expected_g
+    exp_full, exp_partial, exp_budget_stopped = expected_snap
     snapshot = collector.snapshot()
+    assert snapshot["topics_started"] == snapshot["topics_completed"] == len(expected_seen)
     assert snapshot["legacy_attempts"] == attempts
-    assert snapshot["committed_topics"] == snapshot["final_refusals"] == 0
+    assert snapshot["committed_topics"] == exp_full + exp_partial
+    assert snapshot["committed_full_topics"] == exp_full
+    assert snapshot["committed_partial_topics"] == exp_partial
+    assert snapshot["budget_stopped_topics"] == exp_budget_stopped
+    assert snapshot["final_refusals"] == 0 and snapshot["final_reasons"] == {}
 
 
 @pytest.mark.parametrize("started", [False, True])
@@ -242,7 +287,7 @@ def test_rebuild_budget_exhausted_inside_generate_never_quarantines_across_runs(
 
     monkeypatch.setattr(nd, "generate", fake_generate)
     for _ in range(2):
-        r = nd.run(g, CFG, full=False, dry=False, limit=None, budget_s=2400.0)
+        r = nd.run(g, CFG, full=False, dry=False, limit=None, budget_s=600.0)
         assert r["пропущено"] == 1 and r["не_успели"] == 1
         assert r["отказы"] == 0 and r["собрано"] == 0 and r["карантин"] == 0
 
@@ -288,7 +333,7 @@ def test_add_budget_exhausted_zero_progress_never_retries_or_quarantines(tmp_pat
     monkeypatch.setattr(nd.dossier_incremental, "append", fake_append)
 
     for _ in range(2):
-        r = nd.run(g, CFG, full=False, dry=False, limit=None, budget_s=2400.0)
+        r = nd.run(g, CFG, full=False, dry=False, limit=None, budget_s=600.0)
         assert r["пропущено"] == 1 and r["не_успели"] == 1
         assert r["отказы"] == 0 and r["собрано"] == 0 and r["карантин"] == 0
 
@@ -365,12 +410,17 @@ def test_add_presplit_partial_commit_on_budget_updates_counters_entries_and_comp
 
                 patch.setattr(nd.safe_write, "write_text", interrupt_write)
             with pytest.raises(SystemExit) as exc:
-                nd.run_all([g], CFG, full=False, dry=False, budget_s=2400.0)
+                nd.run_all([g], CFG, full=False, dry=False, budget_s=600.0)
         assert exc.value.code == 143 and out1.attempts == 1
         assert key in out1.graphs[0].quarantine_clears
     else:
-        out1 = nd.run_all([g], CFG, full=False, dry=False, budget_s=2400.0)
+        out1 = nd.run_all([g], CFG, full=False, dry=False, budget_s=600.0)
     g1 = out1.graphs[0]
+    snap = out1.telemetry.snapshot()
+    assert snap["committed_topics"] == snap["committed_partial_topics"] == snap["legacy_attempts"] == 1
+    assert snap["committed_full_topics"] == snap["budget_stopped_topics"] == 0
+    assert snap["topics_completed"] == int(interrupt_at is None)
+    assert snap["topics_interrupted"] == int(interrupt_at is not None)
 
     assert calls_run1 == [["этап1кварц"], ["этап2циркон"]]
     assert g1.built == 1 and g1.late == 1 and g1.skipped == 0 and g1.отказы == 0
@@ -647,8 +697,8 @@ def test_failed_add_charges_elapsed_time_only(tmp_path, monkeypatch, env, failur
 
 
 @pytest.mark.parametrize("elapsed_second,expect_stop", [
-    (210.0, True),   # 150 + 210 = 360 => remaining 240.0 == RELEVANCE_APPEND_RESERVE_S -> stop
-    (209.0, False),  # 150 + 209 = 359 => remaining 241.0 > RELEVANCE_APPEND_RESERVE_S -> continue
+    (60.0, True),   # 40 + 60 = 100 from 340 => remaining 240.0 == RELEVANCE_APPEND_RESERVE_S -> stop
+    (59.0, False),  # 40 + 59 = 99 from 340 => remaining 241.0 > RELEVANCE_APPEND_RESERVE_S -> continue
 ])
 def test_add_relevance_reserves_append_budget_and_commits_partial_progress(
     tmp_path, monkeypatch, env, elapsed_second, expect_stop,
@@ -669,7 +719,7 @@ def test_add_relevance_reserves_append_budget_and_commits_partial_progress(
     def fake_rel(theme, loaded, name, meta, c):
         seen_rel.append(name)
         if name == "этап1кварц":
-            clk.t += 150.0
+            clk.t += 40.0
             return True
         if name == "этап2циркон":
             clk.t += elapsed_second
@@ -687,7 +737,7 @@ def test_add_relevance_reserves_append_budget_and_commits_partial_progress(
     monkeypatch.setattr(nd.dossier_incremental, "source_relevance", fake_rel)
     monkeypatch.setattr(nd.dossier_incremental, "append", fake_app)
 
-    out1 = nd.run_all([g], CFG, full=False, dry=False, budget_s=2400.0)
+    out1 = nd.run_all([g], CFG, full=False, dry=False, budget_s=340.0)
     g1 = out1.graphs[0]
     reloaded1 = dossier.load_dossier(dpath)
 
@@ -782,7 +832,7 @@ def test_add_budget_exhausted_commits_already_rejected_sources(tmp_path, monkeyp
     monkeypatch.setattr(nd.dossier_incremental, "source_relevance", fake_rel)
     monkeypatch.setattr(nd.dossier_incremental, "append", fake_app)
 
-    out = nd.run_all([g], CFG, full=False, dry=False, budget_s=2400.0)
+    out = nd.run_all([g], CFG, full=False, dry=False, budget_s=600.0)
     g1 = out.graphs[0]
     assert (g1.built, g1.late, g1.skipped, g1.budget_stopped, g1.отказы) == (1, 1, 0, 0, 0)
     assert append_called == ([["этап2циркон"]] if stop_in == "append" else [])
@@ -814,10 +864,10 @@ def test_add_relevance_truncated_and_presplit_tail_stop_commits_verified_prefix(
 
     def fake_rel(theme, loaded, name, meta, c):
         if name == "этап1кварц":
-            clk.t += 100.0
+            clk.t += 50.0
             return True
         if name == "этап2циркон":
-            clk.t += 265.0  # remaining 235 <= 240 -> stops before этап3топаз
+            clk.t += 315.0  # remaining 235 <= 240 -> stops before этап3топаз
             return True
         pytest.fail("third source should not be evaluated after reserve stop")
 
@@ -830,7 +880,7 @@ def test_add_relevance_truncated_and_presplit_tail_stop_commits_verified_prefix(
     monkeypatch.setattr(nd.dossier_incremental, "source_relevance", fake_rel)
     monkeypatch.setattr(nd.dossier_incremental, "append", fake_app)
 
-    out = nd.run_all([g], CFG, full=False, dry=False, budget_s=2400.0)
+    out = nd.run_all([g], CFG, full=False, dry=False, budget_s=600.0)
     g1 = out.graphs[0]
     assert (g1.built, g1.late, g1.budget_stopped) == (1, 1, 0)
     reloaded = dossier.load_dossier(dpath)
@@ -863,10 +913,10 @@ def test_add_presplit_partial_progress_denominator_tracks_relevance_stop(
         seen_rel.append(name)
         if relevance_stopped:
             if name == "этап1кварц":
-                clk.t += 100.0
+                clk.t += 50.0
                 return True
             if name == "этап2циркон":
-                clk.t += 265.0  # remaining 235 <= 240 -> stops before этап3топаз
+                clk.t += 315.0  # remaining 235 <= 240 -> stops before этап3топаз
                 return True
             pytest.fail("third source must not be judged after relevance reserve stop")
         clk.t += 10.0
@@ -881,7 +931,7 @@ def test_add_presplit_partial_progress_denominator_tracks_relevance_stop(
     monkeypatch.setattr(nd.dossier_incremental, "source_relevance", fake_rel)
     monkeypatch.setattr(nd.dossier_incremental, "append", fake_app)
 
-    out = nd.run_all([g], CFG, full=False, dry=False, budget_s=2400.0)
+    out = nd.run_all([g], CFG, full=False, dry=False, budget_s=600.0)
     stdout = capsys.readouterr().out
     g1 = out.graphs[0]
 
@@ -932,7 +982,7 @@ def test_add_relevance_reserve_waits_for_accepted_source_even_with_low_remaining
     monkeypatch.setattr(nd.dossier_incremental, "source_relevance", fake_rel)
     monkeypatch.setattr(nd.dossier_incremental, "append", fake_app)
 
-    out = nd.run_all([g], CFG, full=False, dry=False, budget_s=2400.0)
+    out = nd.run_all([g], CFG, full=False, dry=False, budget_s=600.0)
     g1 = out.graphs[0]
 
     assert seen_rel == ["этап1кварц", "этап2циркон"]
@@ -977,9 +1027,8 @@ def test_main_exits_3_only_on_mass_budget_stall_with_zero_built(
         if calls["n"] <= n_ok + n_refuse:
             clk.t += 10.0
             raise nd.dossier_incremental.Refused("format", detail=nd.telemetry.Detail.FORMAT_REFUSED)
-        clk.t += nd.TOPIC_BUDGET_S
-        nd.dossier_incremental._check_budget()
-        return GOOD_BODY
+        clk.t += 10.0
+        raise nd.dossier_incremental.BudgetExhausted("бюджет темы досье вышел")
 
     monkeypatch.setattr(nd, "generate", fake_gen)
     monkeypatch.setattr(nd, "cfg", lambda: CFG)

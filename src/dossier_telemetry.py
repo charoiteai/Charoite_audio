@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from enum import Enum
 from functools import wraps
 import json
+import re
 
 import requests
 
@@ -196,10 +197,21 @@ _request: ContextVar[_Request | None] = ContextVar("dossier_telemetry_request", 
 _topic: ContextVar[_Topic | None] = ContextVar("dossier_telemetry_topic", default=None)
 
 
+_RUN_ID_RE = re.compile(r"\A[0-9]{8}T[0-9]{6}Z-[0-9]{1,10}-[0-9]{1,10}\Z")
+
+
+def sanitize_run_id(value: object) -> str | None:
+    """Keep only the exact generated nightly run_id format; drop whitespace and arbitrary text."""
+    if not isinstance(value, str):
+        return None
+    return value if _RUN_ID_RE.fullmatch(value) else None
+
+
 class Collector:
-    def __init__(self):
+    def __init__(self, *, nightly_run_id: str | None = None):
         self.topics = self.completed_topics = self.interrupted_topics = 0
         self.legacy_attempts = self.committed_topics = self.final_refusals = 0
+        self.committed_full_topics = self.committed_partial_topics = self.budget_stopped_topics = 0
         self.requests = self.stream_entries = 0
         self.outcomes = Counter()
         self.final_reasons = Counter()
@@ -207,12 +219,16 @@ class Collector:
         self.interrupted = False
         self.scan_failed = self.index_failed = self.scanned_topics = self.scan_refusals = 0
         self.quarantined_topics = 0
+        self.nightly_run_id = sanitize_run_id(nightly_run_id)
 
     def snapshot(self) -> dict:
         return {
             "version": 1, "topics_started": self.topics,
             "topics_completed": self.completed_topics, "topics_interrupted": self.interrupted_topics,
             "legacy_attempts": self.legacy_attempts, "committed_topics": self.committed_topics,
+            "committed_full_topics": self.committed_full_topics,
+            "committed_partial_topics": self.committed_partial_topics,
+            "budget_stopped_topics": self.budget_stopped_topics,
             "final_refusals": self.final_refusals,
             "local_completion_attempts": self.requests, "adapter_stream_entries": self.stream_entries,
             "request_outcomes": {phase.value: {reason.value: self.outcomes[phase, reason]
@@ -227,6 +243,7 @@ class Collector:
             "index_failed": self.index_failed, "topics_scanned": self.scanned_topics,
             "scan_refusals": self.scan_refusals,
             "quarantined_topics": self.quarantined_topics,
+            "nightly_run_id": self.nightly_run_id,
         }
 
     def scanned(self, *, topics: int, refused: int, quarantined: int = 0):
@@ -279,13 +296,20 @@ class Collector:
         except BaseException:
             self.interrupted_topics += 1
             raise
+        else:
+            self.completed_topics += 1
         finally:
             _topic.reset(token)
 
-    def complete_topic(self, *, attempted: bool, committed: int, refused: int):
-        self.completed_topics += 1
+    def complete_topic(self, *, attempted: bool, committed: int, refused: int,
+                       partial: int = 0, budget_stopped: int = 0):
+        """Record effects independently of normal or interrupted context exit."""
         self.legacy_attempts += int(attempted)
         self.committed_topics += committed
+        partial_n = min(max(0, partial), max(0, committed))
+        self.committed_partial_topics += partial_n
+        self.committed_full_topics += max(0, committed - partial_n)
+        self.budget_stopped_topics += max(0, budget_stopped)
         self.final_refusals += refused
         if refused:
             topic = _topic.get()

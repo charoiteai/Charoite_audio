@@ -34,10 +34,13 @@
 
 ## 夜间流程与云端处理
 
-- `nightly.sh` — 夜间流程（应用在「设置」中安装的 launchd 任务，时段 19:00、20:00、21:00 和 04:15；设置 `CHAROITE_SLOT=1` 时先询问 `night_gate.py` 当晚是否已完成）：等机器空闲、图谱体检、文件去重、提示记忆索引、提前生成晨报、tier3 核心修订、主题档案、可选的云端处理，然后在整理后的图谱上再生成一次晨报并跑记忆基准。各步骤相互独立：失败的一步会把当晚标记为失败，但不会取消晨报。`NIGHTLY_MAX_H`（默认 4）是整晚的时间上限。
+- `nightly.sh` — 夜间流程（应用在「设置」中安装的 launchd 任务，时段 19:00、20:00、21:00 和 04:15；设置 `CHAROITE_SLOT=1` 时先询问 `night_gate.py` 当晚是否已完成）：等机器空闲、图谱体检、文件去重、提示记忆索引、提前生成晨报、tier3 核心修订、主题档案、可选的云端处理，然后在整理后的图谱上再生成一次晨报并跑记忆基准。各步骤相互独立：失败的一步会把当晚标记为失败，但不会取消晨报。`NIGHTLY_MAX_H`（默认 4）是整晚的时间上限；每次运行在 `logs/nightly.json` 写入无用户数据的 `run_id` 并导出 `CHAROITE_NIGHTLY_RUN_ID` 关联 `logs/dossier_telemetry.json`。
 - `wait_for_idle.py` — 等到没有会议在录制或处理、也没有变异检查在运行：夜间流程和会议处理都要驱动本地模型，同一台机器上放不下两者。等待有上限（`--timeout`，默认一小时；`0` 表示不等），退出码始终为 0——是否等到由日志说明。
 - `tier3_cores.py` — 核心修订（`Ядра` 中的重复与包含）。不带参数只出报告；`--mark` 写入可撤销的「可能重复」标记；`--apply` 还会合并有把握的重复项（保留备份）。`--auto` 是夜间模式：仅在 `sufler.tier3_auto_apply: true` 时合并，否则只做标记；`--since-last` 只评判上次运行以来变化过的核心。
-- `nightly_dossier.py` — 增量重建主题档案（`--full` 全部重建，`--dry` 显示所有图谱的计划，`--budget-s` 为单次运行的时间预算，其余留到下一晚；在夜间上限之下预算会缩减，让档案之后的步骤仍有时间；`--full` 不带 `--budget-s` 时没有预算，手动夜间运行（`NIGHTLY_DOSSIER_FULL=1`）传入 `DOSSIER_FULL_BUDGET`，默认两小时，周日仍为增量运行并使用 `DOSSIER_SUNDAY_BUDGET`；`--limit` 手动限制每次的主题数），或用 `--find` 查看检索结果。
+- `nightly_dossier.py` 增量更新主题档案。`--full` 全部重建，`--dry` 显示所有图谱的计划，`--find` 查看检索结果。`--limit` 限制构建的主题数，`--budget-s` 指定本次运行的秒数。手动运行 `--full` 时若未指定时间预算，步骤本身不限时。夜间脚本在 `NIGHTLY_DOSSIER_FULL=1` 时使用 `DOSSIER_FULL_BUDGET`（默认两小时）。周日使用 `DOSSIER_SUNDAY_BUDGET` 进行增量更新。
+  - 当总预算为 5400 秒且队列中有多个主题时，单个主题最多可用 1800 秒。最后一个主题可以用完该步骤的剩余时间。夜间截止时间会为后续步骤预留时间。调用模型前和接收流式响应的片段之间，脚本检查是否有会议开始，并优先让会议使用模型。
+  - 如果筛选耗时较长且已有合适的来源，脚本会停止筛选，即使重试也会为追加内容预留时间。已验证的部分可以保存，未处理的来源留待下次。提前停止筛选时，进度按所有新增来源计算，否则按已采纳的批次计算。若多次耗尽预算且没有保存任何主题，退出码可为 3。
+  - 请核对 `dossier_telemetry` 中的 `nightly_run_id` 与 `nightly.json` 中的 `run_id`。`legacy_attempts` 统计包括准备阶段的主题尝试次数，`local_completion_attempts` 统计进入生成函数的次数，`adapter_stream_entries` 统计进入流式阶段的次数。`committed_full_topics`、`committed_partial_topics` 和 `budget_stopped_topics` 分别统计完整写入、部分写入和超时未写入的主题数。
 - `nightly_dossier_review.py` — 对本地模型写好的档案做云端复核：Opus 能看出转述看不出的东西（某个决定被后来的推翻、期限已过、两个节点互相矛盾）。仅在 `sufler.cloud_edit_graph` 开启时修改，否则写建议；`--dry` 只显示不写入。
 - `nightly_claude_cores.py` — 对图谱核心做云端复盘：不做修改，把建议报告写入图谱。云层（`sufler.cloud_enrich`）未开启或设置了总开关时保持沉默。
 - `morning_brief.py` — 不用模型，由图谱中现成的条目、夜间修订标记和图谱体检报告组装晨报（`_Сегодня.md`）。

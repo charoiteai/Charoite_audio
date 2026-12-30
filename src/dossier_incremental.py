@@ -85,7 +85,10 @@ def _check_budget() -> None:
             raise BudgetExhausted(stop, reason=telemetry.Reason.INTERRUPTED)
 
 
-def _remaining_budget_s(*, min_s: float = 5.0) -> float | None:
+MIN_CALL_WINDOW_S = 5.0
+
+
+def _remaining_budget_s(*, min_s: float = MIN_CALL_WINDOW_S) -> float | None:
     fn = _BUDGET_REMAINING.get()
     if fn is None:
         return None
@@ -290,6 +293,14 @@ _APPEND_FEEDBACK_HINTS: dict[telemetry.Detail, str] = {
         "Your previous output was truncated or invalid JSON: return ONLY one complete valid JSON "
         'object without markdown fences (no ```json), escape all internal double quotes (\\") and '
         "keep additions concise so the full JSON fits well within the output limit."
+    ),
+    telemetry.Detail.MARKUP_CHANGED: (
+        "Do NOT use backticks (`), angle brackets (< or >), or tilde (~) anywhere in "
+        "additions[].text or corrections[].after (including inline code, arrows like -> or =>, "
+        "comparisons like < or >, or approximations like ~). Rewrite every item in "
+        "rejected_claims as plain text without `, <, >, or ~ (write identifiers without "
+        "backticks, replace -> with words or →, < / > with words, and ~ with 'около' or "
+        "'примерно'), while keeping existing dossier lines untouched."
     ),
 }
 _JUDGE_JSON_OVERFLOW_HINT = (
@@ -967,6 +978,31 @@ def validate_candidate(theme: str, loaded: dossier.DossierLoad, names: list[str]
             semantic_check(theme, loaded, names, files, c, body, changes, **extra)
 
 
+_OPAQUE_MARKUP_RE = re.compile(r"[<>`~]")
+
+
+def _new_markup_offenses(body: str, retained: set[int]) -> tuple[tuple[str, str], ...]:
+    offenses: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    offset = 0
+    for physical in body.splitlines(keepends=True):
+        line = physical.rstrip("\n")
+        chars: list[str] = []
+        for match in _OPAQUE_MARKUP_RE.finditer(line):
+            if offset + match.start() in retained:
+                continue
+            ch = match.group(0)
+            if ch not in chars:
+                chars.append(ch)
+        offset += len(physical)
+        if chars and line not in seen:
+            seen.add(line)
+            offenses.append((line, "remove forbidden characters: " + " ".join(chars)))
+            if len(offenses) >= QUOTE_FEEDBACK_LIMIT:
+                break
+    return tuple(offenses)
+
+
 def _new_content_positions(loaded: dossier.DossierLoad, body: str, names: list[str],
                            changes: list) -> set[int]:
     """A lexical completeness gate, not a claim of semantic truth.
@@ -1039,8 +1075,13 @@ def _new_content_positions(loaded: dossier.DossierLoad, body: str, names: list[s
             if (first_destination != last_destination
                     or body[new_start:new_end] != old.text[lines[first][0]:lines[last][1]]):
                 raise Refused("candidate changed prior opaque markup context")
-    if any(match.start() not in retained for match in re.finditer(r"[<>`~]", body)):
-        raise Refused("candidate introduced opaque markup around dossier content")
+    if offenses := _new_markup_offenses(body, retained):
+        raise Refused(
+            "candidate introduced opaque markup around dossier content",
+            detail=telemetry.Detail.MARKUP_CHANGED,
+            rejected_claims=tuple(line for line, _ in offenses),
+            rejected_claim_notes=offenses,
+        )
     required.difference_update(retained)
     known_targets = set(names) | _links(loaded.parsed.body)
     for match in dossier.LINK_RE.finditer(body):
@@ -1337,7 +1378,8 @@ APPEND_INSTRUCTION = (
     "keep all caveats). Allowed section names: Сейчас, Как пришли, Решено, Открыто, "
     "Кто в теме (never Источники or Правки автора). Each text and after must be ONE plain "
     "Markdown line without newlines, leading #, speaker labels, 'L<n>:' prefixes, backticks, "
-    "<, >, or ~. "
+    "<, >, or ~ (no inline code, ->/=> arrows, comparisons, or ~ approximations; use plain "
+    "words or →). "
     f"{graph_names.UNLABELED_RULE} "
     "Do NOT put anonymous diarization speaker labels (Собеседник N, Спикер N, Участник N, "
     "Speaker N, Participant N) or 'участник встречи' into Кто в теме — only real named people "
