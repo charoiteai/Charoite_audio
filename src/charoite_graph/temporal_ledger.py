@@ -40,10 +40,15 @@ _META_PAREN_RE = re.compile(
 _SOURCE_TAIL_RE = re.compile(r"\s*(\[\[[^\]|#\r\n]+\]\])\s*$")
 _KV_RE = re.compile(r"(valid_from|recorded_at|invalid_at|superseded_by)\s*:\s*(\[\[[^\]]+\]\]|[^,)]+)")
 
+_WIKILINK_ANY_RE = re.compile(r"(?<!\!)\[\[([^\]|#\r\n]+)(?:#[^\]|\r\n]*)?(?:\|[^\]\r\n]*)?\]\]")
+_YEAR_RE = re.compile(r"^(?:19|20)\d{2}$")
+_DATE_PREFIX_RE = re.compile(r"^20\d{2}-\d{2}-\d{2}")
+
 _STOP_STEMS = frozenset({
     "решил", "решен", "нужн", "будет", "можно", "через", "после", "перед",
     "чтоб", "также", "если", "этом", "этог", "котор", "встреч", "вопрос",
     "project", "meeting", "should", "would", "about", "after", "before",
+    "valid", "from", "record", "invalid", "supersed",
 })
 
 
@@ -79,13 +84,44 @@ class MeetingEvent:
     attendees: tuple[str, ...] = ()
 
 
+def _strip_fact_metadata(text: str) -> str:
+    """Remove bi-temporal parenthetical metadata and [[wikilink]] syntax before lexical stemming."""
+    cleaned = _META_PAREN_RE.sub(" ", text or "")
+    cleaned = _WIKILINK_ANY_RE.sub(" ", cleaned)
+    return cleaned
+
+
 def _stems(text: str) -> set[str]:
     out: set[str] = set()
-    for w in _WORD_RE.findall(fold(text)):
+    cleaned = _strip_fact_metadata(text)
+    for w in _WORD_RE.findall(fold(cleaned)):
+        if _YEAR_RE.match(w):
+            continue
         st = ru_stem(w)
         if len(st) >= 3 and st not in _STOP_STEMS:
             out.add(st)
     return out
+
+
+def _entity_keys_from_text(text: str, *, schema) -> set[str]:
+    """Extract non-person, non-meeting [[wikilink]] target keys for entity-bucketed conflict matching."""
+    keys: set[str] = set()
+    for raw in _WIKILINK_ANY_RE.findall(text or ""):
+        clean = raw.strip().replace("\\", "/")
+        if clean.lower().endswith(".md"):
+            clean = clean[:-3]
+        if "/" in clean:
+            folder, tail = clean.split("/", 1)
+            if schema.is_person_folder(folder) or schema.is_meeting_folder(folder):
+                continue
+            if _DATE_PREFIX_RE.match(tail.strip()):
+                continue
+        elif _DATE_PREFIX_RE.match(clean):
+            continue
+        k = fold(clean)
+        if k:
+            keys.add(k)
+    return keys
 
 
 def _source_link(src: str) -> str:
@@ -313,8 +349,31 @@ def find_decision_conflicts(
         if act["action"] in ("confirm", "supersede", "reject")
     }
     stems_list = [_stems(e.text) for e in entries]
-    conflicts: list[DecisionConflict] = []
-    scored_pairs = 0
+    # Collect non-person entity buckets per entry (from inline [[links]] + source meeting edges)
+    source_entities: dict[str, set[str]] = {}
+    unique_sources = {e.source for e in entries if e.source}
+    if unique_sources:
+        with projection._connect() as conn:
+            for src in unique_sources:
+                ent_set: set[str] = set()
+                for row in conn.execute(
+                    "SELECT dst_key FROM edges WHERE src_rel = ? "
+                    "AND rel_type IN ('about_core', 'about_system')",
+                    (src,),
+                ).fetchall():
+                    dk = (row["dst_key"] or "").strip()
+                    if dk:
+                        ent_set.add(dk)
+                source_entities[src] = ent_set
+    entities_list = [
+        _entity_keys_from_text(e.text, schema=projection.schema) | source_entities.get(e.source, set())
+        for e in entries
+    ]
+
+    # Build and prioritize all eligible pairs BEFORE applying the `max_pairs` NLI budget.
+    # Pairs sharing a system/core entity are eligible even with 0 lexical stem overlap
+    # (catches paraphrased contradictions) and rank ahead of weak lexical-only matches.
+    candidate_pairs: list[tuple[int, int, str, int, int]] = []
     for i in range(len(entries)):
         for j in range(i + 1, len(entries)):
             if entries[i].source == entries[j].source:
@@ -324,21 +383,31 @@ def find_decision_conflicts(
             if ((entries[j].fact_id and entries[j].fact_id in resolved_by_owner)
                     or (entries[i].fact_id and entries[i].fact_id in resolved_by_owner)):
                 continue
-            if not (stems_list[i] & stems_list[j]):
+            shared_entities = len(entities_list[i] & entities_list[j])
+            shared_stems = len(stems_list[i] & stems_list[j])
+            if shared_entities == 0 and shared_stems == 0:
                 continue
-            if scored_pairs >= max_pairs:
-                break
-            scored_pairs += 1
-            score = max(
-                float(contradict_scorer(entries[j].text, entries[i].text)),
-                float(contradict_scorer(entries[i].text, entries[j].text)),
-            )
-            if score >= review_threshold:
-                conflicts.append(DecisionConflict(
-                    old_entry=entries[j], new_entry=entries[i], score=score, action="review",
-                ))
-        if scored_pairs >= max_pairs:
-            break
+            newest_date = max(entries[i].valid_from or "", entries[j].valid_from or "")
+            candidate_pairs.append((
+                1 if shared_entities > 0 else 0,
+                shared_entities * 2 + shared_stems,
+                newest_date,
+                i,
+                j,
+            ))
+
+    candidate_pairs.sort(key=lambda item: (item[0], item[1], item[2], -item[3], -item[4]), reverse=True)
+
+    conflicts: list[DecisionConflict] = []
+    for _, _, _, i, j in candidate_pairs[:max(0, int(max_pairs))]:
+        score = max(
+            float(contradict_scorer(entries[j].text, entries[i].text)),
+            float(contradict_scorer(entries[i].text, entries[j].text)),
+        )
+        if score >= review_threshold:
+            conflicts.append(DecisionConflict(
+                old_entry=entries[j], new_entry=entries[i], score=score, action="review",
+            ))
     conflicts.sort(key=lambda item: (-item.score, item.new_entry.valid_from, item.new_entry.source))
     top = conflicts[:max_conflicts]
     if record_candidates:

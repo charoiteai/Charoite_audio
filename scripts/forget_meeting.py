@@ -72,7 +72,8 @@ import privacy  # noqa: E402
 import deps  # noqa: E402
 import live_sidecar  # noqa: E402
 from charoite_paths import resolve_root  # noqa: E402
-from charoite_graph import dossier, frontmatter, graph_names, safe_write  # noqa: E402
+from charoite_graph import dossier, frontmatter, graph_names, graph_projection, safe_write  # noqa: E402
+from charoite_graph.graph_schema import PLAIN  # noqa: E402
 from charoite_schema import CHAROITE  # noqa: E402
 
 
@@ -1569,6 +1570,7 @@ def apply(p: Plan, yes: bool = False, *, brain_enabled: bool = False, brain_expl
         done = _apply_locked(p)
         if done is not None:
             indexed: set[pathlib.Path] = set()
+            data_dir = (p.data_root or _root()) / "data"
             for d in needed:
                 original_graph = p.lock_dirs[d]
                 captured = p.graph_groups.get(original_graph)
@@ -1578,6 +1580,21 @@ def apply(p: Plan, yes: bool = False, *, brain_enabled: bool = False, brain_expl
                 if graph in indexed:
                     continue
                 indexed.add(graph)
+                # Purge derived SQLite projection caches (shared + voice fallback) so
+                # forgotten meeting text/facts never linger in local FTS/facts caches.
+                for cache_sub in ("graph_projection", "voice_cache"):
+                    try:
+                        graph_projection.purge_graph_caches(
+                            data_dir / cache_sub,
+                            graph,
+                            schemas=(CHAROITE, PLAIN),
+                        )
+                    except OSError as e:
+                        print(f"кэш проекции {cache_sub} не очищен ({e}) — удалите кэш вручную")
+                        p.refused = True
+                        p.check.append(
+                            f"{data_dir / cache_sub}: кэш проекции не очищен ({e}) — удалите файлы graph-*.sqlite вручную"
+                        )
                 folder = graph / CHAROITE.dossier_dir
                 if not folder.is_dir():
                     continue

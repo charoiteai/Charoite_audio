@@ -21,6 +21,7 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 import graphs  # noqa: E402
+import nli  # noqa: E402
 from charoite_graph import owner_profile  # noqa: E402
 from charoite_graph import patterns  # noqa: E402
 from charoite_graph import proactive  # noqa: E402
@@ -217,11 +218,21 @@ def main(argv: list[str] | None = None) -> int:
     shadow_only = not bool(args.deliver)
 
     if args.command == "curiosity":
+        conflicts: list[temporal_ledger.DecisionConflict] = []
+        try:
+            if nli.is_available():
+                conflicts = temporal_ledger.find_decision_conflicts(
+                    proj, contradict_scorer=nli.contradict_prob,
+                )
+        except Exception as exc:  # noqa: BLE001 — optional NLI never blocks shadow Curiosity Loop
+            print(f"proactive_shadow: nli conflicts skipped ({type(exc).__name__})", file=sys.stderr)
+            conflicts = []
         run = proactive.curiosity_questions(
             proj,
             graph_id=gid,
             ops=ops,
             profile=profile,
+            conflicts=conflicts,
             stale_days=args.stale_days,
             max_questions=args.max_questions,
             shadow_only=shadow_only,
