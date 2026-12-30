@@ -76,7 +76,7 @@ def _section(text: str, titles: tuple[str, ...]) -> list[str]:
         if not m:
             continue
         items = [_clean(ln) for ln in m.group(1).splitlines()
-                 if ln.strip().startswith(("-", "*"))]
+                 if re.match(r"^[-*]\s+", ln.strip())]
         items = [i for i in items if i]
         if items:
             return items

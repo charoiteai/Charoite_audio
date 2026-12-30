@@ -257,18 +257,24 @@ def participants_set(names, owner: str = "") -> set[str]:
         name = str(raw or "").strip()
         if name and not _PLACEHOLDER.match(name):
             out.add(name)
-    if owner and owner.strip():
-        out.add(owner.strip())
+    owner_clean = (owner or "").strip()
+    if owner_clean:
+        owner_norm = _norm(owner_clean)
+        owner_word_forms: set[str] = set()
+        for word in owner_clean.split():
+            owner_word_forms.update(_owner_forms(word))
         # И формы каждого слова владельца («Павлу», «Льву», «Ковалёвой»): «Павлу»
         # у владельца-Павла flag_outsiders участником не считал (_same_person не
         # знает беглой гласной), и легаси-строка минуток теряла чекбокс при
         # дописывании мостом (Important GLM r3 по #536). Факт «это владелец» —
         # в данных, а не только в порядке вызовов finalize_assignees. Только при
-        # известных собеседниках: один участник — гейт «судить некого» в
-        # flag_outsiders считает строки, и формы не должны его отпирать.
-        if len(out) >= 2:
-            for word in owner.split():
-                out.update(_owner_forms(word))
+        # известных собеседниках: если среди опознанных имён нет никого, кроме
+        # самого владельца (включая краткое имя или ё/е-вариант), гейт «судить
+        # некого» в flag_outsiders должен оставаться закрытым.
+        if all(n == owner_norm or n in owner_word_forms for n in map(_norm, out)):
+            return {owner_clean}
+        out.add(owner_clean)
+        out.update(owner_word_forms)
     return out
 
 
@@ -306,6 +312,23 @@ def same_case_form(word: str, known_word: str) -> bool:
     return len(short) >= 3 and long.startswith(short) and _CASE_TAIL.fullmatch(long[len(short):]) is not None
 
 
+_INSTR_TAIL = re.compile(r"(?:ой|ей|ою|ею|ом|ем)$")
+
+
+def _diminutive_fulls(small: str) -> tuple[str, ...] | None:
+    s1 = _stem(small)
+    cands = [small, s1 + "а", s1 + "я"]
+    if _INSTR_TAIL.search(small):
+        s2 = _INSTR_TAIL.sub("", small)
+        if len(s2) >= 2:
+            cands.extend((s2, s2 + "а", s2 + "я"))
+    for cand in cands:
+        fulls = _DIMINUTIVES.get(cand)
+        if fulls:
+            return fulls
+    return None
+
+
 def _same_person(word: str, known_word: str) -> bool:
     """Одно имя в разных падежах, уменьшительное к полному, или то же слово.
 
@@ -320,9 +343,10 @@ def _same_person(word: str, known_word: str) -> bool:
     if same_case_form(word, known_word):
         return True
     word, known_word = _norm(word), _norm(known_word)
-    # уменьшительное ↔ полное, в любом падеже: сравниваем основы
+    # уменьшительное ↔ полное, в любом падеже (включая творительный «с Машей»,
+    # «с Димой», «с Максом»): сравниваем основы
     for small, full_names in ((word, known_word), (known_word, word)):
-        fulls = _DIMINUTIVES.get(small) or _DIMINUTIVES.get(_stem(small) + "а") or _DIMINUTIVES.get(_stem(small) + "я")
+        fulls = _diminutive_fulls(small)
         if fulls and any(_stem(_norm(f)) == _stem(full_names) or _stem(full_names).startswith(_stem(_norm(f)))
                          for f in fulls):
             return True
@@ -385,7 +409,7 @@ def flag_outsiders(text: str, participants: set[str], lang: str = "ru") -> str:
     # Один известный участник — это владелец без опознанных собеседников
     # (1:1 без имён, сорванный разбор имён): судить некого, любое имя из
     # речи — законный исполнитель (GLM I2, круг 2).
-    if len(participants) < 2:
+    if len({_norm(p) for p in participants}) < 2:
         return text
     mark = OUTSIDER_MARKS.get((lang or "ru").strip().lower()[:2], OUTSIDER_MARK)
     out: list[str] = []

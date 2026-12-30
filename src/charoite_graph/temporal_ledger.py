@@ -34,9 +34,8 @@ _LEDGER_LINE_RE = re.compile(
     r"^\s*-\s*\[(decision|fact|blocker|open_loop)\]\s+(?P<body>.+?)\s*$",
     re.IGNORECASE,
 )
-_META_PAREN_RE = re.compile(
-    r"\((?P<meta>[^()]*\b(?:valid_from|recorded_at|invalid_at|superseded_by)\s*:[^()]*)\)"
-)
+_META_GROUP_RE = re.compile(r"\((?P<meta>(?:\[\[[^\]\r\n]+\]\]|[^()\[\]]|\[(?!\[)|\](?!\]))+)\)")
+_META_KEY_RE = re.compile(r"\b(?:valid_from|recorded_at|invalid_at|superseded_by)\s*:")
 _SOURCE_TAIL_RE = re.compile(r"\s*(\[\[[^\]|#\r\n]+\]\])\s*$")
 _KV_RE = re.compile(r"(valid_from|recorded_at|invalid_at|superseded_by)\s*:\s*(\[\[[^\]]+\]\]|[^,)]+)")
 
@@ -157,7 +156,8 @@ def parse_ledger(markdown_text: str) -> list[FactEntry]:
             source = sm.group(1)[2:-2].strip()
             rest = rest[:sm.start()].strip()
         meta: dict[str, str] = {}
-        mm = _META_PAREN_RE.search(rest)
+        meta_matches = [m for m in _META_GROUP_RE.finditer(rest) if _META_KEY_RE.search(m.group("meta"))]
+        mm = meta_matches[-1] if meta_matches else None
         if mm:
             for k, v in _KV_RE.findall(mm.group("meta")):
                 val = v.strip()
