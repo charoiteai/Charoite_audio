@@ -243,7 +243,7 @@ def parse_owner_ledger(text: str) -> OwnerLedgerParse:
     """Parse an owner decision ledger using physical LF/CRLF line boundaries."""
     acts: list[OwnerAct] = []
     errors: list[OwnerLedgerError] = []
-    lines = _PHYSICAL_LINE_SPLIT_RE.split(text) if text else []
+    lines = _PHYSICAL_LINE_SPLIT_RE.split(text.removeprefix("\ufeff")) if text else []
     for line_no, line in enumerate(lines, 1):
         m = _ACT_PREFIX_RE.match(line)
         if not m:

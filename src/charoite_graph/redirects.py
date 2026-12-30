@@ -21,7 +21,7 @@ from __future__ import annotations
 import dataclasses
 import re
 
-from charoite_graph.frontmatter import list_field
+from charoite_graph.frontmatter import list_field, split
 
 MERGED_MARKER = "Дубль. Смерджен"
 MERGED_TAG = "дубль-слит"
@@ -101,8 +101,8 @@ def stub_body(text: str) -> str:
     """Тело файла без frontmatter и ведущих HTML-комментариев — общая
     нормализация для is_redirect_stub и stub_target, чтобы стрелка в
     YAML-поле не притворялась редиректом (GLM, круг-4 M2)."""
-    body = (text or "").replace("\r\n", "\n").strip()
-    body = re.sub(r"\A---\n.*?\n---\n", "", body, count=1, flags=re.S)
+    body = (text or "").removeprefix("\ufeff").replace("\r\n", "\n").strip()
+    _, body = split(body)
     return re.sub(r"\A(?:\s*<!--.*?-->\s*)*", "", body, flags=re.S).lstrip()
 
 
@@ -140,6 +140,7 @@ def stub_info(text: str) -> StubInfo:
     - тег `дубль-слит` — со стрелкой в заголовке или словом слияния в первых
       строках: тег ставили руками, и голый тег узел не хоронит (Sonnet I3 / DS I3).
     Цель — из строгого заголовка, иначе из ведущей строки."""
+    text = (text or "").removeprefix("\ufeff")
     body = stub_body(text)
     if not body:
         return _LIVE

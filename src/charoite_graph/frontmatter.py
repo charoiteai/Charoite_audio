@@ -24,13 +24,14 @@ _MAX_HEAD = 20_000   # шапка длиннее — не шапка
 # круг 1 по #576) — поэтому перечень один, и переносит его carry_list_fields.
 AUTO_ALIASES = "auto_aliases"
 NODE_LIST_FIELDS = ("aliases", AUTO_ALIASES)
+_OPENER_RE = re.compile(r"---(?:[ \t]+(?:#[^\r\n]*)?)?(?=\r?\n|\Z)")
 _CLOSER_RE = re.compile(r"\r?\n---[ \t]*(?:\r?\n|$)")   # ровно `---` (и CRLF), не `----`
 
 
 def split(text: str) -> tuple[str | None, str]:
     """(YAML шапки без разделителей, тело) либо (None, text) — без закрывающего
     `---` шапки нет: иначе `aliases:` из тела читались бы как поле."""
-    if not text.startswith("---"):
+    if not _OPENER_RE.match(text):
         return None, text
     m = _CLOSER_RE.search(text, 3, _MAX_HEAD)
     if m is None:
@@ -205,7 +206,7 @@ def _put_line(text: str, key: str, line: str) -> str:
         return _BOM + _put_line(text[1:], key, line)
     fm, body = split(text)
     if fm is None:
-        if text.startswith("---"):
+        if _OPENER_RE.match(text):
             return text     # незакрытая шапка: новую поверх не заводим (DS r2)
         return f"---\n{line}\n---\n{text}"
     nl = "\r\n" if "\r\n" in fm else "\n"          # окончания строк — как в файле (DS r3)
