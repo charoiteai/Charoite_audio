@@ -28,11 +28,12 @@ import stat
 import threading
 import time
 
-from charoite_graph import frontmatter, graph_nodes, owner_ledger
+from charoite_graph import frontmatter, graph_nodes, owner_ledger, redirects
 from charoite_graph.graph_schema import GraphSchema, PLAIN, name_date
 from charoite_graph.text_norm import fold
 
 SCHEMA_VERSION = 3
+PARSER_VERSION = 1  # Change the cache key when unchanged Markdown needs reindexing.
 
 _WIKILINK_RE = re.compile(r"(?<!\!)\[\[([^\]|#\r\n]+)(?:#[^\]|\r\n]*)?(?:\|[^\]\r\n]*)?\]\]")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
@@ -50,7 +51,7 @@ _SUPERSEDED_BY_RE = re.compile(r"superseded_by\s*:\s*(\[\[[^\]]+\]\]|\S+)", re.I
 _VALID_FROM_RE = re.compile(r"\bvalid_from\s*:\s*(\d{4}-\d{2}-\d{2})\b", re.IGNORECASE)
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 _OWNER_RE = re.compile(r"(?:^|[\s(])@([A-Za-zА-Яа-яЁё0-9_.-]+)")
-_REDIRECT_RE = re.compile(r"^\s*#\s*.+?\s*(?:→|->)\s*\[\[([^\]|#]+)\]\]")
+_BULLET_ITEM_RE = re.compile(r"^[-*+]\s+(.+)$")
 
 _REL_ALIASES: dict[str, str] = {
     "blocks": "blocks",
@@ -284,13 +285,11 @@ def _extract_title(text: str, stem: str) -> str:
     return stem
 
 
-def _detect_stub(body: str) -> str:
-    for line in body.splitlines():
-        if not line.strip():
-            continue
-        m = _REDIRECT_RE.match(line)
-        return _norm_key(m.group(1)) if m else ""
-    return ""
+def _detect_stub(text: str) -> str:
+    if not redirects.is_merged(text):
+        return ""
+    target = redirects.stub_target(text)
+    return _norm_key(target) if target else "__merged__"
 
 
 def _is_marked_superseded(text: str) -> bool:
@@ -332,6 +331,7 @@ def _parse_markdown(
     rel: str, text: str, *, schema: GraphSchema,
 ) -> tuple[str, str, str, list[tuple[str, str, str, str, str]], list[tuple[str, str, str, str, str, str, str]], list[tuple[int, str, str]]]:
     """Extract (title, doc_date, stub_to, edges, facts, sections) without LLM calls."""
+    text = (text or "").removeprefix("\ufeff")
     stem = pathlib.PurePosixPath(rel).stem
     fm_block, body = frontmatter.split(text)
     title = _extract_title(body, stem)
@@ -344,7 +344,7 @@ def _parse_markdown(
                 if found:
                     doc_date = found
                     break
-    stub_to = _detect_stub(body)
+    stub_to = _detect_stub(text)
 
     edges: list[tuple[str, str, str, str, str]] = []
     seen_edges: set[tuple[str, str, str]] = set()
@@ -446,8 +446,8 @@ def _parse_markdown(
             fact_kind = "open_loop"
             fact_status = "closed" if cm.group(1).lower() == "x" else "open"
             fact_text = cm.group(2).strip()
-        elif stripped.startswith(("-", "*", "+")) and sec_rel in ("decision_in", "open_question", "blocks"):
-            fact_text = stripped[1:].strip()
+        elif (bm := _BULLET_ITEM_RE.match(stripped)) and sec_rel in ("decision_in", "open_question", "blocks"):
+            fact_text = bm.group(1).strip()
             if sec_rel == "decision_in":
                 fact_kind = "decision"
                 fact_status = "active"
@@ -561,10 +561,12 @@ def _schema_signature(
     ledger_rel: str = owner_ledger.DEFAULT_LEDGER_REL,
     *,
     version: int = SCHEMA_VERSION,
+    include_parser: bool = True,
 ) -> str:
     canon_ledger = owner_ledger.canonical_ledger_rel(ledger_rel)
-    payload = json.dumps({
-        "v": int(version),
+    ver = int(version)
+    payload_dict: dict[str, object] = {
+        "v": ver,
         "root": str(graph.resolve()),
         "raw_markers": schema.raw_markers,
         "raw_suffixes": schema.raw_suffixes,
@@ -577,7 +579,10 @@ def _schema_signature(
         "core_folders": sorted(fold(d) for d in schema.core_folders),
         "meeting_folders": sorted(fold(d) for d in schema.meeting_folders),
         "service_prefixes": sorted(fold(d) for d in schema.service_prefixes),
-    }, ensure_ascii=False, sort_keys=True)
+    }
+    if include_parser and ver == SCHEMA_VERSION and PARSER_VERSION:
+        payload_dict["parser"] = int(PARSER_VERSION)
+    payload = json.dumps(payload_dict, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
@@ -859,7 +864,7 @@ class GraphProjection:
                 stem = fold(pathlib.PurePosixPath(rel).stem)
                 kind = rel.split("/", 1)[0] if "/" in rel else ""
                 role = self._role_for(rel, in_archive)
-                _, body_only = frontmatter.split(text)
+                _, body_only = frontmatter.split(text.removeprefix("\ufeff"))
 
                 cur = conn.execute(
                     "INSERT OR REPLACE INTO files "
@@ -1780,9 +1785,14 @@ def sync_graph_caches(
                     current_sig_params[sig] = (sc, inc, lrel)
                 except ValueError:
                     continue
-                for ver in range(1, SCHEMA_VERSION):
+                for ver in range(1, SCHEMA_VERSION + 1):
                     try:
-                        legacy_sigs.add(_schema_signature(resolved_graph, sc, inc, lrel, version=ver))
+                        legacy_sigs.add(
+                            _schema_signature(
+                                resolved_graph, sc, inc, lrel,
+                                version=ver, include_parser=False,
+                            )
+                        )
                     except ValueError:
                         continue
 

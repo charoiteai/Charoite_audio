@@ -276,6 +276,12 @@ deletion decisions.
   the menu bar field.
 - **Tasks** collects open Markdown checkboxes — yours first, by meeting or by
   due date; ticking one writes back to the graph file.
+- **Graph notes** can link to a note by name or alias. In `[[Team/Plan]]`,
+  the note must be in a folder named `Team`. If you include more folders, the
+  entire folder sequence must match the end of the path. For decisions, open
+  questions and blockers, put a space after the bullet (`-`, `*` or `+`). Use
+  `-` or `*` for lists in the meeting protocol. A divider or a bold heading
+  on its own does not count as a list item.
 - **Dictation**, **Voice note** and **Diary** are available from the menu bar
   with `⌥⌘D`, `⌥⌘N` and `⌥⌘J`.
 

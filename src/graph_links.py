@@ -93,9 +93,9 @@ def disk_candidates(root: pathlib.Path, target: str) -> list[pathlib.Path]:
 class LinkResolver:
     """Цель `[[…]]` → файл графа, как её нашёл бы Obsidian.
 
-    Порядок: полный путь от корня → заметка с таким именем в любой папке →
-    псевдоним из `aliases:` (без папки в цели или в той же папке, что узел;
-    заглушки-редиректы псевдонимов не отдают — как `_alias_index`
+    Порядок: полный путь от корня → имя файла с учётом суффикса пути →
+    псевдоним из `aliases:` с тем же правилом пути
+    (заглушки-редиректы псевдонимов не отдают — как `_alias_index`
     конвейера) → файл-вложение на диске в обеих формах Unicode.
     """
 
@@ -140,12 +140,19 @@ class LinkResolver:
         if hit is not None:
             return hit
         leaf = pathlib.PurePosixPath(stem).name
-        cands = self.by_stem.get(norm(leaf), [])
-        if cands:
-            return cands[0]
-        folder = pathlib.PurePosixPath(stem).parent.name if "/" in stem else ""
+        folder = norm(stem.rpartition("/")[0])
+
+        def matches_folder(path: pathlib.Path) -> bool:
+            if not folder:
+                return True
+            parent = norm(path.parent.relative_to(self.root).as_posix())
+            return parent == folder or parent.endswith("/" + folder)
+
+        for p in self.by_stem.get(norm(leaf), []):
+            if matches_folder(p):
+                return p
         for p in self.by_alias.get(name_key(leaf), []):
-            if not folder or norm(p.parent.name) == norm(folder):
+            if matches_folder(p):
                 return p
         # Вложение [[x.pdf]] — только файл на диске (GLM M9), без списка
         # расширений; stat под try: слишком длинное имя или каталог без прав

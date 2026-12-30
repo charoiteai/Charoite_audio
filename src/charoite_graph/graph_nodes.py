@@ -160,11 +160,8 @@ def _strip_links(body: str, schema: GraphSchema) -> str:
 def _split_frontmatter(text: str) -> tuple[str, str]:
     """(frontmatter, тело): status: из YAML не должен перехватывать видимый
     статус узла (ревью 15.08 ×3)."""
-    if text.startswith("---"):
-        end = text.find("\n---", 3)
-        if end != -1:
-            return text[:end + 4], text[end + 4:]
-    return "", text
+    fm, body = frontmatter.split((text or "").removeprefix("\ufeff"))
+    return (fm or ""), body
 
 
 def _digest(text: str, this_year: str, limit: int = 3, *, schema: GraphSchema) -> list[str]:
