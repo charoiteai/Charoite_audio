@@ -786,13 +786,14 @@ def _score_dossier_entries(entries: list[tuple[dict, pathlib.Path]], query: str,
 
 
 @_tool
-def sufler_search_memory(query: str = "", limit: int = 5, max_chars: int = 4000) -> str:
-    """Поиск по памяти прошлых встреч, графу и досье (read-only)."""
+def sufler_search_memory(query: str = "", limit: int = 5, max_chars: int = 4000, as_of: str = "") -> str:
+    """Поиск по памяти прошлых встреч, графу и досье (read-only; с опциональным срезом as_of YYYY-MM-DD)."""
     q = str(query or "").strip()
     if not q:
         raise ToolError("Укажите непустой поисковый запрос query.")
     lim = _clamp_int(limit, default=5, lo=1, hi=20, name="limit")
     cap = _clamp_int(max_chars, default=4000, lo=1, hi=20000, name="max_chars")
+    cutoff = str(as_of or "").strip() or None
     cfg = _cfg()
     gdir = graphs.graph_dir(cfg)
     if gdir is None:
@@ -819,8 +820,11 @@ def sufler_search_memory(query: str = "", limit: int = 5, max_chars: int = 4000)
                     slice(None, cap),
                 )
             return "Граф пуст — проиндексированных заметок пока нет."
-    result = mem.search(q, limit=lim, snippet_chars=600, dossiers=True,
-                        dossier_limit=2, embed_timeout=3.0)
+    try:
+        result = mem.search(q, limit=lim, snippet_chars=600, dossiers=True,
+                            dossier_limit=2, embed_timeout=3.0, as_of=cutoff)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from None
     if not result.ready:
         return "Индекс памяти графа не готов — повторите запрос позже."
     if result.empty or not result.fragments.strip():
@@ -1008,17 +1012,21 @@ def sufler_tasks(assignee: str = "", status: str = "open", limit: int = 30) -> s
 
 
 @_tool
-def sufler_node(name: str = "", limit: int = 25, include_archive: bool = False) -> str:
+def sufler_node(name: str = "", limit: int = 25, include_archive: bool = False, as_of: str = "") -> str:
     """Карточка узла графа с типизированными входящими/исходящими связями и активными фактами (read-only)."""
     wanted = str(name or "").strip()
     if not wanted:
         raise ToolError("Укажите имя или путь узла (name).")
     lim = _clamp_int(limit, default=25, lo=1, hi=100, name="limit")
+    cutoff = str(as_of or "").strip() or None
     gdir = graphs.graph_dir(_cfg())
     if gdir is None:
         return "Граф не настроен — карточка узла недоступна."
     proj = graphs.open_projection(gdir, sync=True, min_sync_interval_s=5.0)
-    card = proj.node_card(wanted, edge_limit=lim, include_archive=bool(include_archive))
+    try:
+        card = proj.node_card(wanted, edge_limit=lim, include_archive=bool(include_archive), as_of=cutoff)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from None
     if card is None:
         return f"Узел «{wanted}» в графе не найден."
     out: list[str] = [f"# {card['title']} ({card['rel']}, роль: {card['role']})"]
@@ -1047,14 +1055,19 @@ def sufler_node(name: str = "", limit: int = 25, include_archive: bool = False) 
 
 
 @_tool
-def sufler_open_loops(person: str = "", topic: str = "", limit: int = 25) -> str:
+def sufler_open_loops(person: str = "", topic: str = "", limit: int = 25, as_of: str = "") -> str:
     """Открытые вопросы, блокеры и висящие поручения графа по человеку или теме (read-only)."""
     lim = _clamp_int(limit, default=25, lo=1, hi=100, name="limit")
+    cutoff = str(as_of or "").strip() or None
     gdir = graphs.graph_dir(_cfg())
     if gdir is None:
         return "Граф не настроен — открытые нити недоступны."
     proj = graphs.open_projection(gdir, sync=True, min_sync_interval_s=5.0)
-    items = proj.open_loops(person=str(person or ""), topic=str(topic or ""), status="open", limit=lim)
+    try:
+        items = proj.open_loops(person=str(person or ""), topic=str(topic or ""), status="open",
+                                limit=lim, as_of=cutoff)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from None
     if not items:
         return "Открытых вопросов, блокеров или поручений по заданному фильтру не найдено."
     lines = []
@@ -1068,15 +1081,19 @@ def sufler_open_loops(person: str = "", topic: str = "", limit: int = 25) -> str
 
 
 @_tool
-def sufler_timeline(topic: str = "", since: str = "", include_archive: bool = True, limit: int = 25) -> str:
+def sufler_timeline(topic: str = "", since: str = "", include_archive: bool = True, limit: int = 25, as_of: str = "") -> str:
     """Хронология решений графа (активных и замещённых, включая архивные встречи) (read-only)."""
     lim = _clamp_int(limit, default=25, lo=1, hi=100, name="limit")
+    cutoff = str(as_of or "").strip() or None
     gdir = graphs.graph_dir(_cfg())
     if gdir is None:
         return "Граф не настроен — хронология решений недоступна."
     proj = graphs.open_projection(gdir, sync=True, min_sync_interval_s=5.0)
-    items = proj.decisions(topic=str(topic or ""), since=str(since or ""),
-                           include_archive=bool(include_archive), limit=lim)
+    try:
+        items = proj.decisions(topic=str(topic or ""), since=str(since or ""),
+                               include_archive=bool(include_archive), limit=lim, as_of=cutoff)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from None
     if not items:
         return "Решений по заданному фильтру не найдено."
     lines = []

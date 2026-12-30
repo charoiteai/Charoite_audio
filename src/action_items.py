@@ -248,6 +248,18 @@ def _split_names(text: str) -> list[str]:
     return [x.strip() for x in _NAME_SEP.split(text or "") if x.strip() and _norm(x) not in _JOINERS]
 
 
+_QUALIFIER_RE = re.compile(r"\s*[(（]([^()（）]+)[)）]\s*$")
+
+
+def _split_qualifier(raw: str) -> tuple[str, str]:
+    """Split trailing parenthetical role/disambiguator: `'Имя (роль)' -> ('Имя', 'роль')`."""
+    s = (raw or "").strip()
+    m = _QUALIFIER_RE.search(s)
+    if not m:
+        return s, ""
+    return s[:m.start()].strip(), m.group(1).strip()
+
+
 def participants_set(names, owner: str = "") -> set[str]:
     """Имена в множество участников: заглушки («Собеседник 2», «Speaker 1»,
     «Я») и пустые отбрасываются, владелец добавляется. Пусто — участники
@@ -255,8 +267,13 @@ def participants_set(names, owner: str = "") -> set[str]:
     out: set[str] = set()
     for raw in names or ():
         name = str(raw or "").strip()
-        if name and not _PLACEHOLDER.match(name):
+        if not name or _PLACEHOLDER.match(name):
+            continue
+        base, qual = _split_qualifier(name)
+        if base and not _PLACEHOLDER.match(base):
             out.add(name)
+            if qual and base != name:
+                out.add(base)
     if owner and owner.strip():
         out.add(owner.strip())
         # И формы каждого слова владельца («Павлу», «Льву», «Ковалёвой»): «Павлу»
@@ -266,7 +283,8 @@ def participants_set(names, owner: str = "") -> set[str]:
         # в данных, а не только в порядке вызовов finalize_assignees. Только при
         # известных собеседниках: один участник — гейт «судить некого» в
         # flag_outsiders считает строки, и формы не должны его отпирать.
-        if len(out) >= 2:
+        distinct_bases = {_norm(_split_qualifier(p)[0]) for p in out if _split_qualifier(p)[0]}
+        if len(distinct_bases) >= 2:
             for word in owner.split():
                 out.update(_owner_forms(word))
     return out
@@ -274,15 +292,14 @@ def participants_set(names, owner: str = "") -> set[str]:
 
 def participants_of(transcript: str, owner: str = "") -> set[str]:
     """Участники из ТЕКСТА стенограммы в формате файла: шапка «Участники
-    (звучали в разговоре): …» (роли в скобках срезаются) и метки говорящих
-    «**Имя** [чч:мм]». Для живого объекта Transcript этот текст не годится —
-    брать Transcript.participants() и participants_set()."""
+    (звучали в разговоре): …» (роли в скобках сохраняются вместе с базовым именем)
+    и метки говорящих «**Имя** [чч:мм]». Для живого объекта Transcript этот текст
+    не годится — брать Transcript.participants() и participants_set()."""
     names: list[str] = []
     text = transcript or ""
     m = _PARTICIPANTS_HEAD.search(text)
     if m:
-        head = re.sub(r"\s*[(（].*?[)）]", "", m.group(1))
-        names += [x.strip() for x in head.split(",") if x.strip()]
+        names += [x.strip() for x in m.group(1).split(",") if x.strip()]
     names += [lab.strip() for lab in _SPEAKER_LABEL.findall(text)]
     return participants_set(names, owner)
 
@@ -347,16 +364,36 @@ def _same_people(whole: str, participants: set[str]) -> bool:
 
 
 def _is_participant(name: str, participants: set[str]) -> bool:
-    n = _norm(name).strip(".")
-    if not n or n in _COLLECTIVE or _PLACEHOLDER.match(n):
+    raw_base, raw_qual = _split_qualifier(name)
+    n_full = _norm(name).strip(".")
+    n = _norm(raw_base).strip(".")
+    q = _norm(raw_qual)
+    if not n or n in _COLLECTIVE or n_full in _COLLECTIVE or _PLACEHOLDER.match(n_full) or _PLACEHOLDER.match(n):
         return True    # собирательное или заглушка — не про человека, не судим (GLM M3)
     words = n.split()
     first = words[0]
     initial = re.fullmatch(r"([а-яa-z])\.", first)
+    parsed_participants = []
     for p in participants:
-        pf = _norm(p).split()
-        if not pf:
-            continue
+        p_base, p_qual = _split_qualifier(p)
+        pf = _norm(p_base).split()
+        if pf:
+            parsed_participants.append((pf, _norm(p_qual)))
+    # If the assignee carries a multi-word full name (e.g. "Участник Другой") AND at least one
+    # known multi-word participant/owner shares that first name (e.g. "Участник Один"),
+    # do not let single-word inflected owner forms bypass the surname check.
+    has_full_with_first = (
+        len(words) >= 2
+        and not initial
+        and any(len(pf) >= 2 and _same_person(first, pf[0]) for pf, _ in parsed_participants)
+    )
+    for pf, pq in parsed_participants:
+        # When the assignee explicitly carries a parenthetical role/disambiguator
+        # (e.g. "Алексей Соколов (дизайн)"), only a participant carrying a matching
+        # qualifier satisfies it — preventing absent namesake homonyms from passing.
+        if q:
+            if not pq or not _same_person(q, pq):
+                continue
         if n == " ".join(pf):
             return True
         if initial:
@@ -366,6 +403,15 @@ def _is_participant(name: str, participants: set[str]) -> bool:
             if any(w.startswith(initial.group(1)) for w in pf) and rest and \
                     any(_same_person(r, w) for r in rest for w in pf):
                 return True
+            continue
+        # When BOTH assignee and participant carry multi-word full names (e.g. first + last),
+        # require every word of the shorter full name to match so different surnames do not collide.
+        if len(words) >= 2 and len(pf) >= 2:
+            shorter, longer = (words, pf) if len(words) <= len(pf) else (pf, words)
+            if all(any(_same_person(sw, lw) for lw in longer) for sw in shorter):
+                return True
+            continue
+        if has_full_with_first and len(pf) == 1:
             continue
         # первое слово исполнителя — против КАЖДОГО слова участника: в шапке
         # может стоять «Дмитрий Петров», а в поручении — «Петров» (GLM I3)
@@ -385,7 +431,8 @@ def flag_outsiders(text: str, participants: set[str], lang: str = "ru") -> str:
     # Один известный участник — это владелец без опознанных собеседников
     # (1:1 без имён, сорванный разбор имён): судить некого, любое имя из
     # речи — законный исполнитель (GLM I2, круг 2).
-    if len(participants) < 2:
+    distinct_bases = {_norm(_split_qualifier(p)[0]) for p in participants if _split_qualifier(p)[0]}
+    if len(distinct_bases) < 2:
         return text
     mark = OUTSIDER_MARKS.get((lang or "ru").strip().lower()[:2], OUTSIDER_MARK)
     out: list[str] = []

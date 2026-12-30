@@ -679,10 +679,15 @@ class Transcript:
         текста: full() отдаёт «[чч:мм] Имя: …», а файл — «**Имя** [чч:мм]:»,
         и regex по одному формату слеп ко второму (Critical GLM/DS, круг 1 #510)."""
         with self._lock:
-            names = list(self._participants)
+            names: list[str] = []
+            for raw in self._participants:
+                clean = str(raw or "").strip()
+                if clean and clean not in names:
+                    names.append(clean)
             for _t0, _t1, spk, _text in self._blocks:
-                if spk and spk not in names:
-                    names.append(spk)
+                clean = str(spk or "").strip()
+                if clean and clean not in names:
+                    names.append(clean)
         return names
 
     def last(self) -> str:
