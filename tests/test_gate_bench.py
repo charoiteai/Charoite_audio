@@ -329,3 +329,125 @@ def test_cli_demands_a_command_and_an_output_file(tmp_path):
 def test_bench_row_is_immutable():
     with pytest.raises(dataclasses.FrozenInstanceError):
         R("ask", "ask", 0.9).label = "skip"
+
+
+def test_temperature_calibration_reduces_overconfidence_ece_below_sla():
+    # Завышенная уверенность 0.95 при фактической точности 60% -> сырой ECE = 0.35
+    dev_rows = [R("ask", "ask", 0.95) for _ in range(12)] + [R("skip", "ask", 0.95) for _ in range(8)]
+    ho_rows = [R("ask", "ask", 0.95) for _ in range(12)] + [R("skip", "ask", 0.95) for _ in range(8)]
+    raw_ece = gb.ece(ho_rows)
+    assert raw_ece is not None and raw_ece > 0.30
+    temp = gb.calibrate_temperature(dev_rows)
+    assert temp > 1.0
+    cal_rows = gb.apply_temperature(ho_rows, temp)
+    cal_ece = gb.ece(cal_rows)
+    assert cal_ece is not None and cal_ece <= 0.05
+    # По умолчанию out_of_sample=False (fail-closed)
+    default_sla = gb.check_calibration_sla(cal_rows, max_ece=0.05, max_lost=0.01, tau=0.9)
+    assert default_sla["ece_ok"] is True
+    assert default_sla["out_of_sample"] is False
+    assert default_sla["passed"] is False
+    sla = gb.check_calibration_sla(cal_rows, max_ece=0.05, max_lost=0.01, tau=0.9, out_of_sample=True)
+    assert sla["ece_ok"] is True
+    assert sla["passed"] is True
+
+
+def test_apply_temperature_rejects_non_positive_temperature():
+    with pytest.raises(ValueError):
+        gb.apply_temperature([R("ask", "ask", 0.8)], 0.0)
+    with pytest.raises(ValueError):
+        gb.apply_temperature([R("ask", "ask", 0.8)], -1.5)
+    with pytest.raises(ValueError):
+        gb.apply_temperature([R("ask", "ask", float("nan"))], 1.0)
+    with pytest.raises(ValueError):
+        gb.calibrate_temperature([R("ask", "ask", 0.8)], t_min=0.1, t_max=float("inf"))
+    # Малое t_min не схлопывается до 0.0 при округлении
+    tiny = gb.calibrate_temperature([R("ask", "ask", 0.55)], t_min=1e-5, t_max=1e-4)
+    assert tiny >= 1e-5
+
+
+def test_check_calibration_sla_validates_bounds_and_requires_out_of_sample():
+    rows = [R("ask", "ask", 0.9), R("skip", "skip", 0.9)]
+    default_in = gb.check_calibration_sla(rows, max_ece=0.15, max_lost=0.01, tau=0.9)
+    assert default_in["out_of_sample"] is False
+    assert default_in["passed"] is False
+    in_sample = gb.check_calibration_sla(rows, max_ece=0.15, max_lost=0.01, tau=0.9, out_of_sample=False)
+    assert in_sample["out_of_sample"] is False
+    assert in_sample["passed"] is False
+    skip_only = gb.check_calibration_sla(
+        [R("skip", "skip", 0.99)], max_ece=0.05, max_lost=0.01, tau=0.9, out_of_sample=True,
+    )
+    assert skip_only["lost"] is None
+    assert skip_only["lost_ok"] is False
+    assert skip_only["passed"] is False
+    with pytest.raises(ValueError):
+        gb.check_calibration_sla(rows, max_ece=1.5)
+    with pytest.raises(ValueError):
+        gb.check_calibration_sla(rows, max_lost=float("nan"))
+
+
+def test_calibrate_cli_subcommand_out_of_sample_and_check_sla(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(gb.nli, "judge", lambda: _Judge())
+    dev = tmp_path / "dev.jsonl"
+    ho = tmp_path / "held_out.jsonl"
+    overlap = tmp_path / "overlap.jsonl"
+    dev_content = (
+        "\n".join(
+            json.dumps({"text": f"Учебный вопрос {i}?", "label": "ask"}, ensure_ascii=False)
+            for i in range(10)
+        )
+        + "\n"
+        + "\n".join(
+            json.dumps({"text": f"Учебная реплика {i}", "label": "skip"}, ensure_ascii=False)
+            for i in range(10)
+        )
+        + "\n"
+    )
+    ho_content = (
+        "\n".join(
+            json.dumps({"text": f"Контрольный вопрос {i}?", "label": "ask"}, ensure_ascii=False)
+            for i in range(10)
+        )
+        + "\n"
+        + "\n".join(
+            json.dumps({"text": f"Контрольная реплика {i}", "label": "skip"}, ensure_ascii=False)
+            for i in range(10)
+        )
+        + "\n"
+    )
+    dev.write_text(dev_content, encoding="utf-8")
+    ho.write_text(ho_content, encoding="utf-8")
+    overlap.write_text(
+        dev_content + json.dumps({"text": "Контрольный вопрос 0?", "label": "ask"}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    # Без --dev оценка in_sample -> --check-sla обязан вернуть код 1
+    rc_in = gb.main(["calibrate", str(ho), "--backend", "nli", "--check-sla"])
+    assert rc_in == 1
+    payload_in = json.loads(capsys.readouterr().out)
+    assert payload_in["evaluation_split"] == "in_sample"
+    assert payload_in["sla"]["passed"] is False
+
+    # Тот же файл в --dev или пересечение реплик -> отказ с кодом 2
+    assert gb.main(["calibrate", str(ho), "--dev", str(ho), "--backend", "nli", "--check-sla"]) == 2
+    assert "тот же файл" in capsys.readouterr().err
+    assert gb.main(["calibrate", str(ho), "--dev", str(overlap), "--backend", "nli", "--check-sla"]) == 2
+    assert "пересекаются" in capsys.readouterr().err
+
+    # С дизъюнктным --dev -> out_of_sample и прохождение --check-sla (код 0)
+    rc_oos = gb.main(["calibrate", str(ho), "--dev", str(dev), "--backend", "nli", "--check-sla"])
+    assert rc_oos == 0
+    payload_oos = json.loads(capsys.readouterr().out)
+    assert payload_oos["backend"] == "nli-zero-shot-support"
+    assert payload_oos["evaluation_split"] == "out_of_sample"
+    assert payload_oos["temperature"] > 0.0
+    assert payload_oos["calibrated_ece"] <= 0.05
+    assert payload_oos["sla"]["passed"] is True
+
+    # Ветка eval --calibrate --dev: дизъюнктная проходит, совпадение файла отклоняется кодом 2
+    assert gb.main(["eval", str(ho), "--backend", "nli", "--calibrate", "--dev", str(ho)]) == 2
+    assert "тот же файл" in capsys.readouterr().err
+    assert gb.main(["eval", str(ho), "--backend", "nli", "--calibrate", "--dev", str(dev)]) == 0
+    eval_out = capsys.readouterr().out
+    assert "out-of-sample" in eval_out and "passed=True" in eval_out
