@@ -28,6 +28,7 @@ import contextlib
 import hashlib
 import json
 import math
+import os
 import pathlib
 import signal
 import sys
@@ -609,12 +610,60 @@ def _should_presplit(loaded: dossier.DossierLoad, accepted: list[str], files: di
             and len(loaded.parsed.body) + sources_chars > BATCH_SPLIT_CHARS)
 
 
-# Потолок времени внутри одной темы при ограниченном бюджете шага (№1306):
-# не сжигает весь 40-минутный прогон на одной тяжёлой теме и не карантинит при обрыве.
+# Базовый ориентир бюджета одной темы (№1306) и потолок при наличии очереди (№1811):
+# при достаточном шаге тяжёлая тема получает больше 600 с (ориентир до 1800 с при 5400 с
+# и очереди, и до всего остатка шага на последней теме), не расширяя предел шага, ночи и хвоста.
 TOPIC_BUDGET_S = 600.0
+TOPIC_BUDGET_MAX_S = 1800.0
+TOPIC_QUEUE_SHARE_DIVISOR = 3
 # Резерв внутри бюджета темы на фазу append после source_relevance: при длинной очереди
-# новых источников не даёт source_relevance сжечь весь бюджет темы в ноль без коммита.
+# новых источников не даёт source_relevance (включая повторы) сжечь бюджет темы в ноль.
 RELEVANCE_APPEND_RESERVE_S = 240.0
+# Пороги дорогого отбора: если один source_relevance (включая повторы) или суммарный отбор
+# уже дороги, после первого принятого источника сужаем порцию до одного принятого источника,
+# чтобы дать закончить его проверку и сохранить partial без потери работы.
+EXPENSIVE_RELEVANCE_S = 90.0
+EXPENSIVE_RELEVANCE_TOTAL_S = 180.0
+APPEND_RESERVE_MULTIPLIER = 3.0
+NIGHTLY_RUN_ID_ENV = "CHAROITE_NIGHTLY_RUN_ID"
+
+
+def _topic_budget_s(step_rem: float | None, remaining_topics: int) -> float | None:
+    """Адаптивный предел одной темы по остатку шага и размеру очереди."""
+    if step_rem is None:
+        return None
+    rem = max(0.0, step_rem)
+    if remaining_topics <= 1:
+        return rem
+    share = rem / min(remaining_topics, TOPIC_QUEUE_SHARE_DIVISOR)
+    return min(rem, max(TOPIC_BUDGET_S, min(TOPIC_BUDGET_MAX_S, share)))
+
+
+def _append_reserve_s(max_rel_s: float) -> float:
+    """Резерв бюджета темы на append/audit после отбора источников."""
+    return max(RELEVANCE_APPEND_RESERVE_S, max_rel_s * APPEND_RESERVE_MULTIPLIER)
+
+
+class _MeetingStarted(dossier_incremental.BudgetExhausted):
+    """Yield the model like a deadline, but do not report a timeout or quarantine."""
+
+
+def _relevance_guard(budget_check, remaining_s, reserve_s: float):
+    """Limit every request (including retries) once we have something to append."""
+    def remaining() -> float | None:
+        left = remaining_s()
+        return None if left is None else max(0.0, left - reserve_s)
+
+    def check() -> str | None:
+        stop = budget_check() if budget_check is not None else None
+        if stop:
+            return stop
+        left = remaining_s()
+        if left is not None and left <= reserve_s:
+            return f"резерв бюджета темы на добавку (осталось {left:.0f} с)"
+        return None
+
+    return dossier_incremental.budget_guard(check, remaining_s=remaining)
 
 
 def _append_sequential(theme: str, loaded: dossier.DossierLoad, accepted: list[str],
@@ -754,19 +803,26 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT, *,
             relevance_budget_exhausted = False
             try:
                 accepted, rejected = [], []
-                # Judge independently and finish every source before candidate
-                # generation: a bad candidate cannot reject any source.
-                for name in decision.new:
-                    if accepted and remaining_s is not None:
-                        rem = remaining_s()
-                        if rem is not None and rem <= RELEVANCE_APPEND_RESERVE_S:
-                            relevance_stop = dossier_incremental.BudgetExhausted(
-                                f"резерв бюджета темы на добавку (осталось {rem:.0f} с)",
-                                reason=telemetry.Reason.INTERRUPTED,
-                            )
-                            break
+                max_rel_s = 0.0
+                rel_total_s = 0.0
+                # Judge sources independently. A costly pass stops after the first
+                # useful batch. Unchecked sources stay pending, never rejected.
+                for idx, name in enumerate(decision.new):
+                    rem = None if remaining_s is None else remaining_s()
+                    has_budget = rem is not None
+                    reserve_s = _append_reserve_s(max_rel_s)
+                    if accepted and has_budget and rem <= reserve_s:
+                        relevance_stop = dossier_incremental.BudgetExhausted(
+                            f"резерв бюджета темы на добавку (осталось {rem:.0f} с)",
+                            reason=telemetry.Reason.INTERRUPTED,
+                        )
+                        break
+                    reserve_guard_active = bool(accepted and has_budget)
+                    rel_guard = (_relevance_guard(budget_check, remaining_s, reserve_s)
+                                 if reserve_guard_active else contextlib.nullcontext())
+                    rel_t0 = clock()
                     try:
-                        with telemetry.stage(telemetry.Stage.SOURCE_RELEVANCE):
+                        with rel_guard, telemetry.stage(telemetry.Stage.SOURCE_RELEVANCE):
                             relevant = dossier_incremental.source_relevance(theme, loaded, name, g.files[name], c)
                             if type(relevant) is not bool:
                                 raise dossier_incremental.Refused(
@@ -774,16 +830,40 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT, *,
                                     detail=telemetry.Detail.RELEVANCE_INCOMPLETE,
                                 )
                     except dossier_incremental.BudgetExhausted as exc:
+                        outer_stopped = isinstance(exc, _MeetingStarted) or (
+                            budget_check is not None and bool(budget_check())
+                        )
+                        outer_rem = None if remaining_s is None else remaining_s()
+                        if (reserve_guard_active and not outer_stopped and outer_rem is not None
+                                and outer_rem >= dossier_incremental.MIN_CALL_WINDOW_S):
+                            relevance_stop = exc
+                            break
                         if rejected:
                             relevance_stop = exc
                             relevance_budget_exhausted = True
                             break
                         raise
+                    rel_elapsed = max(0.0, clock() - rel_t0)
+                    max_rel_s = max(max_rel_s, rel_elapsed)
+                    rel_total_s += rel_elapsed
                     (accepted if relevant else rejected).append(name)
+                    expensive_relevance = has_budget and (
+                        max_rel_s >= EXPENSIVE_RELEVANCE_S or rel_total_s >= EXPENSIVE_RELEVANCE_TOTAL_S
+                    )
+                    if expensive_relevance and accepted and idx + 1 < len(decision.new):
+                        relevance_stop = dossier_incremental.BudgetExhausted(
+                            f"дорогой отбор источников ({rel_total_s:.0f} с) — сужаем порцию до {len(accepted)}",
+                            reason=telemetry.Reason.INTERRUPTED,
+                        )
+                        break
                 committed_accepted = [] if relevance_budget_exhausted else accepted
                 if committed_accepted:
+                    telemetry.begin_attempt()
                     try:
-                        split = _should_presplit(loaded, committed_accepted, g.files)
+                        split = (
+                            (len(committed_accepted) > 1 and expensive_relevance)
+                            or _should_presplit(loaded, committed_accepted, g.files)
+                        )
                         if not split:
                             try:
                                 body = dossier_incremental.append(theme, loaded, committed_accepted, g.files, c)
@@ -825,6 +905,8 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT, *,
                             raise dossier_incremental.Refused("missing partial dossier composition",
                                                                detail=telemetry.Detail.RENDER_INVALID)
                         entry_members = composed
+            except _MeetingStarted:
+                raise
             except dossier_incremental.BudgetExhausted as e:
                 print(f"  ⏹ {theme}: остановлено по бюджету ({e}) — без карантина, продолжим позже")
                 g.skipped += 1
@@ -869,6 +951,8 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT, *,
                         raw_body = generate(theme, supplied, g.files, c, temperature=temperature, fell_back=fell_back)
                         body = "" if dossier.DossierLoad("ok", raw_body).parsed.protected else graph_names.unlabel_speakers(
                             dossier.trim_to_format(raw_body))
+                except _MeetingStarted:
+                    raise
                 except dossier_incremental.BudgetExhausted as e:
                     print(f"  ⏹ {theme}: пересборка остановлена по бюджету ({e}) — без карантина")
                     g.skipped += 1
@@ -1022,7 +1106,7 @@ def _build(cand: Candidate, c: dict, lock_wait=lambda: LOCK_WAIT, *,
     if partial_progress:
         completed, total, stop = partial_progress
         print(f"  ◐ {theme}: частичный прогресс {completed}/{total} источников "
-              f"(остановлено по бюджету: {stop}) — без карантина, остаток на следующую ночь")
+              f"({stop}) — без карантина, остаток на следующую ночь")
     if copy is not None:
         print(f"  копия прежнего досье: {CHAROITE.dossier_dir}/.backup/{g.stamp}/")
     print(f"  ✓ {g.graph.name} · {theme}: {len(entry_members)} источников, {len(body_for_keys)} зн., {gen_s:.0f}с")
@@ -1065,13 +1149,20 @@ def _why_short(budget: float | None, started: float) -> str:
 def _drive(queue: list[Candidate], c: dict, *, full: bool, dry: bool,
            limit: int | None, budget_s: float | None, started: float,
            on_attempt=None) -> int:
-    """Пройти очередь; вернуть число попыток с моделью — знаменатель порога
-    «модель молчала» (выход out1 №621: «занят» и «изменилось» тоже попытки)."""
+    """Вернуть число попыток обработки тем для порога массовых отказов.
+
+    Включает подготовку запроса, даже если поток не открылся. Входы в
+    потоковый адаптер считаются отдельно в adapter_stream_entries.
+    """
     c_telemetry = telemetry.current() or telemetry.Collector()
     attempts = 0
     built = 0                 # --limit — потолок прогона, а не графа (аудит 26.08, Codex)
-    spent: list[float] = []   # все попытки с моделью, и отказы тоже (вход in3, DS M1)
+    spent_total = 0.0         # время завершённых генераций, включая отказы
+    spent_count = 0
     budget = budget_s   # решён в main: --full без бюджета — None (№749)
+    # pending includes this graph's current topic until done(). A lock failure
+    # retires all its remaining topics from the budget calculation at once.
+    active_remaining = sum(not item.g.busy for item in queue)
     for i, cand in enumerate(queue):
         g = cand.g
         if dry:
@@ -1090,7 +1181,7 @@ def _drive(queue: list[Candidate], c: dict, *, full: bool, dry: bool,
             g.over_limit += 1
             g.done(dry)
             continue
-        need = sum(spent) / len(spent) if spent else NEED_START_S
+        need = min(spent_total / spent_count, TOPIC_BUDGET_S) if spent_count else NEED_START_S
         if _short(budget, started, need):
             _tail(queue[i:], _why_short(budget, started), dry, full)
             break
@@ -1099,7 +1190,8 @@ def _drive(queue: list[Candidate], c: dict, *, full: bool, dry: bool,
         # дверь у владельца гейта, потолок ночи внутри.
         rest = _rest(budget, started)
         gate = {} if rest is None else {"default": rest}
-        if not live_gate.night_window_open(_root(), what="досье", clock=wall_clock, **gate):
+        root = _root()
+        if not live_gate.night_window_open(root, what="досье", clock=wall_clock, **gate):
             _tail(queue[i:], "время ночного прогона вышло", dry, full)
             break
         if _short(budget, started, need):
@@ -1113,39 +1205,69 @@ def _drive(queue: list[Candidate], c: dict, *, full: bool, dry: bool,
             return live_gate.night_wait_cap(
                 LOCK_WAIT if rest is None else min(LOCK_WAIT, rest), now=wall_clock)
         topic_started = clock()
+        remaining_topics = active_remaining
+        if not full and limit is not None:
+            remaining_topics = min(remaining_topics, limit - built)
+        topic_limit = (
+            None if budget is None
+            else _topic_budget_s(_rest(budget, started), remaining_topics)
+        )
 
         def topic_remaining_s() -> float | None:
             step_rem = _rest(budget, started)
-            if budget is None:
+            if topic_limit is None:
                 return step_rem
             # A finite step always has a deadline, even without a night window.
-            topic_rem = max(0.0, TOPIC_BUDGET_S - (clock() - topic_started))
-            return min(step_rem, topic_rem)
+            topic_rem = max(0.0, topic_limit - (clock() - topic_started))
+            return topic_rem if step_rem is None else min(step_rem, topic_rem)
 
         def topic_budget_check() -> str | None:
+            # A long topic can outlast the idle window. Check at each model
+            # admission and stream boundary, including relevance retries.
+            if live_gate.daemon_alive(root):
+                telemetry.refusal(telemetry.Reason.INTERRUPTED)
+                raise _MeetingStarted("началась встреча", reason=telemetry.Reason.INTERRUPTED)
             step_left = _rest(budget, started)
             if step_left is not None and step_left <= 0:
                 return _why_short(budget, started)
-            if budget is not None and (clock() - topic_started) >= TOPIC_BUDGET_S:
-                return f"бюджет темы досье вышел ({TOPIC_BUDGET_S:.0f} с)"
+            if topic_limit is not None and (clock() - topic_started) >= topic_limit:
+                return f"бюджет темы досье вышел ({topic_limit:.0f} с)"
             return None
 
-        refused, before = g.отказы, g.built
+        refused, before, late_before, bs_before = g.отказы, g.built, g.late, g.budget_stopped
         gen_s: float | None = None
-        try:
-            with c_telemetry.topic():
+        requests_before = c_telemetry.requests
+        with c_telemetry.topic():
+            try:
                 gen_s = _build(cand, c, lock_wait, budget_check=topic_budget_check, remaining_s=topic_remaining_s)
-                c_telemetry.complete_topic(attempted=gen_s is not None or g.отказы > refused,
-                                           committed=g.built - before, refused=g.отказы - refused)
-        finally:
-            # A signal can interrupt reporting after the dossier has already been written.
-            if gen_s is not None or g.отказы > refused or g.built > before:
-                attempts += 1
-                if on_attempt is not None:
-                    on_attempt()
-        if gen_s is not None:      # цена темы — генерация, без ожидания замка (Haiku I1)
-            spent.append(gen_s)
+            except _MeetingStarted:
+                g.skipped += 1
+                g.late += 1
+                print(f"  ⏹ {cand.theme}: началась встреча — уступаю модель, продолжим позже")
+            finally:
+                # A deferred SIGTERM can arrive after replace or during reporting.
+                # Count what reached disk even if this topic did not return normally.
+                committed = g.built - before
+                attempted = (
+                    gen_s is not None or g.отказы > refused or committed > 0
+                    or c_telemetry.requests > requests_before
+                )
+                if attempted:
+                    attempts += 1
+                    if on_attempt is not None:
+                        on_attempt()
+                c_telemetry.complete_topic(
+                    attempted=attempted, committed=committed, refused=g.отказы - refused,
+                    partial=committed if g.late > late_before else 0,
+                    budget_stopped=g.budget_stopped - bs_before,
+                )
+        # Partial work and timeouts do not predict a complete generation.
+        # The step still pays the full elapsed cost through _rest().
+        if gen_s is not None and g.late == late_before:
+            spent_total += gen_s
+            spent_count += 1
         built += g.built - before
+        active_remaining -= g.pending if g.busy else 1
         g.done(dry)
     return attempts
 
@@ -1157,7 +1279,7 @@ class RunResult:
         self.graphs: list[_GraphRun] = []
         self.attempts = 0
         self.scan_failed: list[str] = []
-        self.telemetry = telemetry.Collector()
+        self.telemetry = telemetry.Collector(nightly_run_id=os.environ.get(NIGHTLY_RUN_ID_ENV))
 
 
 def _write_telemetry_sidecar(root: pathlib.Path, snap: dict) -> None:
