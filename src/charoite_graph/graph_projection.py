@@ -18,6 +18,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 import dataclasses
+import datetime as dt
 import hashlib
 import json
 import os
@@ -28,11 +29,11 @@ import stat
 import threading
 import time
 
-from charoite_graph import frontmatter, graph_nodes, owner_ledger
+from charoite_graph import frontmatter, graph_nodes, owner_ledger, redirects
 from charoite_graph.graph_schema import GraphSchema, PLAIN, name_date
 from charoite_graph.text_norm import fold
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _WIKILINK_RE = re.compile(r"(?<!\!)\[\[([^\]|#\r\n]+)(?:#[^\]|\r\n]*)?(?:\|[^\]\r\n]*)?\]\]")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
@@ -48,9 +49,20 @@ _TYPED_REL_RE = re.compile(
 )
 _SUPERSEDED_BY_RE = re.compile(r"superseded_by\s*:\s*(\[\[[^\]]+\]\]|\S+)", re.IGNORECASE)
 _VALID_FROM_RE = re.compile(r"\bvalid_from\s*:\s*(\d{4}-\d{2}-\d{2})\b", re.IGNORECASE)
+_RECORDED_AT_RE = re.compile(r"\brecorded_at\s*:\s*(\d{4}-\d{2}-\d{2})\b", re.IGNORECASE)
+_INVALID_AT_RE = re.compile(r"\binvalid_at\s*:\s*(\d{4}-\d{2}-\d{2})\b", re.IGNORECASE)
+_DUE_DATE_RE = re.compile(r"(?:\bdue(?:_date)?\s*:\s*|\bдо\s+)(\d{4}-\d{2}-\d{2})\b", re.IGNORECASE)
+_AS_OF_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_AS_OF_DT_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:\d{2})?$"
+)
+_QUALIFIER_RE = re.compile(r"\s*[(（]([^()（）]+)[)）]\s*$")
+_META_QUAL_RE = re.compile(
+    r"^\s*[(（]\s*(?:(?:due(?:_date)?|valid_from|recorded_at|invalid_at|superseded_by)\s*:|до\s+\d{4}-\d{2}-\d{2}\b)",
+    re.IGNORECASE,
+)
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 _OWNER_RE = re.compile(r"(?:^|[\s(])@([A-Za-zА-Яа-яЁё0-9_.-]+)")
-_REDIRECT_RE = re.compile(r"^\s*#\s*.+?\s*(?:→|->)\s*\[\[([^\]|#]+)\]\]")
 
 _REL_ALIASES: dict[str, str] = {
     "blocks": "blocks",
@@ -114,7 +126,7 @@ _INTENT_RULES: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
      ("supersedes", "decision_in", "about_core")),
 )
 
-_SET_USER_VERSION_SQL = "PRAGMA user_version = 3"
+_SET_USER_VERSION_SQL = "PRAGMA user_version = 4"
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -133,11 +145,20 @@ CREATE TABLE IF NOT EXISTS files (
     mtime_ns INTEGER NOT NULL,
     size INTEGER NOT NULL,
     in_archive INTEGER NOT NULL,
+    is_merged INTEGER NOT NULL DEFAULT 0,
     stub_to TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_files_key ON files(key);
 CREATE INDEX IF NOT EXISTS idx_files_stem ON files(stem);
 CREATE INDEX IF NOT EXISTS idx_files_role ON files(role);
+
+CREATE TABLE IF NOT EXISTS file_aliases (
+    rel TEXT NOT NULL,
+    alias TEXT NOT NULL,
+    alias_fold TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_file_aliases_rel ON file_aliases(rel);
+CREATE INDEX IF NOT EXISTS idx_file_aliases_fold ON file_aliases(alias_fold);
 
 CREATE TABLE IF NOT EXISTS edges (
     src_rel TEXT NOT NULL,
@@ -161,6 +182,9 @@ CREATE TABLE IF NOT EXISTS facts (
     origin TEXT NOT NULL,
     text TEXT NOT NULL,
     valid_from TEXT NOT NULL,
+    recorded_at TEXT NOT NULL DEFAULT '',
+    invalid_at TEXT NOT NULL DEFAULT '',
+    due_date TEXT NOT NULL DEFAULT '',
     superseded_by TEXT NOT NULL,
     effective_superseded_by TEXT NOT NULL,
     owner TEXT NOT NULL,
@@ -284,13 +308,97 @@ def _extract_title(text: str, stem: str) -> str:
     return stem
 
 
-def _detect_stub(body: str) -> str:
-    for line in body.splitlines():
-        if not line.strip():
-            continue
-        m = _REDIRECT_RE.match(line)
-        return _norm_key(m.group(1)) if m else ""
-    return ""
+def norm_as_of(as_of: str | None) -> str | None:
+    """Validate optional ISO-8601 date (`YYYY-MM-DD`) or datetime cutoff strictly."""
+    if as_of is None:
+        return None
+    clean = str(as_of).strip()
+    if not clean:
+        return None
+    if _AS_OF_RE.match(clean):
+        try:
+            return dt.date.fromisoformat(clean).isoformat()
+        except ValueError as exc:
+            raise ValueError(f"invalid as_of date: {as_of!r}") from exc
+    if _AS_OF_DT_RE.match(clean):
+        iso = clean[:-1] + "+00:00" if clean.endswith("Z") else clean
+        try:
+            return dt.datetime.fromisoformat(iso).date().isoformat()
+        except (ValueError, OverflowError) as exc:
+            raise ValueError(f"invalid as_of date: {as_of!r}") from exc
+    raise ValueError(f"invalid as_of date: {as_of!r}")
+
+
+_norm_as_of = norm_as_of
+
+
+def _split_person_qualifier(raw: str) -> tuple[str, str]:
+    s = (raw or "").strip().lstrip("@").strip()
+    m = _QUALIFIER_RE.search(s)
+    if not m:
+        return fold(s), ""
+    return fold(s[:m.start()].strip()), fold(m.group(1).strip())
+
+
+def _person_matches(wanted: str, owner: str, text: str) -> bool:
+    """Canonical person match preserving parenthetical role disambiguators.
+
+    Prevents `Алексей Соколов (дизайн)` from leaking into queries for `Алексей Соколов`,
+    while supporting `@Owner`, `[[Люди/Name]]`, and exact boundary text mentions.
+    """
+    w_base, w_qual = _split_person_qualifier(wanted)
+    if not w_base:
+        return True
+    w_full = f"{w_base} ({w_qual})" if w_qual else w_base
+    if owner:
+        o_base, o_qual = _split_person_qualifier(owner)
+        if w_qual:
+            if o_base == w_base and o_qual == w_qual:
+                return True
+        else:
+            # Unqualified query matches exact unqualified owner (or single-token @handle),
+            # never a differently-qualified namesake like "имя (дизайн)".
+            if not o_qual and (o_base == w_base or (len(w_base.split()) == 1 and w_base in o_base.split())):
+                return True
+    # Inspect explicit [[People/Name]] wikilinks in fact text
+    txt = text or ""
+    for lk in _WIKILINK_RE.findall(txt):
+        target = lk.split("/", 1)[1] if "/" in lk else lk
+        t_base, t_qual = _split_person_qualifier(target)
+        if w_qual:
+            if t_base == w_base and t_qual == w_qual:
+                return True
+        else:
+            if not t_qual and (t_base == w_base or (len(w_base.split()) == 1 and w_base in t_base.split())):
+                return True
+    # Inspect plain text mention outside [[wikilinks]] with boundary + qualifier guard
+    plain_txt = _WIKILINK_RE.sub(" ", txt)
+    low = fold(plain_txt)
+    if w_qual:
+        return w_full in low
+    pos = 0
+    wlen = len(w_base)
+    while True:
+        idx = low.find(w_base, pos)
+        if idx == -1:
+            return False
+        before_ok = idx == 0 or not low[idx - 1].isalnum()
+        end = idx + wlen
+        after = low[end:]
+        after_ok = not after or not after[0].isalnum()
+        # Reject if immediately followed by a parenthetical role qualifier like " (дизайн)",
+        # while allowing metadata parentheticals like "(due: 2026-02-10)" or "(valid_from: ...)".
+        qual_follows = bool(re.match(r"^\s*[(（][^()（）]+[)）]", after)) and not bool(_META_QUAL_RE.match(after))
+        if before_ok and after_ok and not qual_follows:
+            return True
+        pos = idx + 1
+
+
+def _detect_stub(text: str) -> tuple[bool, str]:
+    info = redirects.stub_info(text)
+    if not info.merged:
+        return False, ""
+    return True, (_norm_key(info.target) if info.target else "")
 
 
 def _is_marked_superseded(text: str) -> bool:
@@ -330,21 +438,23 @@ def _read_no_follow(path: pathlib.Path, root_resolved: pathlib.Path) -> str | No
 
 def _parse_markdown(
     rel: str, text: str, *, schema: GraphSchema,
-) -> tuple[str, str, str, list[tuple[str, str, str, str, str]], list[tuple[str, str, str, str, str, str, str]], list[tuple[int, str, str]]]:
-    """Extract (title, doc_date, stub_to, edges, facts, sections) without LLM calls."""
+) -> tuple[str, str, bool, str, list[str], str, list[tuple[str, str, str, str, str]], list[tuple[object, ...]], list[tuple[int, str, str]]]:
+    """Extract metadata, aliases, edges, facts, and sections in a single frontmatter pass."""
     stem = pathlib.PurePosixPath(rel).stem
-    fm_block, body = frontmatter.split(text)
+    pfm = frontmatter.parse_once(text, rel)
+    body = pfm.body
     title = _extract_title(body, stem)
     doc_date = name_date(rel) or ""
-    if not doc_date and fm_block:
+    if not doc_date and pfm.raw_fm is not None:
         for key in ("дата", "date", "собрано", "created", "valid_from"):
-            val = frontmatter.scalar_field(text, key)
+            val = pfm.scalar_field(key)
             if val:
                 found = name_date(val)
                 if found:
                     doc_date = found
                     break
-    stub_to = _detect_stub(body)
+    is_merged, stub_to = _detect_stub(text)
+    aliases = pfm.list_field("aliases") if pfm.raw_fm is not None else []
 
     edges: list[tuple[str, str, str, str, str]] = []
     seen_edges: set[tuple[str, str, str]] = set()
@@ -360,12 +470,12 @@ def _parse_markdown(
         seen_edges.add(sig)
         edges.append((raw, dkey, rel_type, ctx[:240], doc_date))
 
-    if fm_block:
+    if pfm.raw_fm is not None:
         for keys, rel_type in _FM_LIST_REL:
             for field in keys:
-                vals = frontmatter.list_field(text, field)
+                vals = pfm.list_field(field)
                 if not vals:
-                    sc = frontmatter.scalar_field(text, field)
+                    sc = pfm.scalar_field(field)
                     if sc:
                         vals = [sc]
                 for v in vals:
@@ -463,12 +573,18 @@ def _parse_markdown(
             vm = _VALID_FROM_RE.search(fact_text)
             if vm:
                 valid_from = vm.group(1)
+            rm = _RECORDED_AT_RE.search(fact_text)
+            recorded_at = rm.group(1) if rm else doc_date
+            im = _INVALID_AT_RE.search(fact_text)
+            invalid_at = im.group(1) if im else ""
+            dm = _DUE_DATE_RE.search(fact_text)
+            due_date = dm.group(1) if dm else ""
             superseded_by = ""
             sbm = _SUPERSEDED_BY_RE.search(fact_text)
             if sbm:
                 fact_status = "superseded" if fact_kind == "decision" else "closed"
                 superseded_by = sbm.group(1).strip()
-            elif _is_marked_superseded(fact_text) or re.search(r"\binvalid_at\s*:\s*\d{4}-\d{2}-\d{2}\b", fact_text):
+            elif _is_marked_superseded(fact_text) or bool(invalid_at):
                 fact_status = "superseded" if fact_kind == "decision" else "closed"
                 superseded_by = "superseded"
             own_m = _OWNER_RE.search(fact_text)
@@ -480,10 +596,13 @@ def _parse_markdown(
                     if "/" in lk and schema.is_person_folder(lk.split("/", 1)[0]):
                         owner = lk.split("/", 1)[1]
                         break
-            facts.append((fact_kind, fact_status, fact_text, valid_from, superseded_by, owner, cur_heading, line_idx))
+            facts.append((
+                fact_kind, fact_status, fact_text, valid_from, recorded_at, invalid_at,
+                due_date, superseded_by, owner, cur_heading, line_idx,
+            ))
 
     _flush_section()
-    return title, doc_date, stub_to, edges, facts, sections
+    return title, doc_date, is_merged, stub_to, aliases, body, edges, facts, sections
 
 
 _FTS_TOKEN_RE = re.compile(r"[A-Za-zА-Яа-яЁё0-9]+")
@@ -696,7 +815,7 @@ class GraphProjection:
             conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('graph_root', ?)",
                          (str(self.graph),))
             # SQLite PRAGMAs do not support bound parameters; use an inline constant SQL literal.
-            conn.execute("PRAGMA user_version = 3")
+            conn.execute("PRAGMA user_version = 4")
             if not self._schema_matches(conn):
                 raise ValueError("projection schema version mismatch")
 
@@ -784,14 +903,16 @@ class GraphProjection:
     def sync(self, *, min_interval_s: float = 0.0, cancel_event: threading.Event | None = None) -> SyncStats:
         """Incrementally synchronize the SQLite projection with Markdown files on disk.
 
-        Runs the disk walk under `BEGIN IMMEDIATE` so concurrent writers never apply
-        snapshots out of order. When any directory/file walk error occurs, skips `gone`
-        deletions so transient filesystem/iCloud errors never wipe live index rows.
+        Reads and parses changed Markdown files outside `BEGIN IMMEDIATE` (with a single
+        `frontmatter.parse_once` pass per file) so write-lock hold time stays minimal,
+        then re-verifies stat snapshots under `BEGIN IMMEDIATE` before applying writes.
+        When any directory/file walk error occurs, skips `gone` deletions so transient
+        filesystem/iCloud errors never wipe live index rows.
         """
         t0 = time.monotonic()
         self._check_cancelled(cancel_event)
-        if min_interval_s > 0.0:
-            with self._connect(write=False) as conn:
+        with self._connect(write=False) as conn:
+            if min_interval_s > 0.0:
                 row = conn.execute("SELECT value FROM meta WHERE key = 'last_sync_ts'").fetchone()
                 if row is not None:
                     try:
@@ -802,6 +923,31 @@ class GraphProjection:
                         cnt = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
                         return SyncStats(0, 0, 0, cnt, (time.monotonic() - t0) * 1000.0,
                                          walk_errors=0, skipped_ttl=True)
+            snap_existing = {
+                row["rel"]: (row["mtime_ns"], row["size"])
+                for row in conn.execute("SELECT rel, mtime_ns, size FROM files")
+            }
+
+        # Phase 1: walk, read, and parse changed files OUTSIDE the SQLite write lock.
+        pre_disk, _ = self._walk_markdown() if cancel_event is None else self._walk_markdown(cancel_event)
+        self._check_cancelled(cancel_event)
+        root_resolved = self.graph.resolve() if self.graph.is_dir() else self.graph
+        parsed_cache: dict[str, tuple[int, int, tuple]] = {}
+        for rel, (full, mtime_ns, size, _in_arch) in pre_disk.items():
+            self._check_cancelled(cancel_event)
+            if snap_existing.get(rel) == (mtime_ns, size):
+                continue
+            try:
+                text = _read_no_follow(full, root_resolved)
+            except OSError:
+                continue
+            if text is None:
+                continue
+            parsed = _parse_markdown(rel, text, schema=self.schema)
+            title_stems = _stemmed_text(parsed[0])
+            body_stems = _stemmed_text(parsed[5])
+            parsed_cache[rel] = (mtime_ns, size, (*parsed, title_stems, body_stems))
+
         added = updated = removed = unchanged = 0
         with self._connect(write=True, cancel_event=cancel_event) as conn:
             disk, walk_errors = self._walk_markdown() if cancel_event is None else self._walk_markdown(cancel_event)
@@ -818,6 +964,7 @@ class GraphProjection:
                     self._check_cancelled(cancel_event)
                     old_rowid = existing[rel][0]
                     conn.execute("DELETE FROM files WHERE rel = ?", (rel,))
+                    conn.execute("DELETE FROM file_aliases WHERE rel = ?", (rel,))
                     conn.execute("DELETE FROM edges WHERE src_rel = ?", (rel,))
                     conn.execute("DELETE FROM facts WHERE rel = ?", (rel,))
                     conn.execute("DELETE FROM sections WHERE rel = ?", (rel,))
@@ -832,19 +979,29 @@ class GraphProjection:
                 if prev is not None and (prev[1], prev[2]) == (mtime_ns, size):
                     unchanged += 1
                     continue
-                try:
-                    text = _read_no_follow(full, root_resolved)
-                except OSError:
-                    walk_errors += 1
-                    continue
-                if text is None:
-                    walk_errors += 1
-                    continue
+                cached = parsed_cache.get(rel)
+                if cached is not None and (cached[0], cached[1]) == (mtime_ns, size):
+                    title, doc_date, is_merged, stub_to, aliases, body_only, edges, facts, sections, title_stems, body_stems = cached[2]
+                else:
+                    try:
+                        text = _read_no_follow(full, root_resolved)
+                    except OSError:
+                        walk_errors += 1
+                        continue
+                    if text is None:
+                        walk_errors += 1
+                        continue
+                    title, doc_date, is_merged, stub_to, aliases, body_only, edges, facts, sections = _parse_markdown(
+                        rel, text, schema=self.schema,
+                    )
+                    title_stems = _stemmed_text(title)
+                    body_stems = _stemmed_text(body_only)
                 if prev is None:
                     added += 1
                 else:
                     updated += 1
                 # Always clear prior per-rel rows before re-inserting (safe under concurrency)
+                conn.execute("DELETE FROM file_aliases WHERE rel = ?", (rel,))
                 conn.execute("DELETE FROM edges WHERE src_rel = ?", (rel,))
                 conn.execute("DELETE FROM facts WHERE rel = ?", (rel,))
                 conn.execute("DELETE FROM sections WHERE rel = ?", (rel,))
@@ -852,22 +1009,23 @@ class GraphProjection:
                     conn.execute("DELETE FROM docs_fts WHERE rowid = ?", (prev[0],))
                     conn.execute("DELETE FROM current_docs_fts WHERE rowid = ?", (prev[0],))
 
-                title, doc_date, stub_to, edges, facts, sections = _parse_markdown(
-                    rel, text, schema=self.schema,
-                )
                 key = _norm_key(rel)
                 stem = fold(pathlib.PurePosixPath(rel).stem)
                 kind = rel.split("/", 1)[0] if "/" in rel else ""
                 role = self._role_for(rel, in_archive)
-                _, body_only = frontmatter.split(text)
 
                 cur = conn.execute(
                     "INSERT OR REPLACE INTO files "
-                    "(rel, key, stem, title, kind, role, doc_date, mtime_ns, size, in_archive, stub_to) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (rel, key, stem, title, kind, role, doc_date, mtime_ns, size, int(in_archive), stub_to),
+                    "(rel, key, stem, title, kind, role, doc_date, mtime_ns, size, in_archive, is_merged, stub_to) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (rel, key, stem, title, kind, role, doc_date, mtime_ns, size, int(in_archive), int(is_merged), stub_to),
                 )
                 doc_rowid = cur.lastrowid
+                if aliases:
+                    conn.executemany(
+                        "INSERT INTO file_aliases (rel, alias, alias_fold) VALUES (?, ?, ?)",
+                        [(rel, a, fold(a)) for a in aliases if a.strip()],
+                    )
                 if edges:
                     conn.executemany(
                         "INSERT INTO edges (src_rel, dst_raw, dst_key, rel_type, context_line, edge_date) "
@@ -877,23 +1035,25 @@ class GraphProjection:
                 if facts:
                     occ_counts: dict[str, int] = {}
                     fact_rows: list[tuple[object, ...]] = []
-                    for fk, fst, ft, vf, sb, own, sec, lno in facts:
+                    for fk, fst, ft, vf, rec_at, inv_at, due_dt, sb, own, sec, lno in facts:
                         base_id = owner_ledger.make_fact_id(rel, fk, ft, vf, occurrence=1)
                         occ = occ_counts.get(base_id, 0) + 1
                         occ_counts[base_id] = occ
                         fid = base_id if occ == 1 else f"{base_id}#{occ}"
                         origin, ev_list = _extract_evidence_for_fact(rel, role, ft)
                         fact_rows.append((
-                            fid, rel, fk, fst, fst, origin, ft, vf, sb, sb, own, sec,
+                            fid, rel, fk, fst, fst, origin, ft, vf, rec_at, inv_at, due_dt,
+                            sb, sb, own, sec,
                             int(in_archive), json.dumps(ev_list, ensure_ascii=False),
                             owner_ledger.METHOD_VERSION, lno,
                         ))
                     conn.executemany(
                         "INSERT INTO facts "
                         "(fact_id, rel, kind, status, effective_status, origin, text, valid_from, "
+                        "recorded_at, invalid_at, due_date, "
                         "superseded_by, effective_superseded_by, owner, section, in_archive, "
                         "evidence_json, method_version, line_no) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         fact_rows,
                     )
                 if sections:
@@ -901,8 +1061,6 @@ class GraphProjection:
                         "INSERT INTO sections (rel, ord, heading, body) VALUES (?, ?, ?, ?)",
                         [(rel, ord_i, heading, sec_body) for ord_i, heading, sec_body in sections],
                     )
-                title_stems = _stemmed_text(title)
-                body_stems = _stemmed_text(body_only)
                 conn.execute(
                     "INSERT INTO docs_fts (rowid, rel, title, body, title_stems, body_stems) "
                     "VALUES (?, ?, ?, ?, ?, ?)",
@@ -942,7 +1100,7 @@ class GraphProjection:
             return
         for rel in sorted(set(rels)):
             row = conn.execute(
-                "SELECT f.rowid, f.role, f.stub_to, d.title, d.body, d.title_stems "
+                "SELECT f.rowid, f.role, f.is_merged, f.stub_to, d.title, d.body, d.title_stems "
                 "FROM files f JOIN docs_fts d ON d.rowid = f.rowid WHERE f.rel = ?",
                 (rel,),
             ).fetchone()
@@ -950,7 +1108,7 @@ class GraphProjection:
                 continue
             rowid = row["rowid"]
             conn.execute("DELETE FROM current_docs_fts WHERE rowid = ?", (rowid,))
-            if row["role"] == "dossier" or row["stub_to"]:
+            if row["role"] == "dossier" or row["is_merged"] or row["stub_to"]:
                 continue
             inactive_lines = {
                 r["line_no"]
@@ -1190,37 +1348,129 @@ class GraphProjection:
 
     def _resolve_file(self, conn: sqlite3.Connection, name_or_rel: str, *,
                       include_archive: bool = False) -> sqlite3.Row | None:
+        """Cardinality-safe node lookup: never silently picks one among ambiguous homonyms."""
         q = _norm_key(name_or_rel)
         if not q:
             return None
         row = conn.execute(
-            "SELECT * FROM files WHERE key = ? AND stub_to = '' AND (? OR in_archive = 0) LIMIT 1", (q, include_archive)
+            "SELECT * FROM files WHERE key = ? AND is_merged = 0 AND stub_to = '' "
+            "AND (? OR in_archive = 0) LIMIT 1",
+            (q, include_archive),
         ).fetchone()
         if row is not None:
             return row
-        row = conn.execute(
-            "SELECT * FROM files WHERE stem = ? AND stub_to = '' AND (? OR in_archive = 0) "
-            "ORDER BY role = 'node' DESC, rel LIMIT 1", (q, include_archive)
-        ).fetchone()
-        if row is not None:
-            return row
+        stems = conn.execute(
+            "SELECT * FROM files WHERE stem = ? AND is_merged = 0 AND stub_to = '' "
+            "AND (? OR in_archive = 0) ORDER BY role = 'node' DESC, rel",
+            (q, include_archive),
+        ).fetchall()
+        if len(stems) == 1:
+            return stems[0]
+        if len(stems) > 1:
+            node_stems = [r for r in stems if r["role"] == "node"]
+            if len(node_stems) == 1:
+                return node_stems[0]
+            return None
+        alias_rows = conn.execute(
+            "SELECT DISTINCT f.* FROM file_aliases a JOIN files f ON f.rel = a.rel "
+            "WHERE a.alias_fold = ? AND f.is_merged = 0 AND f.stub_to = '' "
+            "AND (? OR f.in_archive = 0) ORDER BY f.role = 'node' DESC, f.rel",
+            (q, include_archive),
+        ).fetchall()
+        if len(alias_rows) == 1:
+            return alias_rows[0]
+        if len(alias_rows) > 1:
+            return None
         esc = f"%{_escape_like(q)}%"
-        return conn.execute(
+        partial = conn.execute(
             "SELECT * FROM files WHERE (key LIKE ? ESCAPE '\\' OR stem LIKE ? ESCAPE '\\') "
-            "AND stub_to = '' AND (? OR in_archive = 0) ORDER BY role = 'node' DESC, rel LIMIT 1",
+            "AND is_merged = 0 AND stub_to = '' AND (? OR in_archive = 0) "
+            "ORDER BY role = 'node' DESC, rel LIMIT 2",
             (esc, esc, include_archive),
-        ).fetchone()
+        ).fetchall()
+        return partial[0] if len(partial) == 1 else None
+
+    def search_nodes(self, query: str, *, include_archive: bool = False, limit: int = 10) -> list[dict]:
+        """Explicit disambiguation search returning all matching non-merged nodes and aliases."""
+        q = _norm_key(query)
+        if not q or limit <= 0:
+            return []
+        esc = f"%{_escape_like(q)}%"
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT f.rel, f.key, f.stem, f.title, f.kind, f.role, f.doc_date, f.in_archive "
+                "FROM files f LEFT JOIN file_aliases a ON a.rel = f.rel "
+                "WHERE f.is_merged = 0 AND f.stub_to = '' AND (? OR f.in_archive = 0) "
+                "AND (f.key = ? OR f.stem = ? OR a.alias_fold = ? "
+                "     OR f.key LIKE ? ESCAPE '\\' OR f.stem LIKE ? ESCAPE '\\' OR a.alias_fold LIKE ? ESCAPE '\\') "
+                "GROUP BY f.rel "
+                "ORDER BY MAX(CASE WHEN f.key = ? OR f.stem = ? OR a.alias_fold = ? THEN 1 ELSE 0 END) DESC, "
+                "         f.role = 'node' DESC, f.rel "
+                "LIMIT ?",
+                (include_archive, q, q, q, esc, esc, esc, q, q, q, limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    @staticmethod
+    def _owner_acts_as_of(conn: sqlite3.Connection, cutoff: str) -> dict[str, dict]:
+        cutoff_utc = f"{cutoff}T23:59:59.999999Z"
+        rows = conn.execute(
+            "SELECT seq, acted_at, acted_at_utc, action, target_fact_id, by_fact_id, by_source "
+            "FROM owner_actions "
+            "WHERE action != 'merge_decision' AND acted_at_utc <= ? "
+            "ORDER BY acted_at_utc ASC, raw_line_no ASC",
+            (cutoff_utc,),
+        ).fetchall()
+        out: dict[str, dict] = {}
+        for r in rows:
+            out[r["target_fact_id"]] = dict(r)
+        return out
+
+    @staticmethod
+    def _reconstruct_fact_as_of(row: sqlite3.Row, cutoff: str, acts_as_of: dict[str, dict]) -> tuple[str, str, str]:
+        """Reconstruct `(status, origin, superseded_by)` of a fact as of historical date `cutoff`."""
+        kind = row["kind"]
+        base_status = row["status"]
+        base_sup = row["superseded_by"] or ""
+        inv_at = row["invalid_at"] or ""
+        if base_status in ("superseded", "closed"):
+            if inv_at and inv_at > cutoff:
+                base_status = "open" if kind == "open_loop" else "active"
+                base_sup = ""
+            elif base_sup and base_sup != "superseded":
+                sup_date = name_date(base_sup)
+                if sup_date and sup_date > cutoff:
+                    base_status = "open" if kind == "open_loop" else "active"
+                    base_sup = ""
+        base_origin = "dossier_derived" if row["file_role"] == "dossier" else "primary_quote"
+        act = acts_as_of.get(row["fact_id"])
+        if act is None or act["action"] == "revoke":
+            return base_status, base_origin, base_sup
+        a = act["action"]
+        if a == "confirm":
+            return ("open" if kind == "open_loop" else "active"), "owner_confirmed", ""
+        if a == "supersede":
+            return "superseded", base_origin, (act["by_source"] or act["by_fact_id"] or "owner")
+        if a == "dispute":
+            return "disputed", base_origin, base_sup
+        if a == "reject":
+            return "rejected", base_origin, base_sup
+        if a == "close_loop":
+            return "closed", base_origin, (act["by_source"] or act["by_fact_id"] or base_sup)
+        if a == "reopen_loop":
+            return ("open" if kind == "open_loop" else "active"), base_origin, ""
+        return base_status, base_origin, base_sup
 
     def search_fts(self, query: str, *, limit: int = 10, include_archive: bool = False,
-                   require_current_primary: bool = False) -> list[dict]:
-        """BM25 search with line-level current-primary filtering and Russian stem fallback.
+                   require_current_primary: bool = False, as_of: str | None = None) -> list[dict]:
+        """BM25 search with line-level current-primary filtering, Russian stem fallback, and `as_of` cutoff.
 
         When `require_current_primary=True`, queries `current_docs_fts` (which omits derived
         dossiers and strips lines of retired/closed/rejected/disputed facts while keeping
-        active facts from the same meeting searchable; note that file titles and free prose
-        outside structured fact lines remain indexed, and multiline facts strip their header
-        line). Falls back to stemmed columns when exact `unicode61` tokens miss inflected forms.
+        active facts from the same meeting searchable). When `as_of` (`YYYY-MM-DD`) is provided,
+        documents dated after `as_of` (and dossiers without a date `<= as_of`) are strictly excluded.
         """
+        cutoff = _norm_as_of(as_of)
         ftsq = _fts_query(query)
         if not ftsq or limit <= 0:
             return []
@@ -1232,10 +1482,11 @@ class GraphProjection:
                     "snippet(current_docs_fts, 2, '[', ']', '...', 24) AS snippet, "
                     "bm25(current_docs_fts) AS rank "
                     "FROM current_docs_fts JOIN files f ON f.rel = current_docs_fts.rel "
-                    "WHERE current_docs_fts MATCH ? AND f.stub_to = '' AND (? OR f.in_archive = 0) "
-                    "AND f.role != 'dossier' "
+                    "WHERE current_docs_fts MATCH ? AND f.is_merged = 0 AND f.stub_to = '' "
+                    "AND (? OR f.in_archive = 0) AND f.role != 'dossier' "
+                    "AND (? IS NULL OR f.doc_date = '' OR f.doc_date <= ?) "
                     "ORDER BY rank ASC LIMIT ?",
-                    (exact_match, include_archive, limit),
+                    (exact_match, include_archive, cutoff, cutoff, limit),
                 ).fetchall()
             else:
                 rows = conn.execute(
@@ -1243,9 +1494,12 @@ class GraphProjection:
                     "snippet(docs_fts, 2, '[', ']', '...', 24) AS snippet, "
                     "bm25(docs_fts) AS rank "
                     "FROM docs_fts JOIN files f ON f.rel = docs_fts.rel "
-                    "WHERE docs_fts MATCH ? AND f.stub_to = '' AND (? OR f.in_archive = 0) "
+                    "WHERE docs_fts MATCH ? AND f.is_merged = 0 AND f.stub_to = '' "
+                    "AND (? OR f.in_archive = 0) "
+                    "AND (? IS NULL OR ((f.doc_date = '' OR f.doc_date <= ?) "
+                    "     AND (f.role != 'dossier' OR (f.doc_date != '' AND f.doc_date <= ?)))) "
                     "ORDER BY rank ASC LIMIT ?",
-                    (exact_match, include_archive, limit),
+                    (exact_match, include_archive, cutoff, cutoff, cutoff, limit),
                 ).fetchall()
             out = [dict(r) for r in rows]
             if len(out) >= limit:
@@ -1263,10 +1517,11 @@ class GraphProjection:
                     "current_docs_fts.body AS raw_body, "
                     "bm25(current_docs_fts) AS rank "
                     "FROM current_docs_fts JOIN files f ON f.rel = current_docs_fts.rel "
-                    "WHERE current_docs_fts MATCH ? AND f.stub_to = '' AND (? OR f.in_archive = 0) "
-                    "AND f.role != 'dossier' "
+                    "WHERE current_docs_fts MATCH ? AND f.is_merged = 0 AND f.stub_to = '' "
+                    "AND (? OR f.in_archive = 0) AND f.role != 'dossier' "
+                    "AND (? IS NULL OR f.doc_date = '' OR f.doc_date <= ?) "
                     "ORDER BY rank ASC LIMIT ?",
-                    (stem_match, include_archive, limit * 2),
+                    (stem_match, include_archive, cutoff, cutoff, limit * 2),
                 ).fetchall()
             else:
                 stem_rows = conn.execute(
@@ -1274,9 +1529,12 @@ class GraphProjection:
                     "docs_fts.body AS raw_body, "
                     "bm25(docs_fts) AS rank "
                     "FROM docs_fts JOIN files f ON f.rel = docs_fts.rel "
-                    "WHERE docs_fts MATCH ? AND f.stub_to = '' AND (? OR f.in_archive = 0) "
+                    "WHERE docs_fts MATCH ? AND f.is_merged = 0 AND f.stub_to = '' "
+                    "AND (? OR f.in_archive = 0) "
+                    "AND (? IS NULL OR ((f.doc_date = '' OR f.doc_date <= ?) "
+                    "     AND (f.role != 'dossier' OR (f.doc_date != '' AND f.doc_date <= ?)))) "
                     "ORDER BY rank ASC LIMIT ?",
-                    (stem_match, include_archive, limit * 2),
+                    (stem_match, include_archive, cutoff, cutoff, cutoff, limit * 2),
                 ).fetchall()
             for r in stem_rows:
                 if r["rel"] in seen_rels:
@@ -1291,20 +1549,30 @@ class GraphProjection:
             return out
 
     def node_card(self, name_or_rel: str, *, edge_limit: int = 30,
-                  include_archive: bool = False) -> dict | None:
-        """Return a structured card for any node: metadata, typed outgoing/incoming edges, facts."""
+                  fact_limit: int | None = None, include_archive: bool = False,
+                  as_of: str | None = None) -> dict | None:
+        """Return a structured card for any node: metadata, typed edges, facts (with optional `as_of`)."""
+        cutoff = _norm_as_of(as_of)
+        f_limit = edge_limit if fact_limit is None else max(0, int(fact_limit))
         with self._connect() as conn:
             row = self._resolve_file(conn, name_or_rel, include_archive=include_archive)
             if row is None:
                 return None
+            if cutoff is not None:
+                if row["doc_date"] and row["doc_date"] > cutoff:
+                    return None
+                if row["role"] == "dossier" and (not row["doc_date"] or row["doc_date"] > cutoff):
+                    return None
             rel = row["rel"]
             key = row["key"]
             stem = row["stem"]
             outgoing = [
                 dict(r) for r in conn.execute(
                     "SELECT dst_raw, dst_key, rel_type, context_line, edge_date "
-                    "FROM edges WHERE src_rel = ? ORDER BY edge_date DESC, rel_type, dst_raw LIMIT ?",
-                    (rel, edge_limit),
+                    "FROM edges WHERE src_rel = ? "
+                    "AND (? IS NULL OR edge_date = '' OR edge_date <= ?) "
+                    "ORDER BY edge_date DESC, rel_type, dst_raw LIMIT ?",
+                    (rel, cutoff, cutoff, edge_limit),
                 ).fetchall()
             ]
             incoming = [
@@ -1312,19 +1580,59 @@ class GraphProjection:
                     "SELECT e.src_rel, e.rel_type, e.context_line, e.edge_date "
                     "FROM edges e JOIN files sf ON sf.rel = e.src_rel "
                     "WHERE (e.dst_key = ? OR e.dst_key = ?) AND (? OR sf.in_archive = 0) "
+                    "AND sf.is_merged = 0 AND sf.stub_to = '' "
+                    "AND (? IS NULL OR ((e.edge_date = '' OR e.edge_date <= ?) "
+                    "     AND (sf.doc_date = '' OR sf.doc_date <= ?) "
+                    "     AND (sf.role != 'dossier' OR (sf.doc_date != '' AND sf.doc_date <= ?)))) "
                     "ORDER BY e.edge_date DESC, e.rel_type, e.src_rel LIMIT ?",
-                    (key, stem, include_archive, edge_limit),
+                    (key, stem, include_archive, cutoff, cutoff, cutoff, cutoff, edge_limit),
                 ).fetchall()
             ]
-            facts = [
-                dict(r) for r in conn.execute(
-                    "SELECT fact_id, kind, effective_status AS status, status AS raw_status, origin, "
-                    "text, valid_from, effective_superseded_by AS superseded_by, owner, section "
-                    "FROM facts WHERE rel = ? AND effective_status != 'rejected' "
-                    "ORDER BY valid_from DESC, id DESC LIMIT ?",
-                    (rel, edge_limit),
-                ).fetchall()
-            ]
+            if cutoff is None:
+                facts = [
+                    dict(r) for r in conn.execute(
+                        "SELECT fact_id, kind, effective_status AS status, status AS raw_status, origin, "
+                        "text, valid_from, recorded_at, invalid_at, due_date, "
+                        "effective_superseded_by AS superseded_by, owner, section "
+                        "FROM facts WHERE rel = ? AND effective_status != 'rejected' "
+                        "ORDER BY valid_from DESC, id DESC LIMIT ?",
+                        (rel, f_limit),
+                    ).fetchall()
+                ]
+            else:
+                acts_as_of = self._owner_acts_as_of(conn, cutoff)
+                facts = []
+                for r in conn.execute(
+                    "SELECT fa.fact_id, fa.kind, fa.status, fa.text, fa.valid_from, "
+                    "fa.recorded_at, fa.invalid_at, fa.due_date, fa.superseded_by, "
+                    "fa.owner, fa.section, f.role AS file_role "
+                    "FROM facts fa JOIN files f ON f.rel = fa.rel "
+                    "WHERE fa.rel = ? "
+                    "AND (fa.valid_from = '' OR fa.valid_from <= ?) "
+                    "AND (fa.recorded_at = '' OR fa.recorded_at <= ?) "
+                    "ORDER BY fa.valid_from DESC, fa.id DESC",
+                    (rel, cutoff, cutoff),
+                ).fetchall():
+                    st, org, sup = self._reconstruct_fact_as_of(r, cutoff, acts_as_of)
+                    if st == "rejected":
+                        continue
+                    facts.append({
+                        "fact_id": r["fact_id"],
+                        "kind": r["kind"],
+                        "status": st,
+                        "raw_status": r["status"],
+                        "origin": org,
+                        "text": r["text"],
+                        "valid_from": r["valid_from"],
+                        "recorded_at": r["recorded_at"],
+                        "invalid_at": r["invalid_at"],
+                        "due_date": r["due_date"],
+                        "superseded_by": sup,
+                        "owner": r["owner"],
+                        "section": r["section"],
+                    })
+                    if len(facts) >= f_limit:
+                        break
             sections = [
                 {"heading": r["heading"], "chars": len(r["body"])}
                 for r in conn.execute(
@@ -1346,14 +1654,21 @@ class GraphProjection:
 
     def typed_neighbors(self, name_or_rel: str, *, rel_types: Sequence[str] = (),
                         hops: int = 1, limit: int = 20,
-                        include_archive: bool = False) -> list[dict]:
-        """Typed 1-2 hop traversal over edges, optionally filtered by MAGMA rel_types and archive scope."""
+                        include_archive: bool = False,
+                        as_of: str | None = None) -> list[dict]:
+        """Typed 1-2 hop traversal over edges, optionally filtered by MAGMA rel_types, archive scope, and `as_of`."""
+        cutoff = _norm_as_of(as_of)
         if limit <= 0 or hops <= 0:
             return []
         with self._connect() as conn:
             start = self._resolve_file(conn, name_or_rel, include_archive=include_archive)
             if start is None:
                 return []
+            if cutoff is not None:
+                if start["doc_date"] and start["doc_date"] > cutoff:
+                    return []
+                if start["role"] == "dossier" and (not start["doc_date"] or start["doc_date"] > cutoff):
+                    return []
             visited = {start["rel"]}
             frontier = [(start["rel"], start["key"], start["stem"])]
             results: list[dict] = []
@@ -1363,15 +1678,19 @@ class GraphProjection:
                 for src_rel, src_key, src_stem in frontier:
                     # Outgoing
                     for e in conn.execute(
-                        "SELECT dst_key, rel_type, context_line, edge_date FROM edges WHERE src_rel = ?",
-                        (src_rel,),
+                        "SELECT dst_key, rel_type, context_line, edge_date FROM edges "
+                        "WHERE src_rel = ? AND (? IS NULL OR edge_date = '' OR edge_date <= ?)",
+                        (src_rel, cutoff, cutoff),
                     ).fetchall():
                         if allowed and e["rel_type"] not in allowed:
                             continue
                         target = conn.execute(
                             "SELECT rel, key, stem, title, role, doc_date FROM files "
-                            "WHERE (key = ? OR stem = ?) AND stub_to = '' AND (? OR in_archive = 0) LIMIT 1",
-                            (e["dst_key"], e["dst_key"], include_archive),
+                            "WHERE (key = ? OR stem = ?) AND is_merged = 0 AND stub_to = '' "
+                            "AND (? OR in_archive = 0) "
+                            "AND (? IS NULL OR ((doc_date = '' OR doc_date <= ?) "
+                            "     AND (role != 'dossier' OR (doc_date != '' AND doc_date <= ?)))) LIMIT 1",
+                            (e["dst_key"], e["dst_key"], include_archive, cutoff, cutoff, cutoff),
                         ).fetchone()
                         if target and target["rel"] not in visited:
                             visited.add(target["rel"])
@@ -1391,8 +1710,9 @@ class GraphProjection:
                     # Incoming
                     for e in conn.execute(
                         "SELECT src_rel, rel_type, context_line, edge_date FROM edges "
-                        "WHERE dst_key = ? OR dst_key = ?",
-                        (src_key, src_stem),
+                        "WHERE (dst_key = ? OR dst_key = ?) "
+                        "AND (? IS NULL OR edge_date = '' OR edge_date <= ?)",
+                        (src_key, src_stem, cutoff, cutoff),
                     ).fetchall():
                         if allowed and e["rel_type"] not in allowed:
                             continue
@@ -1400,8 +1720,11 @@ class GraphProjection:
                             continue
                         target = conn.execute(
                             "SELECT rel, key, stem, title, role, doc_date FROM files "
-                            "WHERE rel = ? AND stub_to = '' AND (? OR in_archive = 0) LIMIT 1",
-                            (e["src_rel"], include_archive),
+                            "WHERE rel = ? AND is_merged = 0 AND stub_to = '' "
+                            "AND (? OR in_archive = 0) "
+                            "AND (? IS NULL OR ((doc_date = '' OR doc_date <= ?) "
+                            "     AND (role != 'dossier' OR (doc_date != '' AND doc_date <= ?)))) LIMIT 1",
+                            (e["src_rel"], include_archive, cutoff, cutoff, cutoff),
                         ).fetchone()
                         if target:
                             visited.add(target["rel"])
@@ -1425,40 +1748,93 @@ class GraphProjection:
 
     def open_loops(self, *, person: str = "", topic: str = "", status: str = "open",
                    include_archive: bool = False, include_rejected: bool = False,
-                   exclude_derived: bool = False, limit: int = 30) -> list[dict]:
-        """List open questions, blockers, and pending action items filtered by person/topic."""
+                   exclude_derived: bool = False, limit: int = 30,
+                   as_of: str | None = None) -> list[dict]:
+        """List open questions, blockers, and pending action items filtered by person/topic/as_of."""
+        cutoff = _norm_as_of(as_of)
         if limit <= 0:
             return []
         with self._connect() as conn:
             selected = status if status and status != "all" else None
             show_rejected = bool(include_rejected or selected == "rejected")
-            p_fold = fold(person.strip())
+            wanted_person = (person or "").strip()
             t_fold = fold(topic.strip())
             out: list[dict] = []
+            if cutoff is None:
+                cursor = conn.execute(
+                    "SELECT fact_id, rel, kind, effective_status AS status, status AS raw_status, "
+                    "origin, text, valid_from, recorded_at, invalid_at, due_date, "
+                    "owner, section, in_archive, evidence_json "
+                    "FROM facts WHERE kind IN ('open_loop', 'blocker') AND (:archive OR in_archive = 0) "
+                    "AND (:show_rejected OR effective_status != 'rejected') "
+                    "AND (:allow_derived OR origin != 'dossier_derived') "
+                    "AND (:status IS NULL OR effective_status = :status "
+                    "     OR (:status = 'open' AND effective_status = 'active')) "
+                    "ORDER BY valid_from DESC, id DESC",
+                    {
+                        "archive": include_archive,
+                        "show_rejected": show_rejected,
+                        "allow_derived": not exclude_derived,
+                        "status": selected,
+                    },
+                )
+                for r in cursor:
+                    d = dict(r)
+                    d["evidence"] = json.loads(d.pop("evidence_json") or "[]")
+                    if wanted_person and not _person_matches(wanted_person, d["owner"], d["text"]):
+                        continue
+                    if t_fold and t_fold not in fold(d["rel"]) and t_fold not in fold(d["text"]):
+                        continue
+                    out.append(d)
+                    if len(out) >= limit:
+                        break
+                return out
+
+            acts_as_of = self._owner_acts_as_of(conn, cutoff)
             cursor = conn.execute(
-                "SELECT fact_id, rel, kind, effective_status AS status, status AS raw_status, "
-                "origin, text, valid_from, owner, section, in_archive, evidence_json "
-                "FROM facts WHERE kind IN ('open_loop', 'blocker') AND (:archive OR in_archive = 0) "
-                "AND (:show_rejected OR effective_status != 'rejected') "
-                "AND (:allow_derived OR origin != 'dossier_derived') "
-                "AND (:status IS NULL OR effective_status = :status "
-                "     OR (:status = 'open' AND effective_status = 'active')) "
-                "ORDER BY valid_from DESC, id DESC",
-                {
-                    "archive": include_archive,
-                    "show_rejected": show_rejected,
-                    "allow_derived": not exclude_derived,
-                    "status": selected,
-                },
+                "SELECT fa.fact_id, fa.rel, fa.kind, fa.status, fa.text, fa.valid_from, "
+                "fa.recorded_at, fa.invalid_at, fa.due_date, fa.superseded_by, "
+                "fa.owner, fa.section, fa.in_archive, fa.evidence_json, "
+                "f.doc_date AS file_doc_date, f.role AS file_role "
+                "FROM facts fa JOIN files f ON f.rel = fa.rel "
+                "WHERE fa.kind IN ('open_loop', 'blocker') AND (:archive OR fa.in_archive = 0) "
+                "AND (fa.valid_from = '' OR fa.valid_from <= :cutoff) "
+                "AND (fa.recorded_at = '' OR fa.recorded_at <= :cutoff) "
+                "AND (f.doc_date = '' OR f.doc_date <= :cutoff) "
+                "AND (f.role != 'dossier' OR (f.doc_date != '' AND f.doc_date <= :cutoff)) "
+                "ORDER BY fa.valid_from DESC, fa.id DESC",
+                {"archive": include_archive, "cutoff": cutoff},
             )
             for r in cursor:
-                d = dict(r)
-                d["evidence"] = json.loads(d.pop("evidence_json") or "[]")
-                if p_fold and p_fold not in fold(d["owner"]) and p_fold not in fold(d["text"]):
+                eff_st, eff_org, _ = self._reconstruct_fact_as_of(r, cutoff, acts_as_of)
+                if not show_rejected and eff_st == "rejected":
                     continue
-                if t_fold and t_fold not in fold(d["rel"]) and t_fold not in fold(d["text"]):
+                if exclude_derived and eff_org == "dossier_derived":
                     continue
-                out.append(d)
+                if selected is not None:
+                    if not (eff_st == selected or (selected == "open" and eff_st == "active")):
+                        continue
+                if wanted_person and not _person_matches(wanted_person, r["owner"], r["text"]):
+                    continue
+                if t_fold and t_fold not in fold(r["rel"]) and t_fold not in fold(r["text"]):
+                    continue
+                out.append({
+                    "fact_id": r["fact_id"],
+                    "rel": r["rel"],
+                    "kind": r["kind"],
+                    "status": eff_st,
+                    "raw_status": r["status"],
+                    "origin": eff_org,
+                    "text": r["text"],
+                    "valid_from": r["valid_from"],
+                    "recorded_at": r["recorded_at"],
+                    "invalid_at": r["invalid_at"],
+                    "due_date": r["due_date"],
+                    "owner": r["owner"],
+                    "section": r["section"],
+                    "in_archive": r["in_archive"],
+                    "evidence": json.loads(r["evidence_json"] or "[]"),
+                })
                 if len(out) >= limit:
                     break
             return out
@@ -1467,13 +1843,15 @@ class GraphProjection:
                   include_archive: bool = True, include_rejected: bool = False,
                   exclude_derived: bool = False, limit: int = 30,
                   matches: Callable[[dict], bool] | None = None, include_earliest: bool = False,
-                  cancel_event: threading.Event | None = None) -> list[dict]:
-        """Newest decisions first, with optional filtering before the result limit.
+                  cancel_event: threading.Event | None = None,
+                  as_of: str | None = None) -> list[dict]:
+        """Newest decisions first, with optional filtering before the result limit and `as_of` cutoff.
 
         With include_earliest, reserve the last slot for the first matching
         decision in the timeline. Keep memory bounded even on long histories.
         Return no partial results when the caller cancels the scan.
         """
+        cutoff = _norm_as_of(as_of)
         if limit <= 0 or (cancel_event is not None and cancel_event.is_set()):
             return []
         with self._connect() as conn:
@@ -1481,31 +1859,88 @@ class GraphProjection:
             show_rejected = bool(include_rejected or selected == "rejected")
             t_fold = fold(topic.strip())
             out: list[dict] = []
+            if cutoff is None:
+                cursor = conn.execute(
+                    "SELECT fact_id, rel, effective_status AS status, status AS raw_status, origin, "
+                    "text, valid_from, recorded_at, invalid_at, due_date, "
+                    "effective_superseded_by AS superseded_by, owner, section, "
+                    "in_archive, evidence_json "
+                    "FROM facts WHERE kind = 'decision' AND (:archive OR in_archive = 0) "
+                    "AND (:show_rejected OR effective_status != 'rejected') "
+                    "AND (:allow_derived OR origin != 'dossier_derived') "
+                    "AND (:status IS NULL OR effective_status = :status) "
+                    "AND (:since IS NULL OR valid_from >= :since) "
+                    "ORDER BY valid_from DESC, id DESC",
+                    {
+                        "archive": include_archive,
+                        "show_rejected": show_rejected,
+                        "allow_derived": not exclude_derived,
+                        "status": selected,
+                        "since": since or None,
+                    },
+                )
+                for r in cursor:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return []
+                    if t_fold and t_fold not in fold(r["rel"]) and t_fold not in fold(r["text"]):
+                        continue
+                    d = dict(r)
+                    d["evidence"] = json.loads(d.pop("evidence_json") or "[]")
+                    if matches is not None and not matches(d):
+                        continue
+                    if len(out) < limit:
+                        out.append(d)
+                    else:
+                        out[-1] = d
+                    if len(out) == limit and not include_earliest:
+                        break
+                return [] if cancel_event is not None and cancel_event.is_set() else out
+
+            acts_as_of = self._owner_acts_as_of(conn, cutoff)
             cursor = conn.execute(
-                "SELECT fact_id, rel, effective_status AS status, status AS raw_status, origin, "
-                "text, valid_from, effective_superseded_by AS superseded_by, owner, section, "
-                "in_archive, evidence_json "
-                "FROM facts WHERE kind = 'decision' AND (:archive OR in_archive = 0) "
-                "AND (:show_rejected OR effective_status != 'rejected') "
-                "AND (:allow_derived OR origin != 'dossier_derived') "
-                "AND (:status IS NULL OR effective_status = :status) "
-                "AND (:since IS NULL OR valid_from >= :since) "
-                "ORDER BY valid_from DESC, id DESC",
-                {
-                    "archive": include_archive,
-                    "show_rejected": show_rejected,
-                    "allow_derived": not exclude_derived,
-                    "status": selected,
-                    "since": since or None,
-                },
+                "SELECT fa.fact_id, fa.rel, fa.kind, fa.status, fa.text, fa.valid_from, "
+                "fa.recorded_at, fa.invalid_at, fa.due_date, fa.superseded_by, "
+                "fa.owner, fa.section, fa.in_archive, fa.evidence_json, "
+                "f.doc_date AS file_doc_date, f.role AS file_role "
+                "FROM facts fa JOIN files f ON f.rel = fa.rel "
+                "WHERE fa.kind = 'decision' AND (:archive OR fa.in_archive = 0) "
+                "AND (:since IS NULL OR fa.valid_from >= :since) "
+                "AND (fa.valid_from = '' OR fa.valid_from <= :cutoff) "
+                "AND (fa.recorded_at = '' OR fa.recorded_at <= :cutoff) "
+                "AND (f.doc_date = '' OR f.doc_date <= :cutoff) "
+                "AND (f.role != 'dossier' OR (f.doc_date != '' AND f.doc_date <= :cutoff)) "
+                "ORDER BY fa.valid_from DESC, fa.id DESC",
+                {"archive": include_archive, "since": since or None, "cutoff": cutoff},
             )
             for r in cursor:
                 if cancel_event is not None and cancel_event.is_set():
                     return []
+                eff_st, eff_org, eff_sup = self._reconstruct_fact_as_of(r, cutoff, acts_as_of)
+                if not show_rejected and eff_st == "rejected":
+                    continue
+                if exclude_derived and eff_org == "dossier_derived":
+                    continue
+                if selected is not None and eff_st != selected:
+                    continue
                 if t_fold and t_fold not in fold(r["rel"]) and t_fold not in fold(r["text"]):
                     continue
-                d = dict(r)
-                d["evidence"] = json.loads(d.pop("evidence_json") or "[]")
+                d = {
+                    "fact_id": r["fact_id"],
+                    "rel": r["rel"],
+                    "status": eff_st,
+                    "raw_status": r["status"],
+                    "origin": eff_org,
+                    "text": r["text"],
+                    "valid_from": r["valid_from"],
+                    "recorded_at": r["recorded_at"],
+                    "invalid_at": r["invalid_at"],
+                    "due_date": r["due_date"],
+                    "superseded_by": eff_sup,
+                    "owner": r["owner"],
+                    "section": r["section"],
+                    "in_archive": r["in_archive"],
+                    "evidence": json.loads(r["evidence_json"] or "[]"),
+                }
                 if matches is not None and not matches(d):
                     continue
                 if len(out) < limit:
@@ -1602,14 +2037,14 @@ class GraphProjection:
             if not q:
                 return None
             row = conn.execute(
-                "SELECT * FROM files WHERE role = 'dossier' AND stub_to = '' AND (? OR in_archive = 0) "
+                "SELECT * FROM files WHERE role = 'dossier' AND is_merged = 0 AND stub_to = '' AND (? OR in_archive = 0) "
                 "AND (key = ? OR stem = ?) LIMIT 1",
                 (include_archive, q, q),
             ).fetchone()
             if row is None:
                 # Case-insensitive fold match in Python (SQLite LIKE is ASCII-only for case folding)
                 for cand in conn.execute(
-                    "SELECT * FROM files WHERE role = 'dossier' AND stub_to = '' AND (? OR in_archive = 0) ORDER BY stem",
+                    "SELECT * FROM files WHERE role = 'dossier' AND is_merged = 0 AND stub_to = '' AND (? OR in_archive = 0) ORDER BY stem",
                     (include_archive,),
                 ).fetchall():
                     if q in cand["stem"] or q in fold(cand["title"]):
@@ -1724,6 +2159,8 @@ def _clear_legacy_projection_cache(
             conn.execute("DELETE FROM sections")
         if "edges" in existing_tables:
             conn.execute("DELETE FROM edges")
+        if "file_aliases" in existing_tables:
+            conn.execute("DELETE FROM file_aliases")
         if "files" in existing_tables:
             conn.execute("DELETE FROM files")
         if "owner_actions" in existing_tables:

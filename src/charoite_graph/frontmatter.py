@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import dataclasses
 import functools
 import json
 import re
@@ -93,6 +94,103 @@ def _list_fallback(fm: str, key: str) -> list:
     return [m.group(1).strip().strip("\"'")] if m else []
 
 
+def _unwrap_wikilink(item) -> str | None:
+    """Unwrap PyYAML's nested-list representation `[['Target']]` of unquoted `[[Target]]`."""
+    if (isinstance(item, list) and len(item) == 1
+            and isinstance(item[0], list) and len(item[0]) == 1
+            and isinstance(item[0][0], str)):
+        target = item[0][0].strip()
+        if target:
+            return f"[[{target}]]"
+    return None
+
+
+def _coerce_list_items(fm: str, key: str, data: dict) -> list[str]:
+    """Normalize a YAML field into a deduplicated list of strings, unwrapping `[[wikilink]]`."""
+    raw = data.get(key) if data else _list_fallback(fm, key)
+    unwrapped_scalar = _unwrap_wikilink(raw)
+    if unwrapped_scalar is not None:
+        raw = [unwrapped_scalar]
+    elif isinstance(raw, str):
+        raw = [raw]
+    if raw is None or isinstance(raw, dict):
+        return []
+    if not isinstance(raw, list):
+        raw = [raw]
+    if any(_is_literal(x) for x in raw):
+        fb = [a for a in _list_fallback(fm, key) if a not in ("null", "~")]
+        raw = fb if fb else [str(x) for x in raw if isinstance(x, str) or _is_literal(x)]
+    else:
+        coerced: list[str] = []
+        for x in raw:
+            if isinstance(x, str):
+                coerced.append(x)
+            else:
+                wl = _unwrap_wikilink(x)
+                if wl is not None:
+                    coerced.append(wl)
+        raw = coerced
+    out: list[str] = []
+    for item in raw:
+        if item is None or isinstance(item, (dict, list)):
+            continue
+        s = str(item).strip()
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+@dataclasses.dataclass(frozen=True)
+class ParsedFrontmatter:
+    """Single-pass parsed frontmatter to avoid repeated YAML parsing per document."""
+    raw_fm: str | None
+    body: str
+    data: dict
+    _text: str = ""
+
+    def list_field(self, key: str) -> list[str]:
+        if self.raw_fm is None:
+            return []
+        return _coerce_list_items(self.raw_fm, key, self.data)
+
+    def scalar_field(self, key: str) -> str:
+        if self.raw_fm is None:
+            return ""
+        if self.data:
+            if key not in self.data:
+                return ""
+            val = self.data.get(key)
+            if val is None or isinstance(val, dict):
+                return ""
+            wl = _unwrap_wikilink(val)
+            if wl is not None:
+                return wl
+            if isinstance(val, list):
+                return ""
+            if isinstance(val, str):
+                return val.strip()
+            if hasattr(val, "isoformat"):
+                return str(val.isoformat())
+            return str(val).strip()
+        return scalar_field(self._text, key)
+
+
+def parse_once(text: str, where: str = "") -> ParsedFrontmatter:
+    """Split and parse YAML frontmatter exactly once per document (BOM-safe)."""
+    clean = (text or "").removeprefix(_BOM)
+    fm, body = split(clean)
+    if fm is None:
+        return ParsedFrontmatter(raw_fm=None, body=body, data={}, _text=clean)
+    try:
+        loaded = yaml.safe_load(fm)
+    except yaml.YAMLError as e:
+        print(f"frontmatter: шапка не разобрана{f' ({where})' if where else ''}: "
+              f"{str(e).splitlines()[0][:120]}", file=sys.stderr, flush=True)
+        loaded = {}
+    data = loaded if isinstance(loaded, dict) else {}
+    return ParsedFrontmatter(raw_fm=fm, body=body, data=data, _text=clean)
+
+
 def list_field(text: str, key: str, where: str = "") -> list[str]:
     """Поле-список шапки (`aliases:`, `auto_aliases:`): список, блок или
     одиночная строка; пустые и дубли — вон. BOM перед шапкой не прячет поле: его
@@ -102,29 +200,7 @@ def list_field(text: str, key: str, where: str = "") -> list[str]:
     if fm is None:
         return []
     data = parse(text, where)
-    raw = data.get(key) if data else _list_fallback(fm, key)
-    if isinstance(raw, str):
-        raw = [raw]
-    if raw is None or isinstance(raw, (dict,)):
-        return []                       # `aliases: null`/`~`/mapping — псевдонимов нет (luna r3)
-    if not isinstance(raw, list):
-        raw = [raw]
-    if any(_is_literal(x) for x in raw):
-        # число/дата/булево YAML уже «понял» по-своему (`01` → 1, `on` → True):
-        # псевдоним берём из текста поля, как записан (GLM r2); если текст
-        # поля fallback не разобрал — строки из YAML не выбрасываем (DS r3)
-        fb = [a for a in _list_fallback(fm, key) if a not in ("null", "~")]
-        raw = fb if fb else [str(x) for x in raw if isinstance(x, str) or _is_literal(x)]
-    else:
-        raw = [x for x in raw if isinstance(x, str)]   # null/mapping/список внутри — вон
-    out: list[str] = []
-    for item in raw:
-        if item is None or isinstance(item, (dict, list)):
-            continue
-        s = str(item).strip()
-        if s and s not in out:
-            out.append(s)
-    return out
+    return _coerce_list_items(fm, key, data)
 
 
 def aliases(text: str, where: str = "") -> list[str]:

@@ -1593,11 +1593,47 @@ class GraphSearch:
         ordered = sorted(ranks.items(), key=lambda item: (-item[1], item[0]))
         return ordered[:limit]
 
+    @staticmethod
+    def _doc_date_iso(d: Doc) -> str:
+        nd = name_date(d.rel)
+        if nd:
+            return nd
+        pfm = frontmatter.parse_once(d.text, d.rel)
+        if pfm.raw_fm is not None:
+            for key in ("дата", "date", "собрано", "created", "valid_from"):
+                val = pfm.scalar_field(key)
+                if val:
+                    found = name_date(val)
+                    if found:
+                        return found
+        return ""
+
+    @staticmethod
+    def _strip_future_lines(text: str, cutoff_day: str) -> str:
+        kept: list[str] = []
+        for line in (text or "").splitlines():
+            dates = _DATE_RX.findall(line)
+            if dates and any(f"{y}-{m}-{day}" > cutoff_day for y, m, day in dates):
+                continue
+            kept.append(line)
+        return "\n".join(kept)
+
+    @staticmethod
+    def _strip_future_hop(block: str, cutoff_day: str) -> str:
+        """Strip future-dated lines from a rendered hop block (`• rel\\n  body`), returning '' if body is empty."""
+        lines = (block or "").splitlines()
+        if not lines:
+            return ""
+        header = lines[0]
+        body = GraphSearch._strip_future_lines("\n".join(lines[1:]), cutoff_day).strip()
+        return f"{header}\n  {body}" if body else ""
+
     # ---------------------------------------------------------------- поиск
     def search(self, query: str, *, limit: int = 4, snippet_chars: int = 500,
                semantic: bool = True, embed_timeout: float = 6.0,
                dossiers: bool = True, dossier_limit: int = 2,
-               dossier_chars: int | None = None, ppr: bool = False) -> Result:
+               dossier_chars: int | None = None, ppr: bool = False,
+               as_of: str | None = None) -> Result:
         """Выдача по запросу. Индекс не прогрет — Result(ready=False): у
         вызывающего своя деградация (узлы графа, молчание). Протухший индекс
         обновляется фоном, ответ — по текущему. `dossiers=False` — ось бенча:
@@ -1608,7 +1644,11 @@ class GraphSearch:
         `None` — прежнее тело `snippet_chars * 3` (MCP и выдача для человека). Числа
         полосы даёт профиль потребителя (`brain.Profile`, №855). Тема, сводки
         которой нет в снимке, слота не занимает и при умолчаниях: берётся следующая
-        годная, и её счёт идёт в покрытие вердикта — как у любой показанной сводки."""
+        годная, и её счёт идёт в покрытие вердикта — как у любой показанной сводки.
+        При заданном `as_of` (`YYYY-MM-DD`) документы и фрагменты позже этой даты
+        жёстко исключаются (включая 1-hop переходы и досье позже `as_of`)."""
+        from charoite_graph.graph_projection import norm_as_of
+        cutoff_day = norm_as_of(as_of)
         if not self.ready:
             gen = self._gen
             return Result([], 0, ready=False, query=query, skipped=gen.skipped, unread=gen.unread,
@@ -1620,7 +1660,31 @@ class GraphSearch:
         # слоты выдачи — только первичным (разрез поколения): сводка досье идёт
         # своей секцией «📁», а в «Найдено в графе» вытесняла бы заметку, которую
         # сама пересказала; целью ссылок и переходов она остаётся (`by_rel` — по всем)
-        docs = gen.primary
+        if cutoff_day is None:
+            docs = gen.primary
+            by_rel: dict[str, Doc] = {d.rel: d for d in gen.docs.values()}
+            now = self._now()
+        else:
+            docs = []
+            by_rel = {}
+            for d in gen.docs.values():
+                d_iso = self._doc_date_iso(d)
+                if d_iso and d_iso > cutoff_day:
+                    continue
+                if d.role == DOSSIER and (not d_iso or d_iso > cutoff_day):
+                    continue
+                vis_text = self._strip_future_lines(d.text, cutoff_day)
+                vis_body = self._strip_future_lines(d.body, cutoff_day)
+                if not vis_text.strip() and not vis_body.strip():
+                    continue
+                d_vis = Doc(
+                    d.path, d.rel, d.mtime, vis_text, norm(vis_text),
+                    d.date_ts, d.base, vis_body, d.stub_to, schema=self.schema,
+                )
+                by_rel[d.rel] = d_vis
+                if d_vis.role == PRIMARY:
+                    docs.append(d_vis)
+            now = dt.datetime.fromisoformat(f"{cutoff_day}T23:59:59+00:00").timestamp()
         indeg = gen.indeg
         catalog = gen.catalog
         avg_len = max(1.0, sum(len(d.low) for d in docs) / max(1, len(docs)))
@@ -1630,14 +1694,12 @@ class GraphSearch:
         # совпадение фразы и есть свидетельство, промах даст пустую выдачу
         pattern = "|".join(re.escape(k) for k in keys) if keys else re.escape(norm(query.strip()))
         rx = re.compile(pattern or "$^")
-        now = self._now()
 
         # ----- лексика
         lex: list[tuple[float, str]] = []
         best_cov = 0.0
         # иглы от редкой к частой; пуст ровно тогда, когда пуст `keys`
         rare_first: list[str] = []
-        by_rel: dict[str, Doc] = {d.rel: d for d in gen.docs.values()}
         if keys:
             hits: list[tuple[Doc, list[int], list[int]]] = []
             for d in docs:
@@ -1743,8 +1805,10 @@ class GraphSearch:
                     sem.append((sim * recency_factor(ts, now) * raw_dampener(d.rel, self.schema) * placeholder_factor(d.base), d.rel))
 
         if dossiers:
-            dossier_pairs, dossier_cov = self._dossier_blocks(query, snippet_chars, gen,
-                                                              limit=dossier_limit, chars=dossier_chars)
+            dossier_pairs, dossier_cov = self._dossier_blocks(
+                query, snippet_chars, gen,
+                limit=dossier_limit, chars=dossier_chars, cutoff_day=cutoff_day,
+            )
         else:
             # ось бенча: сводки тем выключены — ни секции, ни свидетельства в вердикте
             dossier_pairs, dossier_cov = [], 0.0
@@ -1795,13 +1859,19 @@ class GraphSearch:
                     win, _cov = self._lex_winner(d, keys, rx)
                 frag = self._block_fragment(d, win, main_frag, keys, rx,
                                             snippet_chars, rare_first)
+            if cutoff_day is not None:
+                frag = self._strip_future_lines(frag, cutoff_day).strip()
+                if not frag:
+                    continue
             blocks.append(f"• {rel}\n  {frag}")
             shown.append(rel)
-        total = len(fused)
+        total = len(shown) if cutoff_day is not None else len(fused)
         if not low_conf:
             hop_limit = max(1, limit // 2)
             hops = self._hops(shown, by_rel, catalog, keys, rx, snippet_chars, rare_first, now,
                               hop_limit)
+            if cutoff_day is not None:
+                hops = [(r, nb) for r, b in hops if (nb := self._strip_future_hop(b, cutoff_day))]
             blocks += [block for _, block in hops]
             shown += [rel for rel, _ in hops]
             total += len(hops)
@@ -1810,6 +1880,8 @@ class GraphSearch:
                     gen, fused, shown, by_rel, keys, rx, snippet_chars, rare_first, now,
                     hop_limit - len(hops),
                 )
+                if cutoff_day is not None:
+                    ppr_hops = [(r, nb) for r, b in ppr_hops if (nb := self._strip_future_hop(b, cutoff_day))]
                 blocks += [block for _, block in ppr_hops]
                 shown += [rel for rel, _ in ppr_hops]
                 total += len(ppr_hops)
@@ -1818,7 +1890,8 @@ class GraphSearch:
                       sources=dossier_rels + tuple(shown))
 
     def _dossier_blocks(self, query: str, snippet_chars: int, gen: Generation,
-                        limit: int = 2, chars: int | None = None) -> tuple[list[tuple[str, str]], float]:
+                        limit: int = 2, chars: int | None = None,
+                        cutoff_day: str | None = None) -> tuple[list[tuple[str, str]], float]:
         """Готовые сводки по теме — ПЕРЕД фрагментами: индекс лексический, без
         моделей. -> (блоки, лучшая доля ключей темы в запросе — в вердикт как покрытие).
 
@@ -1849,6 +1922,10 @@ class GraphSearch:
             d = gen.dossiers.get(norm_text(f"{self.schema.dossier_dir}/{e['тема']}"))
             if d is None:
                 continue
+            if cutoff_day is not None:
+                d_iso = self._doc_date_iso(d)
+                if not d_iso or d_iso > cutoff_day:
+                    continue
             block = dossier_block(e["тема"], d.body or d.text, snippet_chars, chars)
             if not block:
                 continue
