@@ -28,11 +28,11 @@ import stat
 import threading
 import time
 
-from charoite_graph import frontmatter, owner_ledger
+from charoite_graph import frontmatter, graph_nodes, owner_ledger
 from charoite_graph.graph_schema import GraphSchema, PLAIN, name_date
 from charoite_graph.text_norm import fold
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _WIKILINK_RE = re.compile(r"(?<!\!)\[\[([^\]|#\r\n]+)(?:#[^\]|\r\n]*)?(?:\|[^\]\r\n]*)?\]\]")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
@@ -47,7 +47,6 @@ _TYPED_REL_RE = re.compile(
     re.IGNORECASE,
 )
 _SUPERSEDED_BY_RE = re.compile(r"superseded_by\s*:\s*(\[\[[^\]]+\]\]|\S+)", re.IGNORECASE)
-_SUPERSEDED_WORD_RE = re.compile(r"(?<!\w)(?:не\s+)?(заменено|отменено|устарело)(?!\w)", re.IGNORECASE)
 _VALID_FROM_RE = re.compile(r"\bvalid_from\s*:\s*(\d{4}-\d{2}-\d{2})\b", re.IGNORECASE)
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 _OWNER_RE = re.compile(r"(?:^|[\s(])@([A-Za-zА-Яа-яЁё0-9_.-]+)")
@@ -115,6 +114,8 @@ _INTENT_RULES: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
      ("supersedes", "decision_in", "about_core")),
 )
 
+_SET_USER_VERSION_SQL = "PRAGMA user_version = 3"
+
 _DDL = """
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
@@ -166,7 +167,8 @@ CREATE TABLE IF NOT EXISTS facts (
     section TEXT NOT NULL,
     in_archive INTEGER NOT NULL,
     evidence_json TEXT NOT NULL,
-    method_version TEXT NOT NULL
+    method_version TEXT NOT NULL,
+    line_no INTEGER NOT NULL DEFAULT -1
 );
 CREATE INDEX IF NOT EXISTS idx_facts_fact_id ON facts(fact_id);
 CREATE INDEX IF NOT EXISTS idx_facts_rel ON facts(rel);
@@ -217,6 +219,17 @@ CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(
     rel UNINDEXED,
     title,
     body,
+    title_stems,
+    body_stems,
+    tokenize='unicode61'
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS current_docs_fts USING fts5(
+    rel UNINDEXED,
+    title,
+    body,
+    title_stems,
+    body_stems,
     tokenize='unicode61'
 );
 """
@@ -281,7 +294,7 @@ def _detect_stub(body: str) -> str:
 
 
 def _is_marked_superseded(text: str) -> bool:
-    """True only for full-line strikethrough or an affirmative superseded marker (never «не отменено»)."""
+    """True only for full-line strikethrough (never free prose words like «отменено»)."""
     stripped = text.strip()
     if stripped.startswith("~~"):
         # format_entry appends its date metadata and optional source outside the strike.
@@ -290,9 +303,6 @@ def _is_marked_superseded(text: str) -> bool:
     if stripped.startswith("~~") and stripped.endswith("~~") and len(stripped) > 4:
         # Ensure the strikethrough covers the whole fact, not a partial `~~old~~ new` edit.
         if "~~" not in stripped[2:-2]:
-            return True
-    for m in _SUPERSEDED_WORD_RE.finditer(stripped):
-        if not m.group(0).lower().startswith("не"):
             return True
     return False
 
@@ -369,7 +379,7 @@ def _parse_markdown(
     sections: list[tuple[int, str, str]] = []
     cur_heading = ""
     cur_lines: list[str] = []
-    facts: list[tuple[str, str, str, str, str, str, str]] = []
+    facts: list[tuple[str, str, str, str, str, str, str, int]] = []
     fence_char = ""
     fence_len = 0
 
@@ -377,7 +387,7 @@ def _parse_markdown(
         if cur_heading or cur_lines:
             sections.append((len(sections), cur_heading or title, "\n".join(cur_lines).strip()))
 
-    for line in body.splitlines():
+    for line_idx, line in enumerate(body.splitlines()):
         stripped = line.strip()
         fm_match = _FENCE_RE.match(line)
         if fm_match:
@@ -470,17 +480,74 @@ def _parse_markdown(
                     if "/" in lk and schema.is_person_folder(lk.split("/", 1)[0]):
                         owner = lk.split("/", 1)[1]
                         break
-            facts.append((fact_kind, fact_status, fact_text, valid_from, superseded_by, owner, cur_heading))
+            facts.append((fact_kind, fact_status, fact_text, valid_from, superseded_by, owner, cur_heading, line_idx))
 
     _flush_section()
     return title, doc_date, stub_to, edges, facts, sections
 
 
+_FTS_TOKEN_RE = re.compile(r"[A-Za-zА-Яа-яЁё0-9]+")
+
+
+def _stemmed_text(text: str) -> str:
+    """Space-joined Russian/English stems for morphology-aware FTS5 matching."""
+    stems: list[str] = []
+    for tok in _FTS_TOKEN_RE.findall(text or ""):
+        st = graph_nodes.stem(fold(tok))
+        if st:
+            stems.append(st)
+    return " ".join(stems)
+
+
 def _fts_query(raw: str) -> str:
-    tokens = re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", raw or "")
+    tokens = _FTS_TOKEN_RE.findall(raw or "")
     if not tokens:
         return ""
     return " ".join(f'"{t}"' for t in tokens[:12])
+
+
+def _fts_stem_tokens(raw: str) -> list[str]:
+    stems: list[str] = []
+    seen: set[str] = set()
+    for tok in _FTS_TOKEN_RE.findall(raw or "")[:12]:
+        st = graph_nodes.stem(fold(tok))
+        if st and st not in seen:
+            seen.add(st)
+            stems.append(st)
+    return stems
+
+
+def _fts_stem_query(raw: str) -> str:
+    return " ".join(f'"{st}"' for st in _fts_stem_tokens(raw))
+
+
+def _stem_snippet(body: str, query_stems: set[str], max_chars: int = 240) -> str:
+    """Extract a snippet window centered around the first body token matching `query_stems`."""
+    text = body or ""
+    if not text:
+        return ""
+    if query_stems:
+        for m in _FTS_TOKEN_RE.finditer(text):
+            if graph_nodes.stem(fold(m.group(0))) in query_stems:
+                pos = m.start()
+                start = max(0, pos - max_chars // 3)
+                end = min(len(text), start + max_chars)
+                if end - start < max_chars and start > 0:
+                    start = max(0, end - max_chars)
+                chunk = text[start:end].strip()
+                prefix = "..." if start > 0 else ""
+                suffix = "..." if end < len(text) else ""
+                return f"{prefix}{chunk}{suffix}"
+    return text[:max_chars].strip()
+
+
+def _build_current_body(body_only: str, inactive_lines: set[int]) -> str:
+    """Strip only lines belonging to superseded/rejected/closed facts, preserving active lines."""
+    if not inactive_lines:
+        return body_only
+    return "\n".join(
+        line for idx, line in enumerate(body_only.splitlines()) if idx not in inactive_lines
+    )
 
 
 def _escape_like(value: str) -> str:
@@ -492,10 +559,12 @@ def _schema_signature(
     schema: GraphSchema,
     include_archive: bool,
     ledger_rel: str = owner_ledger.DEFAULT_LEDGER_REL,
+    *,
+    version: int = SCHEMA_VERSION,
 ) -> str:
     canon_ledger = owner_ledger.canonical_ledger_rel(ledger_rel)
     payload = json.dumps({
-        "v": SCHEMA_VERSION,
+        "v": int(version),
         "root": str(graph.resolve()),
         "raw_markers": schema.raw_markers,
         "raw_suffixes": schema.raw_suffixes,
@@ -531,13 +600,15 @@ class GraphProjection:
 
     def __init__(self, graph_dir: pathlib.Path, db_path: pathlib.Path, *,
                  schema: GraphSchema = PLAIN, include_archive: bool = True,
-                 ledger_rel: str = owner_ledger.DEFAULT_LEDGER_REL) -> None:
+                 ledger_rel: str = owner_ledger.DEFAULT_LEDGER_REL,
+                 busy_timeout_s: float = 15.0) -> None:
         self.graph = pathlib.Path(graph_dir).resolve()
         self.db_path = pathlib.Path(db_path)
         self.schema = schema
         self.include_archive = include_archive
         self.ledger_rel = owner_ledger.canonical_ledger_rel(ledger_rel)
         self._ledger_rel_folded = fold(self.ledger_rel)
+        self._busy_timeout_s = max(0.05, float(busy_timeout_s))
         self._schema_sig = _schema_signature(self.graph, schema, include_archive, self.ledger_rel)
         self.db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
@@ -556,10 +627,9 @@ class GraphProjection:
             raise ValueError("unsafe projection cache")
         mode = "rw" if write else "ro"
         conn = sqlite3.connect(self.db_path.absolute().as_uri() + "?mode=" + mode,
-                               uri=True, timeout=15.0, isolation_level=None)
+                               uri=True, timeout=self._busy_timeout_s, isolation_level=None)
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA busy_timeout=15000")
             if write:
                 conn.execute("PRAGMA synchronous=NORMAL")
                 self._begin_write(conn, cancel_event)
@@ -582,7 +652,7 @@ class GraphProjection:
             conn.execute("BEGIN IMMEDIATE")
             return
         # Avoid occupying a voice worker for the full busy timeout after cancellation.
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + self._busy_timeout_s
         conn.execute("PRAGMA busy_timeout=75")
         while True:
             self._check_cancelled(cancel_event)
@@ -592,7 +662,8 @@ class GraphProjection:
             except sqlite3.OperationalError as exc:
                 if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
                     raise
-        conn.execute("PRAGMA busy_timeout=15000")
+        if self._busy_timeout_s >= 15.0:
+            conn.execute("PRAGMA busy_timeout=15000")
 
     def _schema_matches(self, conn: sqlite3.Connection) -> bool:
         ver = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -622,8 +693,10 @@ class GraphProjection:
                     conn.execute(stmt)
             conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_sig', ?)",
                          (self._schema_sig,))
-            # SQLite PRAGMAs do not support bound parameters.
-            conn.execute("PRAGMA user_version = 2")
+            conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('graph_root', ?)",
+                         (str(self.graph),))
+            # SQLite PRAGMAs do not support bound parameters; use an inline constant SQL literal.
+            conn.execute("PRAGMA user_version = 3")
             if not self._schema_matches(conn):
                 raise ValueError("projection schema version mismatch")
 
@@ -749,8 +822,10 @@ class GraphProjection:
                     conn.execute("DELETE FROM facts WHERE rel = ?", (rel,))
                     conn.execute("DELETE FROM sections WHERE rel = ?", (rel,))
                     conn.execute("DELETE FROM docs_fts WHERE rowid = ?", (old_rowid,))
+                    conn.execute("DELETE FROM current_docs_fts WHERE rowid = ?", (old_rowid,))
                     removed += 1
 
+            dirty_current_rels: set[str] = set()
             for rel, (full, mtime_ns, size, in_archive) in disk.items():
                 self._check_cancelled(cancel_event)
                 prev = existing.get(rel)
@@ -775,6 +850,7 @@ class GraphProjection:
                 conn.execute("DELETE FROM sections WHERE rel = ?", (rel,))
                 if prev is not None:
                     conn.execute("DELETE FROM docs_fts WHERE rowid = ?", (prev[0],))
+                    conn.execute("DELETE FROM current_docs_fts WHERE rowid = ?", (prev[0],))
 
                 title, doc_date, stub_to, edges, facts, sections = _parse_markdown(
                     rel, text, schema=self.schema,
@@ -801,7 +877,7 @@ class GraphProjection:
                 if facts:
                     occ_counts: dict[str, int] = {}
                     fact_rows: list[tuple[object, ...]] = []
-                    for fk, fst, ft, vf, sb, own, sec in facts:
+                    for fk, fst, ft, vf, sb, own, sec, lno in facts:
                         base_id = owner_ledger.make_fact_id(rel, fk, ft, vf, occurrence=1)
                         occ = occ_counts.get(base_id, 0) + 1
                         occ_counts[base_id] = occ
@@ -810,14 +886,14 @@ class GraphProjection:
                         fact_rows.append((
                             fid, rel, fk, fst, fst, origin, ft, vf, sb, sb, own, sec,
                             int(in_archive), json.dumps(ev_list, ensure_ascii=False),
-                            owner_ledger.METHOD_VERSION,
+                            owner_ledger.METHOD_VERSION, lno,
                         ))
                     conn.executemany(
                         "INSERT INTO facts "
                         "(fact_id, rel, kind, status, effective_status, origin, text, valid_from, "
                         "superseded_by, effective_superseded_by, owner, section, in_archive, "
-                        "evidence_json, method_version) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "evidence_json, method_version, line_no) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         fact_rows,
                     )
                 if sections:
@@ -825,14 +901,20 @@ class GraphProjection:
                         "INSERT INTO sections (rel, ord, heading, body) VALUES (?, ?, ?, ?)",
                         [(rel, ord_i, heading, sec_body) for ord_i, heading, sec_body in sections],
                     )
+                title_stems = _stemmed_text(title)
+                body_stems = _stemmed_text(body_only)
                 conn.execute(
-                    "INSERT INTO docs_fts (rowid, rel, title, body) VALUES (?, ?, ?, ?)",
-                    (doc_rowid, rel, title, body_only),
+                    "INSERT INTO docs_fts (rowid, rel, title, body, title_stems, body_stems) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (doc_rowid, rel, title, body_only, title_stems, body_stems),
                 )
+                dirty_current_rels.add(rel)
             self._check_cancelled(cancel_event)
-            ledger_errors = self._sync_owner_ledger(
+            ledger_errors, ledger_changed_rels = self._sync_owner_ledger(
                 conn, facts_changed=(added > 0 or updated > 0 or removed > 0),
             )
+            self._check_cancelled(cancel_event)
+            self._refresh_current_fts(conn, dirty_current_rels | ledger_changed_rels)
             self._check_cancelled(cancel_event)
             if walk_errors == 0:
                 conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('last_sync_ts', ?)",
@@ -854,21 +936,58 @@ class GraphProjection:
         except (OSError, ValueError):
             return "error"
 
-    def _sync_owner_ledger(self, conn: sqlite3.Connection, *, facts_changed: bool) -> int:
+    def _refresh_current_fts(self, conn: sqlite3.Connection, rels: Sequence[str] | set[str]) -> None:
+        """Rebuild line-filtered `current_docs_fts` entries for affected primary files."""
+        if not rels:
+            return
+        for rel in sorted(set(rels)):
+            row = conn.execute(
+                "SELECT f.rowid, f.role, f.stub_to, d.title, d.body, d.title_stems "
+                "FROM files f JOIN docs_fts d ON d.rowid = f.rowid WHERE f.rel = ?",
+                (rel,),
+            ).fetchone()
+            if row is None:
+                continue
+            rowid = row["rowid"]
+            conn.execute("DELETE FROM current_docs_fts WHERE rowid = ?", (rowid,))
+            if row["role"] == "dossier" or row["stub_to"]:
+                continue
+            inactive_lines = {
+                r["line_no"]
+                for r in conn.execute(
+                    "SELECT line_no FROM facts WHERE rel = ? "
+                    "AND effective_status NOT IN ('open', 'active') AND line_no >= 0",
+                    (rel,),
+                ).fetchall()
+            }
+            cur_body = _build_current_body(row["body"], inactive_lines)
+            cur_body_stems = _stemmed_text(cur_body)
+            conn.execute(
+                "INSERT INTO current_docs_fts (rowid, rel, title, body, title_stems, body_stems) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (rowid, rel, row["title"], cur_body, row["title_stems"], cur_body_stems),
+            )
+
+    def _sync_owner_ledger(self, conn: sqlite3.Connection, *, facts_changed: bool) -> tuple[int, set[str]]:
         """Replay the append-only Markdown owner ledger onto `facts` and `belief_revisions`."""
         sig = self._ledger_stat_sig()
         prev_row = conn.execute("SELECT value FROM meta WHERE key = 'ledger_stat'").fetchone()
         prev_err_row = conn.execute("SELECT value FROM meta WHERE key = 'ledger_errors'").fetchone()
         if (not facts_changed and prev_row is not None and prev_row["value"] == sig
                 and prev_err_row is not None and prev_err_row["value"] == "0"):
-            return 0
+            return 0, set()
         # A permission or I/O error can clear without changing the file signature.
         try:
             parsed = owner_ledger.read_owner_ledger(self.graph, rel_path=self.ledger_rel)
         except (OSError, ValueError):
             conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('ledger_stat', ?)", (sig,))
             conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('ledger_errors', '1')")
-            return 1
+            return 1, set()
+
+        prev_statuses = {
+            r["fact_id"]: (r["rel"], r["effective_status"])
+            for r in conn.execute("SELECT fact_id, rel, effective_status FROM facts").fetchall()
+        }
 
         conn.execute("DELETE FROM owner_actions")
         if parsed.acts:
@@ -989,17 +1108,24 @@ class GraphProjection:
                     (oid,),
                 )
 
+        changed_rels: set[str] = set()
+        for r in conn.execute("SELECT fact_id, rel, effective_status FROM facts").fetchall():
+            prev = prev_statuses.get(r["fact_id"])
+            if prev is None or prev[1] != r["effective_status"]:
+                changed_rels.add(r["rel"])
+
         err_count = len(parsed.errors)
         conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('ledger_stat', ?)", (sig,))
         conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('ledger_errors', ?)",
                      (str(err_count),))
-        return err_count
+        return err_count, changed_rels
 
     def apply_owner_act(self, act: owner_ledger.OwnerAct) -> pathlib.Path:
         """Append an owner semantic decision to Markdown SoT and replay immediately into SQLite."""
         path = owner_ledger.append_owner_act(self.graph, act, rel_path=self.ledger_rel)
         with self._connect(write=True) as conn:
-            self._sync_owner_ledger(conn, facts_changed=False)
+            _, changed_rels = self._sync_owner_ledger(conn, facts_changed=False)
+            self._refresh_current_fts(conn, changed_rels)
         return path
 
     def record_nli_conflict(
@@ -1032,7 +1158,7 @@ class GraphProjection:
                 (old_fact_id, new_fact_id, float(score), decided_at, reason, int(bool(mark_disputed))),
             )
             if mark_disputed:
-                conn.execute(
+                cur = conn.execute(
                     "UPDATE facts SET effective_status = 'disputed' "
                     "WHERE fact_id = ? AND effective_status = 'active' AND origin != 'owner_confirmed'",
                     (old_fact_id,),
@@ -1046,11 +1172,20 @@ class GraphProjection:
                     (old_fact_id,),
                 ).fetchone()
                 if still_disputed is None:
-                    conn.execute(
+                    cur = conn.execute(
                         "UPDATE facts SET effective_status = status "
                         "WHERE fact_id = ? AND effective_status = 'disputed'",
                         (old_fact_id,),
                     )
+                else:
+                    cur = None
+            if cur is not None and cur.rowcount > 0:
+                rel_row = conn.execute(
+                    "SELECT rel FROM facts WHERE fact_id = ? LIMIT 1",
+                    (old_fact_id,),
+                ).fetchone()
+                if rel_row is not None:
+                    self._refresh_current_fts(conn, {rel_row["rel"]})
         return True
 
     def _resolve_file(self, conn: sqlite3.Connection, name_or_rel: str, *,
@@ -1078,28 +1213,82 @@ class GraphProjection:
 
     def search_fts(self, query: str, *, limit: int = 10, include_archive: bool = False,
                    require_current_primary: bool = False) -> list[dict]:
-        """BM25 search. Raw snippets cannot distinguish a retired fact from adjacent prose.
+        """BM25 search with line-level current-primary filtering and Russian stem fallback.
 
-        Voice can omit revised documents and derived dossiers. A summary can
-        repeat a rejected decision without sharing the primary fact's ID.
-        Typed decision and loop APIs return the effective status separately.
+        When `require_current_primary=True`, queries `current_docs_fts` (which omits derived
+        dossiers and strips lines of retired/closed/rejected/disputed facts while keeping
+        active facts from the same meeting searchable; note that file titles and free prose
+        outside structured fact lines remain indexed, and multiline facts strip their header
+        line). Falls back to stemmed columns when exact `unicode61` tokens miss inflected forms.
         """
         ftsq = _fts_query(query)
         if not ftsq or limit <= 0:
             return []
+        exact_match = f"{{title body}} : ({ftsq})"
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT f.rel, f.title, f.role, f.doc_date, f.in_archive, "
-                "snippet(docs_fts, 2, '[', ']', '...', 24) AS snippet, bm25(docs_fts) AS rank "
-                "FROM docs_fts JOIN files f ON f.rel = docs_fts.rel "
-                "WHERE docs_fts MATCH ? AND f.stub_to = '' AND (? OR f.in_archive = 0) "
-                "AND (NOT ? OR (f.role != 'dossier' AND NOT EXISTS ("
-                "SELECT 1 FROM facts x WHERE x.rel = f.rel "
-                "AND x.effective_status NOT IN ('open', 'active')))) "
-                "ORDER BY rank ASC LIMIT ?",
-                (ftsq, include_archive, require_current_primary, limit),
-            ).fetchall()
-            return [dict(r) for r in rows]
+            if require_current_primary:
+                rows = conn.execute(
+                    "SELECT f.rel, f.title, f.role, f.doc_date, f.in_archive, "
+                    "snippet(current_docs_fts, 2, '[', ']', '...', 24) AS snippet, "
+                    "bm25(current_docs_fts) AS rank "
+                    "FROM current_docs_fts JOIN files f ON f.rel = current_docs_fts.rel "
+                    "WHERE current_docs_fts MATCH ? AND f.stub_to = '' AND (? OR f.in_archive = 0) "
+                    "AND f.role != 'dossier' "
+                    "ORDER BY rank ASC LIMIT ?",
+                    (exact_match, include_archive, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT f.rel, f.title, f.role, f.doc_date, f.in_archive, "
+                    "snippet(docs_fts, 2, '[', ']', '...', 24) AS snippet, "
+                    "bm25(docs_fts) AS rank "
+                    "FROM docs_fts JOIN files f ON f.rel = docs_fts.rel "
+                    "WHERE docs_fts MATCH ? AND f.stub_to = '' AND (? OR f.in_archive = 0) "
+                    "ORDER BY rank ASC LIMIT ?",
+                    (exact_match, include_archive, limit),
+                ).fetchall()
+            out = [dict(r) for r in rows]
+            if len(out) >= limit:
+                return out
+            stem_tokens = _fts_stem_tokens(query)
+            if not stem_tokens:
+                return out
+            stem_set = set(stem_tokens)
+            stem_q = " ".join(f'"{st}"' for st in stem_tokens)
+            seen_rels = {r["rel"] for r in out}
+            stem_match = f"{{title_stems body_stems}} : ({stem_q})"
+            if require_current_primary:
+                stem_rows = conn.execute(
+                    "SELECT f.rel, f.title, f.role, f.doc_date, f.in_archive, "
+                    "current_docs_fts.body AS raw_body, "
+                    "bm25(current_docs_fts) AS rank "
+                    "FROM current_docs_fts JOIN files f ON f.rel = current_docs_fts.rel "
+                    "WHERE current_docs_fts MATCH ? AND f.stub_to = '' AND (? OR f.in_archive = 0) "
+                    "AND f.role != 'dossier' "
+                    "ORDER BY rank ASC LIMIT ?",
+                    (stem_match, include_archive, limit * 2),
+                ).fetchall()
+            else:
+                stem_rows = conn.execute(
+                    "SELECT f.rel, f.title, f.role, f.doc_date, f.in_archive, "
+                    "docs_fts.body AS raw_body, "
+                    "bm25(docs_fts) AS rank "
+                    "FROM docs_fts JOIN files f ON f.rel = docs_fts.rel "
+                    "WHERE docs_fts MATCH ? AND f.stub_to = '' AND (? OR f.in_archive = 0) "
+                    "ORDER BY rank ASC LIMIT ?",
+                    (stem_match, include_archive, limit * 2),
+                ).fetchall()
+            for r in stem_rows:
+                if r["rel"] in seen_rels:
+                    continue
+                seen_rels.add(r["rel"])
+                item = dict(r)
+                raw_body = item.pop("raw_body", "")
+                item["snippet"] = _stem_snippet(raw_body, stem_set, max_chars=240)
+                out.append(item)
+                if len(out) >= limit:
+                    break
+            return out
 
     def node_card(self, name_or_rel: str, *, edge_limit: int = 30,
                   include_archive: bool = False) -> dict | None:
@@ -1472,14 +1661,237 @@ class GraphProjection:
             }
 
 
+def _checkpoint_passive(db_path: pathlib.Path, *, busy_timeout_s: float) -> None:
+    """Best-effort non-blocking WAL checkpoint without disturbing active readers."""
+    try:
+        conn = sqlite3.connect(
+            db_path.absolute().as_uri() + "?mode=rw",
+            uri=True,
+            timeout=busy_timeout_s,
+            isolation_level=None,
+        )
+        try:
+            conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        pass
+
+
+def _clear_legacy_projection_cache(
+    entry: pathlib.Path,
+    *,
+    target_root: str,
+    legacy_sigs: set[str],
+    busy_timeout_s: float,
+) -> None:
+    """Clear rows of an older/custom-schema projection cache under BEGIN IMMEDIATE without unlinking files."""
+    conn = sqlite3.connect(
+        entry.absolute().as_uri() + "?mode=rw",
+        uri=True,
+        timeout=busy_timeout_s,
+        isolation_level=None,
+    )
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("BEGIN IMMEDIATE")
+        has_meta = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'"
+        ).fetchone()
+        if has_meta is None:
+            raise OSError(f"projection cache {entry.name} has no meta table")
+        meta_rows = {
+            r["key"]: r["value"]
+            for r in conn.execute(
+                "SELECT key, value FROM meta WHERE key IN ('graph_root', 'schema_sig')"
+            ).fetchall()
+        }
+        if meta_rows.get("graph_root") != target_root and meta_rows.get("schema_sig") not in legacy_sigs:
+            conn.execute("ROLLBACK")
+            return
+        existing_tables = {
+            r["name"]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "current_docs_fts" in existing_tables:
+            conn.execute("DELETE FROM current_docs_fts")
+        if "docs_fts" in existing_tables:
+            conn.execute("DELETE FROM docs_fts")
+        if "facts" in existing_tables:
+            conn.execute("DELETE FROM facts")
+        if "sections" in existing_tables:
+            conn.execute("DELETE FROM sections")
+        if "edges" in existing_tables:
+            conn.execute("DELETE FROM edges")
+        if "files" in existing_tables:
+            conn.execute("DELETE FROM files")
+        if "owner_actions" in existing_tables:
+            conn.execute("DELETE FROM owner_actions")
+        if "belief_revisions" in existing_tables:
+            conn.execute("DELETE FROM belief_revisions")
+        conn.execute("DELETE FROM meta WHERE key IN ('last_sync_ts', 'ledger_stat')")
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+    _checkpoint_passive(entry, busy_timeout_s=busy_timeout_s)
+
+
+def sync_graph_caches(
+    cache_dir: pathlib.Path,
+    graph_dir: pathlib.Path,
+    *,
+    schemas: Sequence[GraphSchema] = (PLAIN,),
+    ledger_rels: Sequence[str] = (owner_ledger.DEFAULT_LEDGER_REL,),
+    busy_timeout_s: float = 15.0,
+) -> int:
+    """Safely synchronize all SQLite projection caches belonging to `graph_dir` under SQLite write locks.
+
+    Never unlinks live `.sqlite`, `-wal`, `-shm`, or `-journal` files, so active concurrent
+    readers and writers remain coordinated through SQLite transactions. Current-version
+    matching caches run `GraphProjection.sync(min_interval_s=0.0)` under `BEGIN IMMEDIATE`;
+    older-version or custom-schema caches belonging to `graph_dir` are cleared in place under
+    `BEGIN IMMEDIATE` (preserving `meta` so retries still recognize them). Foreign graph caches
+    and unrelated SQLite files are never touched. On any failure for a matching cache, continues
+    processing remaining caches and raises the first `OSError` (fail-visible).
+    """
+    cdir = pathlib.Path(cache_dir)
+    if cdir.is_symlink():
+        raise OSError(f"unsafe projection cache directory (symlink): {cdir}")
+    if not cdir.exists():
+        return 0
+    if not cdir.is_dir():
+        raise OSError(f"projection cache path is not a directory: {cdir}")
+
+    timeout_s = max(0.05, float(busy_timeout_s))
+    resolved_graph = pathlib.Path(graph_dir).resolve()
+    target_root = str(resolved_graph)
+    current_sig_params: dict[str, tuple[GraphSchema, bool, str]] = {}
+    legacy_sigs: set[str] = set()
+    for sc in schemas:
+        for inc in (True, False):
+            for lrel in ledger_rels:
+                try:
+                    sig = _schema_signature(resolved_graph, sc, inc, lrel, version=SCHEMA_VERSION)
+                    current_sig_params[sig] = (sc, inc, lrel)
+                except ValueError:
+                    continue
+                for ver in range(1, SCHEMA_VERSION):
+                    try:
+                        legacy_sigs.add(_schema_signature(resolved_graph, sc, inc, lrel, version=ver))
+                    except ValueError:
+                        continue
+
+    synced = 0
+    first_error: OSError | None = None
+    for entry in sorted(cdir.iterdir()):
+        name = entry.name
+        if not (name.startswith("graph-") and name.endswith(".sqlite")):
+            continue
+        stem_sig = name[len("graph-"):-len(".sqlite")]
+        known_stem = stem_sig in current_sig_params or stem_sig in legacy_sigs
+        try:
+            st = entry.lstat()
+        except OSError as exc:
+            if known_stem and first_error is None:
+                first_error = exc
+            continue
+        if entry.is_symlink() or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            if known_stem and first_error is None:
+                first_error = OSError(f"unsafe projection cache file: {entry.name}")
+            continue
+
+        user_ver = 0
+        meta_root = ""
+        meta_sig = ""
+        inspect_err: sqlite3.Error | None = None
+        try:
+            conn = sqlite3.connect(
+                entry.absolute().as_uri() + "?mode=ro",
+                uri=True,
+                timeout=timeout_s,
+            )
+            conn.row_factory = sqlite3.Row
+            try:
+                user_ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
+                has_meta = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'"
+                ).fetchone()
+                if has_meta is not None:
+                    meta_rows = {
+                        r["key"]: r["value"]
+                        for r in conn.execute(
+                            "SELECT key, value FROM meta WHERE key IN ('graph_root', 'schema_sig')"
+                        ).fetchall()
+                    }
+                    meta_root = meta_rows.get("graph_root", "")
+                    meta_sig = meta_rows.get("schema_sig", "")
+            finally:
+                conn.close()
+        except sqlite3.Error as exc:
+            inspect_err = exc
+
+        if inspect_err is not None:
+            if known_stem and first_error is None:
+                first_error = OSError(f"projection cache {entry.name} unreadable: {inspect_err}")
+            continue
+
+        belongs = (
+            meta_root == target_root
+            or meta_sig in current_sig_params
+            or meta_sig in legacy_sigs
+        )
+        if not belongs:
+            continue
+
+        try:
+            if user_ver == SCHEMA_VERSION and meta_sig in current_sig_params:
+                sc, inc, lrel = current_sig_params[meta_sig]
+                proj = GraphProjection(
+                    resolved_graph,
+                    entry,
+                    schema=sc,
+                    include_archive=inc,
+                    ledger_rel=lrel,
+                    busy_timeout_s=timeout_s,
+                )
+                result = proj.sync(min_interval_s=0.0)
+                if result.walk_errors:
+                    raise OSError(
+                        f"projection sync incomplete for {entry.name} ({result.walk_errors} walk errors)"
+                    )
+                _checkpoint_passive(entry, busy_timeout_s=timeout_s)
+            else:
+                _clear_legacy_projection_cache(
+                    entry,
+                    target_root=target_root,
+                    legacy_sigs=legacy_sigs | set(current_sig_params),
+                    busy_timeout_s=timeout_s,
+                )
+            synced += 1
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            err = exc if isinstance(exc, OSError) else OSError(f"projection cache sync failed for {entry.name}: {exc}")
+            if first_error is None:
+                first_error = err
+
+    if first_error is not None:
+        raise first_error
+    return synced
+
+
 def open_projection(graph_dir: pathlib.Path, cache_dir: pathlib.Path, *,
                     schema: GraphSchema = PLAIN, include_archive: bool = True,
                     ledger_rel: str = owner_ledger.DEFAULT_LEDGER_REL,
                     sync: bool = True, min_sync_interval_s: float = 0.0) -> GraphProjection:
     """Open (and optionally incrementally sync) a GraphProjection under `cache_dir`."""
+    cdir = pathlib.Path(cache_dir)
     proj = GraphProjection(
         graph_dir,
-        pathlib.Path(cache_dir) / f"graph-{_schema_signature(graph_dir, schema, include_archive, ledger_rel)}.sqlite",
+        cdir / f"graph-{_schema_signature(graph_dir, schema, include_archive, ledger_rel)}.sqlite",
         schema=schema,
         include_archive=include_archive,
         ledger_rel=ledger_rel,
