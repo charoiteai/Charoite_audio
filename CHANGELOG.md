@@ -5,6 +5,17 @@ All notable changes to Charoite are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.106.2](https://github.com/charoiteai/Charoite_audio/compare/v0.106.1...v0.106.2) (2027-01-02)
+
+
+### Bug Fixes
+
+* correct graph parsing and qualified links across cache upgrades ([5064e56](https://github.com/charoiteai/Charoite_audio/commit/5064e562a4ca037414ae2dd5f854e44faad6eda7))
+* lock-sync projection caches and harden conflicts and FTS5 ([f4f2616](https://github.com/charoiteai/Charoite_audio/commit/f4f2616c163b57f5b048d6c0b3b43d1758cfa13e))
+* preserve dossier progress and distinguish interrupted nightly attempts ([f0c1e17](https://github.com/charoiteai/Charoite_audio/commit/f0c1e17ac7453b7fb58337fe39d57e783dfee5a2))
+* report incomplete graph scans and keep paths on read errors ([2168331](https://github.com/charoiteai/Charoite_audio/commit/21683313c52cff8978aa17b8c0a87a017b5d0f2a))
+* skip bytecode during staging and preserve the previous app on build failure ([#1076](https://github.com/charoiteai/Charoite_audio/issues/1076)) ([a879af8](https://github.com/charoiteai/Charoite_audio/commit/a879af82f7cc2dfed3d3067b31ab4179fa27b5f3))
+
 ## [0.106.1](https://github.com/charoiteai/Charoite_audio/compare/v0.106.0...v0.106.1) (2026-12-28)
 
 
