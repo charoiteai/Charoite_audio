@@ -126,6 +126,130 @@ def sweep(rows: list[Row], thresholds=DEFAULT_THRESHOLDS) -> list[dict]:
     return out
 
 
+def _clamp_prob(p: float) -> float:
+    val = float(p)
+    if not math.isfinite(val):
+        raise ValueError(f"вероятность должна быть конечным числом, а не {p!r}")
+    return min(1.0 - 1e-6, max(1e-6, val))
+
+
+def _scale_prob(p: float, temperature: float) -> float:
+    if not (math.isfinite(temperature) and temperature > 0.0):
+        raise ValueError(f"температура калибровки должна быть > 0, а не {temperature!r}")
+    cp = _clamp_prob(p)
+    logit = math.log(cp / (1.0 - cp)) / temperature
+    if logit >= 0.0:
+        z = math.exp(-logit)
+        return 1.0 / (1.0 + z)
+    z = math.exp(logit)
+    return z / (1.0 + z)
+
+
+def apply_temperature(rows: list[Row], temperature: float) -> list[Row]:
+    """Перекалибровать уверенность строк скалярной температурой T > 0."""
+    return [
+        Row(r.gold, r.label, _scale_prob(r.confidence, temperature), r.ms)
+        for r in rows
+    ]
+
+
+def calibrate_temperature(rows: list[Row], *, t_min: float = 0.1, t_max: float = 10.0) -> float:
+    """Подобрать скалярную температуру T > 0 по минимальному NLL на dev-выборке.
+
+    Уверенность строки трактуется как вероятность верности предсказанного `label`
+    (`y = 1`, если `r.gold == r.label`, иначе `0`). Калибровка не меняет метку,
+    но исправляет завышенную или заниженную уверенность до порога ECE <= 0.05.
+    """
+    if not (math.isfinite(t_min) and math.isfinite(t_max) and 0.0 < t_min < t_max):
+        raise ValueError(f"некорректный диапазон температур: [{t_min}, {t_max}]")
+    if not rows:
+        return 1.0
+    targets = [1.0 if r.gold == r.label else 0.0 for r in rows]
+    logits = [math.log(_clamp_prob(r.confidence) / (1.0 - _clamp_prob(r.confidence))) for r in rows]
+
+    def nll(temp: float) -> float:
+        total = 0.0
+        for y, lg in zip(targets, logits):
+            z = lg / temp
+            if z >= 0.0:
+                p = 1.0 / (1.0 + math.exp(-z))
+            else:
+                ez = math.exp(z)
+                p = ez / (1.0 + ez)
+            p = _clamp_prob(p)
+            total -= y * math.log(p) + (1.0 - y) * math.log(1.0 - p)
+        return total / len(targets)
+
+    # Грубая логарифмическая сетка + локальное уточнение золотым сечением
+    steps = 60
+    log_lo, log_hi = math.log(t_min), math.log(t_max)
+    grid = [math.exp(log_lo + (log_hi - log_lo) * i / steps) for i in range(steps + 1)]
+    best_idx = min(range(len(grid)), key=lambda i: nll(grid[i]))
+    lo = grid[max(0, best_idx - 1)]
+    hi = grid[min(len(grid) - 1, best_idx + 1)]
+    phi = (math.sqrt(5.0) - 1.0) / 2.0
+    for _ in range(32):
+        c = hi - phi * (hi - lo)
+        d = lo + phi * (hi - lo)
+        if nll(c) < nll(d):
+            hi = d
+        else:
+            lo = c
+    return float(min(t_max, max(t_min, round((lo + hi) / 2.0, 6))))
+
+
+def _require_unit_bound(value: float, name: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} должен быть конечным числом в [0, 1], а не {value!r}")
+    val = float(value)
+    if not (math.isfinite(val) and 0.0 <= val <= 1.0):
+        raise ValueError(f"{name} должен быть конечным числом в [0, 1], а не {value!r}")
+    return val
+
+
+def _norm_split_text(text: str) -> str:
+    return " ".join(str(text or "").casefold().split())
+
+
+def _validate_dev_split(dev_path: pathlib.Path, data_path: pathlib.Path,
+                        dev_items: list[dict], eval_items: list[dict]) -> str | None:
+    """Проверить, что `--dev` и контрольная выборка не совпадают по файлу и текстам."""
+    if dev_path.resolve() == data_path.resolve():
+        return "--dev не может указывать на тот же файл, что и контрольная выборка"
+    dev_texts = {_norm_split_text(i["text"]) for i in dev_items}
+    eval_texts = {_norm_split_text(i["text"]) for i in eval_items}
+    overlap = dev_texts & eval_texts
+    if overlap:
+        return (f"--dev и контрольная выборка пересекаются по {len(overlap)} репликам — "
+                "out-of-sample проверка SLA недействительна")
+    return None
+
+
+def check_calibration_sla(rows: list[Row], *, max_ece: float = 0.05,
+                          max_lost: float = 0.01, tau: float = 0.9,
+                          out_of_sample: bool = False) -> dict:
+    """Проверить гейт калибровки (ECE <= max_ece, потери <= max_lost и out-of-sample)."""
+    bound_ece = _require_unit_bound(max_ece, "max_ece")
+    bound_lost = _require_unit_bound(max_lost, "max_lost")
+    dg.cascade(None, tau)
+    cur_ece = ece(rows)
+    point = sweep(rows, (tau,))[0]
+    lost = point["lost"]
+    ece_ok = cur_ece is not None and cur_ece <= bound_ece
+    lost_ok = lost is not None and lost <= bound_lost
+    return {
+        "ece": cur_ece,
+        "max_ece": bound_ece,
+        "ece_ok": ece_ok,
+        "tau": tau,
+        "lost": lost,
+        "max_lost": bound_lost,
+        "lost_ok": lost_ok,
+        "out_of_sample": bool(out_of_sample),
+        "passed": bool(ece_ok and lost_ok and out_of_sample),
+    }
+
+
 def _verdict(r: Row) -> dg.Verdict:
     return dg.Verdict(r.label, r.confidence, {}, "bench", r.ms)
 
@@ -297,6 +421,36 @@ def cmd_eval(args) -> int:
             v = dg.decide(dec, i["text"])
             rows.append(Row(i["label"], v.label, v.confidence, v.ms))
         print_report(dec.name, rows, thresholds)
+        if getattr(args, "calibrate", False):
+            dev_path = getattr(args, "dev", "") or ""
+            if dev_path:
+                dev_file = pathlib.Path(dev_path)
+                dev_items, dev_skipped = read_labeled(dev_file)
+                if dev_skipped:
+                    print(f"dev: пропущено строк без метки ask/skip: {dev_skipped}", file=sys.stderr)
+                if not dev_items:
+                    print("dev-выборка для калибровки пуста", file=sys.stderr)
+                    return 2
+                split_err = _validate_dev_split(dev_file, pathlib.Path(args.data), dev_items, items)
+                if split_err:
+                    print(split_err, file=sys.stderr)
+                    return 2
+                dev_rows = [
+                    Row(i["label"], v.label, v.confidence, v.ms)
+                    for i in dev_items
+                    for v in (dg.decide(dec, i["text"]),)
+                ]
+                temp = calibrate_temperature(dev_rows)
+                out_of_sample = True
+            else:
+                temp = calibrate_temperature(rows)
+                out_of_sample = False
+            cal_rows = apply_temperature(rows, temp)
+            sla = check_calibration_sla(cal_rows, out_of_sample=out_of_sample)
+            split_tag = "out-of-sample" if out_of_sample else "in-sample: не для гейта SLA"
+            print_report(f"{dec.name} (calibrated T={temp:.4f}, {split_tag})", cal_rows, thresholds)
+            print(f"SLA калибровки: ECE={sla['ece']:.4f} (порог <= {sla['max_ece']:.2f}), "
+                  f"out_of_sample={out_of_sample}, passed={sla['passed']}")
         reported += 1
     if not reported:
         # ни один бэкенд не отработал — замера нет, и код это говорит (DS M4)
@@ -334,6 +488,70 @@ def cmd_harvest(args) -> int:
     return 0
 
 
+def cmd_calibrate(args) -> int:
+    _require_unit_bound(args.max_ece, "max_ece")
+    _require_unit_bound(args.max_lost, "max_lost")
+    dg.cascade(None, args.tau)
+    items, skipped = read_labeled(pathlib.Path(args.data))
+    if skipped:
+        print(f"пропущено строк без метки ask/skip: {skipped}", file=sys.stderr)
+    if not items:
+        print("размеченных строк нет — сначала harvest и разметка", file=sys.stderr)
+        return 2
+    dev_items: list[dict] = []
+    if args.dev:
+        dev_file = pathlib.Path(args.dev)
+        dev_items, dev_skipped = read_labeled(dev_file)
+        if dev_skipped:
+            print(f"dev: пропущено строк без метки ask/skip: {dev_skipped}", file=sys.stderr)
+        if not dev_items:
+            print("размеченных строк в --dev нет", file=sys.stderr)
+            return 2
+        split_err = _validate_dev_split(dev_file, pathlib.Path(args.data), dev_items, items)
+        if split_err:
+            print(split_err, file=sys.stderr)
+            return 2
+    dec = _backend(args.backend, args)
+    if dec is None:
+        return 2
+    dg.decide(dec, (dev_items or items)[0]["text"])
+    rows = []
+    for i in items:
+        v = dg.decide(dec, i["text"])
+        rows.append(Row(i["label"], v.label, v.confidence, v.ms))
+    if dev_items:
+        fit_rows = []
+        for i in dev_items:
+            v = dg.decide(dec, i["text"])
+            fit_rows.append(Row(i["label"], v.label, v.confidence, v.ms))
+        out_of_sample = True
+    else:
+        fit_rows = rows
+        out_of_sample = False
+    raw_ece = ece(rows)
+    temp = calibrate_temperature(fit_rows)
+    cal_rows = apply_temperature(rows, temp)
+    sla = check_calibration_sla(
+        cal_rows,
+        max_ece=args.max_ece,
+        max_lost=args.max_lost,
+        tau=args.tau,
+        out_of_sample=out_of_sample,
+    )
+    payload = {
+        "backend": dec.name,
+        "n": len(rows),
+        "dev_n": len(fit_rows),
+        "evaluation_split": "out_of_sample" if out_of_sample else "in_sample",
+        "raw_ece": raw_ece,
+        "temperature": temp,
+        "calibrated_ece": sla["ece"],
+        "sla": sla,
+    }
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0 if (not args.check_sla or sla["passed"]) else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     harden_umask()   # harvest пишет реплики встреч в файл — только владельцу (№385)
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
@@ -348,7 +566,27 @@ def main(argv: list[str] | None = None) -> int:
     ev.add_argument("--hyp-ask", default=dg.HYPOTHESES["ask"])
     ev.add_argument("--hyp-skip", default=dg.HYPOTHESES["skip"])
     ev.add_argument("--thresholds", default=",".join(map(str, DEFAULT_THRESHOLDS)))
+    ev.add_argument("--calibrate", action="store_true",
+                    help="подобрать температуру T > 0 и вывести отчёт до/после калибровки ECE")
+    ev.add_argument("--dev", default="",
+                    help="отдельный dev JSONL для подбора T (для out-of-sample проверки SLA)")
     ev.set_defaults(fn=cmd_eval)
+
+    cal = sub.add_parser("calibrate", help="температурная калибровка NLI/головы до порога ECE <= 0.05")
+    cal.add_argument("data", help="контрольный JSONL (held_out) для оценки ECE и SLA")
+    cal.add_argument("--dev", default="",
+                     help="отдельный dev JSONL для подбора T; без него оценка in_sample и SLA не проходит")
+    cal.add_argument("--backend", choices=("nli", "head"), default="nli",
+                     help="бэкенд (для сырого nli без калибровки поддержка не равна калиброванной вероятности)")
+    cal.add_argument("--head-dir", default="")
+    cal.add_argument("--hyp-ask", default=dg.HYPOTHESES["ask"])
+    cal.add_argument("--hyp-skip", default=dg.HYPOTHESES["skip"])
+    cal.add_argument("--max-ece", type=float, default=0.05)
+    cal.add_argument("--max-lost", type=float, default=0.01)
+    cal.add_argument("--tau", type=float, default=0.9)
+    cal.add_argument("--check-sla", action="store_true",
+                     help="вернуть код 1, если после калибровки SLA не выполнен")
+    cal.set_defaults(fn=cmd_calibrate)
 
     sh = sub.add_parser("shadow", help="строки тени из err-лога демона")
     sh.add_argument("logs", nargs="+")

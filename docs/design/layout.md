@@ -116,6 +116,7 @@
 - `scripts/make_dmg.sh` ← .github/workflows/release-app.yml; не запускается: shell-скрипт: пробника нет; снимет №364 (проба вместо none)
 - `scripts/memory_bench.py` ← scripts/doctor.py, scripts/nightly.sh; проба help
 - `scripts/memory_case_suite.py` ← ручной запуск: валидация и экспорт учебных вопросов памяти, ручной прогон; проба help
+- `scripts/memory_v3_bench.py` ← ручной запуск: синтетический 12-месячный калибровочный бенчмарк Memory v3 (dev/held_out и SLA-гейт), ручной прогон; проба help
 - `scripts/merge_graphs.py` ← ручной запуск: слияние графов руками; проба help
 - `scripts/migrate_placeholders.py` ← ручной запуск: разовая миграция заглушек руками; проба help
 - `scripts/morning_brief.py` ← scripts/nightly.sh; проба help
