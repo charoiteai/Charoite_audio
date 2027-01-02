@@ -126,7 +126,7 @@ Code layout is enforced mechanically by `scripts/layout_map.py` and `tests/test_
 
 Shipped code and user data are strictly separated so signed `.app` bundles stay read-only:
 
-- **Code root:** `src/`, `scripts/`, `config/config.example*.yaml`, `pyproject.toml` and `requirements-nemotron.lock`. Staged into `Charoite.app/Contents/Resources/charoite` via `app/stage_code.sh` (built by `app/make_app.sh`).
+- **Code root:** `src/`, `scripts/`, optional `demo/`, `config/config.example.yaml`, `pyproject.toml` and `requirements-nemotron.lock`. Staged into `Charoite.app/Contents/Resources/charoite` via `app/stage_code.sh` (built by `app/make_app.sh`), without traversing `__pycache__` directories. Standalone `.pyc` files and their temporary copies with numeric suffixes are also excluded. The previous app stays in place while the replacement is built and verified.
 - **Data root:** `config/config.yaml`, `recordings/`, `transcripts/`, `logs/`, `models/`, `engines/`, `backups/`. Owned by `src/charoite_paths.py`: entry points declare it via `CHAROITE_ROOT` / `use_data_root()` and refuse to start without it (exit code `5`, `EXIT_ROOT_UNNAMED`; exit code `11`, `EXIT_PRIVACY_REFUSED` on a blocked remote model URL). Data roots inside an `.app` bundle are refused.
 - **No import-time root snapshots:** Modules ask `resolve_root()` at call time rather than caching `ROOT` at import time (enforced by `scripts/layout_map.py`).
 - **Clean refusal drain:** The macOS app (`DaemonLaunch.swift`) drains daemon stdout to EOF (with a bounded ceiling for lingering grandchildren) before declaring exit, so startup refusal statuses are never lost.
