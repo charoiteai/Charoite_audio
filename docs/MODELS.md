@@ -371,8 +371,6 @@ never the text. Backends, best first: a trained head in
 NLI model, otherwise off with a line saying why. `scripts/gate_bench.py`
 (`harvest`, `eval`, `shadow`) turns those lines into a number — how many
 empty calls the gate would save and how many real questions it would lose.
-Candidates and plan: [research/decision-gate.md](research/decision-gate.md)
-(in Russian).
 
 ## English meetings
 

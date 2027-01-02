@@ -290,7 +290,7 @@ sufler:
   # был ли это вопрос, и пишет вердикт с исходом ответа в logs/daemon.err.log
   # (без текста реплик). Ничего не решает — копит замер для
   # scripts/gate_bench.py shadow. Нужна NLI-модель в models/nli/ или обученная
-  # голова в models/decision/question_gate/ (docs/research/decision-gate.md).
+  # голова в models/decision/question_gate/.
   decision_gate_shadow: false
   live_diarize: true      # живая диаризация «Собеседник 1/2/…»
   live_diarize_threshold: 0.45

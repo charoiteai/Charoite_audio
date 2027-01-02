@@ -283,8 +283,7 @@ CHAROITE_ROOT=/path/to/data .venv/bin/python scripts/doctor.py --probe-nli
 中训练好的决策头（`model.onnx`、`tokenizer.json`、带校准温度的 `labels.json`），
 否则基于 NLI 模型的零样本，否则关闭并写一行说明原因。`scripts/gate_bench.py`
 （`harvest`、`eval`、`shadow`）把这些行变成数字：门能省下多少空调用、会丢掉
-多少真正的问题。候选模型与计划见
-[research/decision-gate.md](../research/decision-gate.md)（俄文）。
+多少真正的问题。
 
 ## 英文会议
 

@@ -38,10 +38,9 @@ merging happens in memory during a single recording and is discarded.
   logs a verdict next to every ⚡ answer and decides nothing. It gets to skip
   a model call only after measurement — a labelled set from real
   transcripts, one to two weeks of shadow on live meetings, a distilled head
-  of our own — and only if it meets the criterion in
-  [the research note](docs/research/decision-gate.md): at most 1% of real
-  questions lost, at least half of the "clarify" refusals removed, ECE no
-  higher than 0.05. Otherwise it stays a shadow.
+  of our own — and only if the gate loses at most 1% of real
+  questions, removes at least half of the "clarify" refusals and keeps ECE
+  at or below 0.05. Otherwise it stays a shadow.
 - **Diarization: merge thresholds by evidence, not by one meeting** — the
   0.60 threshold was calibrated on a single in-person meeting (65 minutes,
   three speakers) and is already the third value; it moves only on

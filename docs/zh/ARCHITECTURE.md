@@ -41,7 +41,7 @@ macOS 应用通过 ScreenCaptureKit 捕获系统音频（macOS 15+ 同时捕获�
 
 ### 影子决策门（`src/decision_gate.py`）
 
-可选研究开关（`sufler.decision_gate_shadow: true`），在即时回答旁仅记录数值评分与判定元数据（不记录对话文本），由 `scripts/gate_bench.py` 评测。详见 [research/decision-gate.md](../research/decision-gate.md)。
+可选研究开关（`sufler.decision_gate_shadow: true`），在即时回答旁仅记录数值评分与判定元数据（不记录对话文本），由 `scripts/gate_bench.py` 评测。
 
 ### 可选云端层（`src/cloud.py`、`src/privacy.py`）
 

@@ -15,7 +15,7 @@
 - **Auto-theses and live draft minutes** — extracts 📌 checkpoints (decisions, deadlines, action items) and 💭 key thoughts, and refreshes draft minutes roughly every 10 minutes.
 - **Manual mid-meeting bookmarks (`🔖`, `⌘⇧M`)** — mark a key decision, figure or risk mid-call (button in the ask bar, `⌘⇧M`, or daemon `mark [note]`) without invoking the LLM; bookmarks survive transcript rebuilds and feed directly into minutes and debrief.
 - **Ask the assistant** — type any question mid-meeting to query the live transcript and graph memory (`src/brain.py`).
-- **Decision gate in shadow (opt-in, research)** — `sufler.decision_gate_shadow: true` evaluates when an instant answer should fire without logging conversation text (`scripts/gate_bench.py`; see [research/decision-gate.md](research/decision-gate.md)).
+- **Decision gate in shadow (opt-in, research)** — `sufler.decision_gate_shadow: true` evaluates when an instant answer should fire without logging conversation text (`scripts/gate_bench.py`).
 - **Optional cloud assist (`☁️`, off by default)** — `cloud_live` and `cloud_hints` (`src/privacy.py`) provide a second opinion or refine thread lines in place with highlighted edits (`==...==`).
 
 ## After the meeting (automatic)

@@ -356,8 +356,7 @@ CHAROITE_ROOT=/path/to/data .venv/bin/python scripts/doctor.py --probe-nli
 `tokenizer.json`, `labels.json` с температурой калибровки), иначе zero-shot
 через NLI-модель, иначе выключено со строкой о причине. `scripts/gate_bench.py`
 (`harvest`, `eval`, `shadow`) превращает эти строки в число: сколько пустых
-вызовов гейт снял бы и сколько настоящих вопросов потерял бы. Кандидаты и
-план — [research/decision-gate.md](../research/decision-gate.md).
+вызовов гейт снял бы и сколько настоящих вопросов потерял бы.
 
 ## Английские встречи
 

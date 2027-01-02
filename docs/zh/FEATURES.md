@@ -14,7 +14,7 @@
 - **自动要点与实时纪要草稿**：提炼 📌 关键节点与 💭 要点，约每 10 分钟刷新一次纪要草稿。
 - **会中手动书签（`🔖`、`⌘⇧M`）**：在提问栏点击书签按钮、按 `⌘⇧M` 或通过守护进程命令 `mark [note]` 即时标记关键决策、数字或风险，无需调用 LLM；书签在重建逐字稿后仍保留，并直接传入纪要与复盘。
 - **随时向助手提问**：会中直接输入问题，综合当前逐字稿与图谱记忆作答（`src/brain.py`）。
-- **影子决策门（可选研究）**：`sufler.decision_gate_shadow: true` 仅记录评分元数据评估触发时机（`scripts/gate_bench.py`，见 [research/decision-gate.md](../research/decision-gate.md)）。
+- **影子决策门（可选研究）**：`sufler.decision_gate_shadow: true` 仅记录评分元数据评估触发时机（`scripts/gate_bench.py`）。
 - **可选云端辅助（`☁️`，默认关闭）**：`cloud_live` 与 `cloud_hints`（`src/privacy.py`）提供第二意见或原地高亮修订线索条目。
 
 ## 会议结束后（自动）
