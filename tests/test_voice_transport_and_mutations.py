@@ -1131,3 +1131,312 @@ def test_local_http_tts_limits_stuck_inflight_across_cancels_and_recovers(monkey
     finally:
         release_stuck.set()
         engine.close()
+
+
+@pytest.mark.сеть_разрешена
+def test_cancel_after_released_content_length_and_active_chunked_stream():
+    """#1599: cancelling after urllib3 releases a Content-Length connection must not raise RuntimeError,
+    while cancelling an active blocked chunked stream must still wake iter_lines via shutdown()."""
+    import io
+    import queue
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    import requests
+
+    import privacy
+    from charoite_voice.engine import VoiceEngine
+
+    chunked_started = threading.Event()
+    chunked_release = threading.Event()
+    state_lock = threading.Lock()
+    mode_box = {"mode": "content_length"}
+
+    def _reply_for_payload(raw_body: bytes) -> str:
+        try:
+            req = json.loads(raw_body.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            req = {}
+        msgs = req.get("messages") if isinstance(req, dict) else None
+        prompt = ""
+        if isinstance(msgs, list) and msgs and isinstance(msgs[-1], dict):
+            prompt = str(msgs[-1].get("content", ""))
+        if "океан" in prompt:
+            return "Ответ про океан."
+        if "лес" in prompt:
+            return "Ответ про лес."
+        if "горы" in prompt:
+            return "Ответ про горы."
+        return "Ответ прямой."
+
+    class _Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            body = json.dumps({"version": "0.40.21"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            self.wfile.flush()
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            raw_body = self.rfile.read(length) if length else b""
+            with state_lock:
+                mode = mode_box["mode"]
+            if mode == "content_length":
+                reply = _reply_for_payload(raw_body)
+                body = (
+                    json.dumps({"message": {"content": reply}, "done": False}).encode()
+                    + b"\n"
+                    + json.dumps({"message": {"content": ""}, "done": True, "done_reason": "stop"}).encode()
+                    + b"\n"
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                first = json.dumps({"message": {"content": "Поток начался."}, "done": False}).encode() + b"\n"
+                self.wfile.write(f"{len(first):x}\r\n".encode() + first + b"\r\n")
+                self.wfile.flush()
+                chunked_started.set()
+                chunked_release.wait(timeout=5.0)
+                try:
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                except OSError:
+                    pass
+
+        def log_message(self, *args):
+            pass
+
+    try:
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    except OSError as exc:
+        pytest.skip(f"loopback HTTP server unavailable: {exc}")
+    srv.daemon_threads = True
+    port = srv.server_address[1]
+    srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    srv_thread.start()
+
+    base_url = f"http://127.0.0.1:{port}"
+    session = requests.Session()
+    cfg = VoiceConfig(enabled=True, ollama_url=base_url, fast_model="qwen3.5:4b", deep_model="qwen4:35b-a3b")
+
+    try:
+        # 1. Direct client test: Content-Length response is already released to the pool before cancel_tier().
+        client = VoiceLLMClient(cfg, session=session)
+        try:
+            gen = client.stream_chat(tier="fast", messages=[{"role": "user", "content": "Привет"}], epoch=1)
+            first_chunk = next(gen)
+            assert first_chunk == "Ответ прямой."
+            resp_released = session.post(
+                f"{base_url}/api/chat",
+                json={},
+                stream=True,
+                timeout=5.0,
+                **privacy.proxies_for(base_url),
+            )
+            assert list(resp_released.iter_lines())
+            # Confirm urllib3 actually raises RuntimeError on raw.shutdown() after pool release.
+            with pytest.raises(RuntimeError):
+                resp_released.raw.shutdown()
+            assert client._schedule_close(resp_released) is True
+            client.cancel_tier("fast", wait_s=0.5)
+            assert list(gen) == []
+
+            # 2. Active chunked stream: cancel_tier must still wake the blocked reader promptly (not wait 5s).
+            with state_lock:
+                mode_box["mode"] = "chunked"
+            chunked_started.clear()
+            chunked_release.clear()
+            first_chunk_received = threading.Event()
+            got_chunks: list[str] = []
+            m_chunked = StreamMetrics(model=cfg.fast_model, tier="fast", epoch=2)
+            err_box: list[BaseException] = []
+
+            def _consume_chunked():
+                try:
+                    for ch in client.stream_chat(
+                        tier="fast", messages=[{"role": "user", "content": "Поток"}], epoch=2, metrics_out=m_chunked,
+                    ):
+                        got_chunks.append(ch)
+                        first_chunk_received.set()
+                except BaseException as exc:  # noqa: BLE001
+                    err_box.append(exc)
+
+            th = threading.Thread(target=_consume_chunked)
+            th.start()
+            try:
+                assert chunked_started.wait(timeout=3.0)
+                assert first_chunk_received.wait(timeout=3.0)
+                t0 = time.monotonic()
+                client.cancel_tier("fast", wait_s=0.5)
+                th.join(timeout=2.0)
+                elapsed = time.monotonic() - t0
+                assert not th.is_alive(), "cancel_tier did not wake blocked chunked reader"
+                assert elapsed < 2.0
+                assert err_box == []
+                assert m_chunked.cancelled is True
+                assert got_chunks == ["Поток начался."]
+            finally:
+                chunked_release.set()
+                client.cancel_tier("fast", wait_s=0.5)
+                th.join(timeout=2.0)
+        finally:
+            client.close()
+
+        # 3. Full VoiceEngine NDJSON loop: cancel and meeting preemption during speech after
+        #    Content-Length response completed; engine stays alive, drops stale replies, answers status and a new turn.
+        with state_lock:
+            mode_box["mode"] = "content_length"
+        speaking_started = threading.Event()
+        speech_stopped = threading.Event()
+        hold_speech = threading.Event()
+        meeting_flag = {"active": False}
+        spoken_texts: list[str] = []
+
+        class _BlockingHandle:
+            def __init__(self, hold: bool) -> None:
+                self._started_ts = time.monotonic()
+                self._ev = threading.Event()
+                self._hold = hold
+                self._stopped = False
+
+            @property
+            def started_ts(self) -> float:
+                return self._started_ts
+
+            @property
+            def stopped_confirmed(self) -> bool:
+                return self._stopped
+
+            def wait(self, timeout: float | None = None) -> bool:
+                if not self._hold:
+                    return True
+                return self._ev.wait(timeout=5.0 if timeout is None else timeout)
+
+            def set_ducked(self, ducked: bool) -> None:
+                _ = ducked
+
+            def stop_immediate(self) -> None:
+                self._stopped = True
+                self._ev.set()
+                speech_stopped.set()
+
+        class _BlockingTTS:
+            name = "blocking-test"
+
+            def prepare(self, text: str, *, cancel_event: threading.Event | None = None):
+                _ = cancel_event
+                return text
+
+            def start_prepared(self, prepared, *, ducked: bool = False):
+                _ = ducked
+                spoken_texts.append(str(prepared))
+                speaking_started.set()
+                return _BlockingHandle(hold_speech.is_set())
+
+        hold_speech.set()
+        out_buf = io.StringIO()
+        cmd_queue: queue.Queue[str | None] = queue.Queue()
+
+        def _cmd_iter():
+            while True:
+                item = cmd_queue.get()
+                if item is None:
+                    return
+                yield item
+
+        eng_session = requests.Session()
+        llm_eng = VoiceLLMClient(cfg, session=eng_session)
+        engine = VoiceEngine(
+            cfg,
+            llm_client=llm_eng,
+            tts_backend=_BlockingTTS(),
+            meeting_probe=lambda: meeting_flag["active"],
+        )
+        loop_rc: list[int] = []
+        loop_th = threading.Thread(
+            target=lambda: loop_rc.append(engine.run_ndjson_stdio(_cmd_iter(), out_buf)),
+        )
+        loop_th.start()
+        try:
+            cmd_queue.put(json.dumps({"cmd": "utterance", "text": "Расскажи про океан"}) + "\n")
+            assert speaking_started.wait(timeout=3.0)
+            # Cancel while speech is active and Content-Length HTTP response is already released.
+            cmd_queue.put(json.dumps({"cmd": "cancel", "cancel_id": "c-1599"}) + "\n")
+            assert speech_stopped.wait(timeout=2.0)
+
+            # Next turn with meeting preemption during speech.
+            speaking_started.clear()
+            speech_stopped.clear()
+            cmd_queue.put(json.dumps({"cmd": "utterance", "text": "Расскажи про лес"}) + "\n")
+            assert speaking_started.wait(timeout=3.0)
+            meeting_flag["active"] = True
+            assert speech_stopped.wait(timeout=2.0)
+            meeting_flag["active"] = False
+
+            # Status + fresh normal turn succeed cleanly without stale answers leaking.
+            hold_speech.clear()
+            cmd_queue.put(json.dumps({"cmd": "status"}) + "\n")
+            cmd_queue.put(json.dumps({"cmd": "utterance", "text": "Расскажи про горы"}) + "\n")
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                raw_lines = [ln for ln in out_buf.getvalue().splitlines() if ln.strip()]
+                if any(
+                    json.loads(ln).get("type") == "turn_done"
+                    and json.loads(ln).get("user_text") == "Расскажи про горы"
+                    for ln in raw_lines
+                ):
+                    break
+                time.sleep(0.05)
+            cmd_queue.put(json.dumps({"cmd": "stop"}) + "\n")
+            cmd_queue.put(None)
+            loop_th.join(timeout=5.0)
+            assert not loop_th.is_alive()
+            assert loop_rc == [0]
+
+            parsed = [json.loads(ln) for ln in out_buf.getvalue().splitlines() if ln.strip()]
+            assert not any(ev.get("type") == "error" and ev.get("error") == "RuntimeError" for ev in parsed)
+            assert any(ev.get("type") == "cancelled" and ev.get("cancel_id") == "c-1599" for ev in parsed)
+            assert any(ev.get("type") == "meeting_paused" for ev in parsed)
+            assert any(ev.get("type") == "status" for ev in parsed)
+            # Cancelled and meeting-preempted turns must never emit a completed non-interrupted turn_done.
+            for stale_prompt in ("Расскажи про океан", "Расскажи про лес"):
+                stale_done = [
+                    ev for ev in parsed
+                    if ev.get("type") == "turn_done" and ev.get("user_text") == stale_prompt
+                ]
+                assert not any(not ev.get("interrupted") and not ev.get("paused_for_meeting") for ev in stale_done)
+            fresh_done = [
+                ev for ev in parsed
+                if ev.get("type") == "turn_done" and ev.get("user_text") == "Расскажи про горы"
+            ]
+            assert len(fresh_done) == 1
+            assert fresh_done[0]["interrupted"] is False
+            assert fresh_done[0]["paused_for_meeting"] is False
+            assert fresh_done[0]["error"] == ""
+            assert fresh_done[0]["answer_text"] == "Ответ про горы."
+            assert "Ответ про горы." in spoken_texts
+        finally:
+            hold_speech.clear()
+            cmd_queue.put(json.dumps({"cmd": "stop"}) + "\n")
+            cmd_queue.put(None)
+            engine.close()
+            loop_th.join(timeout=5.0)
+            llm_eng.close()
+            eng_session.close()
+    finally:
+        chunked_release.set()
+        session.close()
+        srv.shutdown()
+        srv.server_close()
