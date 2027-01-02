@@ -89,6 +89,6 @@ macOS 应用通过 ScreenCaptureKit 捕获系统音频（macOS 15+ 同时捕获�
 
 ## 代码根与数据根分离
 
-- **代码根**：`src/`、`scripts/`、示例配置、`pyproject.toml` 与 `requirements-nemotron.lock`，由 `app/stage_code.sh` 与 `app/make_app.sh` 打包进只读 `.app`。
+- **代码根**：`src/`、`scripts/`、可选 `demo/`、示例配置、`pyproject.toml` 与 `requirements-nemotron.lock`，由 `app/stage_code.sh` 与 `app/make_app.sh` 打包进只读 `.app`，打包时跳过 `__pycache__` 目录、单独的 `.pyc` 文件及带数字后缀的临时副本。新版应用构建并验证完成前，旧版保留在原位。
 - **数据根**：`config/config.yaml`、`recordings/`、`transcripts/`、`logs/`、`models/`、`engines/`、`backups/`，由 `src/charoite_paths.py` 通过 `CHAROITE_ROOT` 显式声明（未声明退出码 `5`，远程模型被隐私策略拒绝退出码 `11`，禁止位于 `.app` 内，禁止导入期快照）。
 - **图谱物理身份与兼容锁**：图谱写入通过打开的文件描述符确定真实物理目录，`GraphAddresses` 在单次变更内统一锁定主路径与经证实的历史锁路径，避免别名导致锁分裂。

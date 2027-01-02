@@ -126,7 +126,7 @@
 
 Код и рабочие данные строго разделены, чтобы подписанный `.app`-бандл оставался read-only:
 
-- **Корень кода:** `src/`, `scripts/`, `config/config.example*.yaml`, `pyproject.toml`, `requirements-nemotron.lock`. Собирается в `Charoite.app/Contents/Resources/charoite` через `app/stage_code.sh` (вызывается из `app/make_app.sh`).
+- **Корень кода:** `src/`, `scripts/`, опционально `demo/`, `config/config.example.yaml`, `pyproject.toml`, `requirements-nemotron.lock`. Собирается в `Charoite.app/Contents/Resources/charoite` через `app/stage_code.sh` (вызывается из `app/make_app.sh`), без обхода каталогов `__pycache__`. Сборщик также пропускает отдельные файлы `.pyc` и их временные копии с числовыми суффиксами. Прежнее приложение остаётся на месте, пока новая сборка не пройдёт проверку.
 - **Корень данных:** `config/config.yaml`, `recordings/`, `transcripts/`, `logs/`, `models/`, `engines/`, `backups/`. Управляется `src/charoite_paths.py`: точки входа явно задают корень через `CHAROITE_ROOT` / `use_data_root()` и отказываются запускаться без него (код `5`, `EXIT_ROOT_UNNAMED`; код `11`, `EXIT_PRIVACY_REFUSED` при запрещённом удалённом URL модели). Корень данных внутри `.app` запрещён.
 - **Никаких снимков корня при импорте:** модули вызывают `resolve_root()` в момент работы, не кешируя `ROOT` на уровне модуля (контролируется `scripts/layout_map.py`).
 - **Дочитывание отказа при старте:** приложение (`DaemonLaunch.swift`) дочитывает stdout демона до EOF (с ограниченным потолком для дочерних процессов), прежде чем объявлять завершение, чтобы статус причины отказа никогда не терялся.
