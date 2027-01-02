@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import pathlib
@@ -178,9 +179,15 @@ def test_legacy_summary_is_adopted_only_by_the_explicit_command_and_by_the_whole
     assert ma._gen_summary(folder2, live2, mode=ma.SummaryMode.AUTO) == live_sidecar.UNKNOWN
     assert len(calls) == 1
     # явное присвоение согласованного легаси — без модели, с отметкой
+    before = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
     assert ma.adopt_summary(folder2, live2, None) == "присвоено"
+    after = datetime.datetime.now(datetime.timezone.utc)
     meta = live_sidecar.read(live2)
-    assert meta["summary_adopted"].startswith("2026") and "было" in (folder2 / "Саммари.md").read_text(encoding="utf-8")
+    stamp = meta["summary_adopted"]
+    adopted = datetime.datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+    assert stamp == adopted.strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert before <= adopted <= after
+    assert (folder2 / "Саммари.md").read_text(encoding="utf-8") == legacy
     assert ma.summary_state(folder2, live2, None) == live_sidecar.FRESH
     assert ma.adopt_summary(folder2, live2, None) == "уже с паспортом (fresh)"
     assert len(calls) == 1

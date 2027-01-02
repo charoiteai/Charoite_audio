@@ -898,9 +898,11 @@ def _declared_names(g: _GateInput) -> dict[str, str]:
     return {lrd.dist_name(d): d for d in g.declared.project.get("dependencies", [])}
 
 
+# Both importlib.metadata and its backport expose the body as Description.
+# The backport may leave get_payload() empty.
 def _check_example(g: _GateInput) -> list[dict]:
     try:
-        _readme_example(g.md.get_payload())
+        _readme_example(g.md.get("Description", ""))
     except ValueError as e:
         return [{"why": str(e)}]
     return []
@@ -909,7 +911,7 @@ def _check_example(g: _GateInput) -> list[dict]:
 def _check_description(g: _GateInput) -> list[dict]:
     path = _readme_path(g)
     text = path.read_text(encoding="utf-8") if path.is_file() else None
-    return [] if g.md.get_payload() == text else [{"path": path.name}]
+    return [] if g.md.get("Description", "") == text else [{"path": path.name}]
 
 
 def _check_used(g: _GateInput) -> list[dict]:
@@ -1282,7 +1284,7 @@ def test_the_readme_example_runs_from_the_wheel(tmp_path: pathlib.Path, wheel_pa
     поиск не бывает уверенным), и узел найден. Судим по статусу, а не по маркеру
     «⚠» в тексте: маркеры в тексте никто не разбирает."""
     md = _artifact_metadata(wheel_path, _declared().project["name"])
-    code = _readme_example(md.get_payload())
+    code = _readme_example(md.get("Description", ""))
     pkg = tmp_path / "pkg"
     with zipfile.ZipFile(wheel_path) as archive:
         archive.extractall(pkg)
