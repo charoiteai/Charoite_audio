@@ -379,6 +379,13 @@ entirely is worse than working in a crowded machine. The night also has to end
 by morning: `NIGHTLY_MAX_H` (4 hours by default) caps the whole pass — a long
 step stops between topics, and what is left is picked up the next night.
 
+If a note or folder cannot be read, the graph health report and morning
+brief flag an incomplete scan and show the error counts. Link statistics
+and the nightly comparison baseline require a complete scan. If a source
+note blocks a dossier update, check the path in the local nightly log.
+For cloud storage, download the affected folder and verify it is readable
+before the next pass.
+
 The step order exists so that the brief is ready by morning no matter what: it
 is written right away, before the heavy steps, and once more at the end on top
 of tidied cores. On Aug 13 that cost a whole morning — the graph had grown to

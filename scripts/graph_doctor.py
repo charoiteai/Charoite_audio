@@ -71,7 +71,16 @@ def inspect(root: pathlib.Path, examples: int = 0, prev_copies: int | None = Non
     запись этого графа в базе — ленте итога прошлой ночи (None — базы нет): от неё
     считаются новые сборные узлы (№611). `owner` — полное имя владельца из конфига: его узел тёзкой не
     считается. `feed` в ответе — полные списки для ленты, в отчёт доктора не идут."""
-    notes = graph_links.read_notes(root)
+    errors = graph_links.ReadErrors()
+    notes = graph_links.read_notes(root, errors=errors)
+    if errors.unreadable_files or errors.walk_errors:
+        # Missing targets make even the counts of otherwise readable links unreliable.
+        status = {"incomplete": True, "notes": len(notes),
+                  "unreadable_files": errors.unreadable_files, "walk_errors": errors.walk_errors}
+        warning = (f"чтение графа неполное. Непрочитанных файлов .md: {errors.unreadable_files}, "
+                   f"ошибок обхода каталогов: {errors.walk_errors}. Метрики не рассчитаны")
+        return {"graph": root.name, "root": str(root), **status, "warnings": [warning], "feed": status}
+
     rel = {p: p.relative_to(root).as_posix() for p in notes}
     resolver = graph_links.LinkResolver(root, notes)
     by_stem = resolver.by_stem
@@ -146,8 +155,8 @@ def inspect(root: pathlib.Path, examples: int = 0, prev_copies: int | None = Non
 
     moc = root / "_MOC.md"
     moc_linked: set[pathlib.Path] = set()
-    if moc.exists():
-        for m in LINK.finditer(moc.read_text(encoding="utf-8", errors="replace")):
+    if moc in notes:
+        for m in LINK.finditer(notes[moc]):
             t = resolver.resolve(m.group(1))
             if t is not None and t in notes:   # вложение — не заметка, не покрытие (GLM M3)
                 moc_linked.add(t)
@@ -244,7 +253,7 @@ def inspect(root: pathlib.Path, examples: int = 0, prev_copies: int | None = Non
         "broken_archive": len(broken_archive), "broken_targets": len(targets),
         "wrapped_links": wrapped, "orphans": len(orphans), "placeholders": len(placeholders),
         "dup_groups": len(groups), "dup_stubs": stubs, "dup_real": len(dup_real),
-        "near_dups": len(near_dups), "moc": moc.exists(), "moc_linked": len(moc_linked),
+        "near_dups": len(near_dups), "moc": moc in notes, "moc_linked": len(moc_linked),
         "moc_missing": len([p for p in nodes if p not in moc_linked]), "fresh_7d": fresh,
         "orphans_by_dir": dict(collections.Counter(rel[p].split("/", 1)[0] for p in orphans)),
         "not_utf8": len(not_utf8), "not_utf8_archive": len(not_utf8_archive),
@@ -360,6 +369,8 @@ def inspect(root: pathlib.Path, examples: int = 0, prev_copies: int | None = Non
 
 
 def summary(rep: dict) -> str:
+    if rep.get("incomplete"):
+        return f"{rep['graph']}: прочитано заметок {rep['notes']}\n  ⚠️ {rep['warnings'][0]}"
     lines = [f"{rep['graph']}: заметок {rep['notes']}, узлов {rep['nodes']}, ссылок {rep['links']}; "
              f"битых {rep['broken']} (актив {rep.get('broken_active', '?')} / архив {rep.get('broken_archive', '?')}; "
              f"целей {rep['broken_targets']}, с переносом {rep['wrapped_links']}); "
@@ -463,14 +474,18 @@ def main() -> int:
             if path == out:
                 return 1
             a.advance_base = False
+    updates = {}
     if a.advance_base:
-        moved = dict(base)
         for g, feed in feeds.items():
+            if feed.get("incomplete"):
+                continue
             was = (entry(base, pathlib.Path(g)) or {}).get("notes")
             if isinstance(was, int) and feed["notes"] < 0.8 * was:
                 print(f"база {g} не сдвинута: заметок {feed['notes']} против {was} прошлой ночи")
                 continue
-            moved[g] = feed
+            updates[g] = feed
+    if updates:
+        moved = {**base, **updates}
         try:
             safe_write.write_text(base_file, json.dumps({"generated": now, "graphs": moved},
                                                         ensure_ascii=False, indent=1))

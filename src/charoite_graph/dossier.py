@@ -246,11 +246,16 @@ def scan_snapshot(graph: pathlib.Path, *, schema: GraphSchema, strict: bool = Fa
             after = p.stat()
             identity = lambda st: (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
             if identity(before) != identity(after) or p.resolve(strict=True) != physical:
-                raise OSError(f"source changed during scan: {p}")
-        except OSError:
-            if strict:
-                raise
-            continue
+                raise OSError("source changed during scan")
+        except OSError as exc:
+            if not strict:
+                continue
+            if exc.filename is None:
+                # Setting filename makes OSError format strerror instead of args.
+                if exc.strerror is None:
+                    exc.strerror = str(exc)
+                exc.filename = rel.as_posix()
+            raise
         try:
             text = raw.decode("utf-8")
         except UnicodeDecodeError:
