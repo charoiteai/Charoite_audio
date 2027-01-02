@@ -10,12 +10,17 @@
 """
 from __future__ import annotations
 
+import hashlib
+import os
 import pathlib
+import stat
 from typing import Any
 
 import yaml
 
 from charoite_paths import CODE_ROOT
+
+_MAX_FINGERPRINT_BYTES = 1024 * 1024
 
 
 def load_user_or_example(root: pathlib.Path, *, code: pathlib.Path | None = None) -> Any:
@@ -58,14 +63,35 @@ def fingerprint(root: pathlib.Path, *, code: pathlib.Path | None = None) -> tupl
     читался пример, — тоже причина перечитать.
     """
     def когда(p: pathlib.Path) -> tuple | None:
-        # не только mtime: правка с сохранённым временем (`cp -p`, `touch -r`)
-        # иначе осталась бы невидимой (выход n807-out5, Haiku I1 = Sonnet M2);
-        # ctime вернуть назад нельзя — он ловит и правку той же длины на месте (выход n807-out9)
+        # Не только метаданные (mtime/ctime/size/ino): при правке той же длины
+        # на месте в пределах одного такта файловой системы (например, Linux /
+        # overlayfs с восстановленным mtime) совпадает и ctime_ns (№1569).
+        # Для обычных файлов до 1 МиБ добавляем blake2b содержимого из открытого fd.
         try:
-            st = p.stat()
+            st0 = p.stat()
         except OSError:
             return None
-        return (st.st_ctime_ns, st.st_mtime_ns, st.st_size, st.st_ino)
+        if not stat.S_ISREG(st0.st_mode):
+            return (st0.st_ctime_ns, st0.st_mtime_ns, st0.st_size, st0.st_ino, None)
+        if st0.st_size > _MAX_FINGERPRINT_BYTES:
+            return (st0.st_ctime_ns, st0.st_mtime_ns, st0.st_size, st0.st_ino, None)
+        try:
+            with p.open("rb") as f:
+                st = os.fstat(f.fileno())
+                if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_FINGERPRINT_BYTES:
+                    digest: bytes | None = None
+                else:
+                    raw = f.read(_MAX_FINGERPRINT_BYTES + 1)
+                    digest = (
+                        hashlib.blake2b(raw, digest_size=16).digest()
+                        if len(raw) <= _MAX_FINGERPRINT_BYTES
+                        else None
+                    )
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return (st0.st_ctime_ns, st0.st_mtime_ns, st0.st_size, st0.st_ino, None)
+        return (st.st_ctime_ns, st.st_mtime_ns, st.st_size, st.st_ino, digest)
 
     свой = root / "config" / "config.yaml"
     пример = (code or CODE_ROOT) / "config" / "config.example.yaml"
