@@ -151,10 +151,13 @@ review gates, and who answers for what — is documented in
   parent starts N ordinary mutators with `--shard k/N` and the same `--max` on
   the range resolved to hashes once and judges them with `merge_shards`, codes
   0/1. Parallel runs are allowed: the mutation lock is shared, and four shares on
-  one `.git` found the same survivors 3.3× faster (193 s → 59 s). SIGINT or
-  SIGTERM to the parent reaches every share, which cleans up its copy; the
-  parent prints "прервано сигналом S: N из M — продолжить: --resume <key>" and
-  exits with 128 + S.
+  one `.git` found the same survivors 3.3× faster (193 s → 59 s).
+  With `--jobs` greater than one, SIGINT or SIGTERM stops the workers.
+  The parent prints the signal and exits with 130 or 143, respectively.
+  With `--report`, it also saves the confirmed count, the remaining count,
+  known survivors and the resume key when available. If the workers have
+  yet to publish a consistent plan, the report marks progress as unknown.
+  To resume, keep the original journals and pass `--resume <key>`.
 - **Decisions live in pure functions, loops only apply them.** The live
   contour (`stt_loop`, the heartbeat loop) is a closure inside
   `daemon.main()` — no unit test reaches it, and a mutation run on 21.08 put
