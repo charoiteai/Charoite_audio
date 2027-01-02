@@ -89,6 +89,9 @@ def _graph_health(graph: pathlib.Path, max_age_h: int = 36) -> list[str]:
         return []
     if dt.datetime.now() - made > dt.timedelta(hours=max_age_h):
         return []
+    if rep.get("incomplete"):
+        warnings = rep.get("warnings") or ["чтение графа неполное"]
+        return [f"- ⚠️ отчёт {made:%d.%m %H:%M}: {w}" for w in warnings]
     out = [f"- отчёт {made:%d.%m %H:%M}: узлов {rep.get('nodes', 0)}, ссылок {rep.get('links', 0)}, "
            f"битых {rep.get('broken', 0)}, сирот {rep.get('orphans', 0)}, "
            f"меток диаризации среди Люди {rep.get('placeholders', 0)}, "

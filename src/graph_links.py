@@ -12,7 +12,9 @@
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import itertools
+import os
 import pathlib
 import re
 import unicodedata
@@ -60,17 +62,39 @@ def is_archive(rel: str) -> bool:
     return rel.replace("\\", "/").split("/", 1)[0] in ARCHIVE_DIRS
 
 
-def read_notes(root: pathlib.Path) -> dict[pathlib.Path, str]:
+@dataclass
+class ReadErrors:
+    """Optional diagnostics for readers that need a complete graph."""
+    unreadable_files: int = 0
+    walk_errors: int = 0
+
+    def count_walk_error(self, exc: OSError) -> None:
+        self.walk_errors += 1
+
+
+def _note_paths(root: pathlib.Path, errors: ReadErrors):
+    # rglob silently ignores directory access errors.
+    for top, directories, names in os.walk(root, onerror=errors.count_walk_error):
+        directories[:] = [d for d in directories if not d.startswith(".")]
+        folder = pathlib.Path(top)
+        for name in names:
+            if pathlib.PurePath(name).match("*.md"):
+                yield folder / name
+
+
+def read_notes(root: pathlib.Path, *, errors: ReadErrors | None = None) -> dict[pathlib.Path, str]:
     """Все заметки графа: путь → текст; скрытые каталоги (.obsidian, .trash,
     снимки) и нечитаемые файлы пропускаются."""
     notes: dict[pathlib.Path, str] = {}
-    for p in root.rglob("*.md"):
+    paths = root.rglob("*.md") if errors is None else _note_paths(root, errors)
+    for p in paths:
         if any(part.startswith(".") for part in p.relative_to(root).parts):
             continue
         try:
             notes[p] = p.read_text(encoding="utf-8", errors="replace")
         except OSError:
-            continue
+            if errors is not None:
+                errors.unreadable_files += 1
     return notes
 
 
