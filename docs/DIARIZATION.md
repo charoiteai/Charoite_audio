@@ -5,9 +5,7 @@
 How diarization is built today: which engines there are, where each one is
 switched on, how audio flows between them, what they promise each other, where
 the thresholds live and what is known not to work. Everything here is read off
-the code on `main`; file and function names are the source of truth. Why a
-threshold has its value and which bug it paid for is in the fix log,
-[research/diarization-log.md](research/diarization-log.md).
+the code on `main`; file and function names are the source of truth.
 
 Diarization answers one question per piece of speech: *which voice is this*.
 Who the owner is, and what a voice is called, are decided on top of it by
@@ -340,5 +338,4 @@ word-level reference, no collar:
 
 Synthetic fixture (live tracker, DER): one label per chunk 0.270, positional
 layout (`live-split`) 0.167. Live stream (`on`): the label is ready 0.8 s of
-audio after the chunk end (p50, max 1.3 s). The full chronicle of these and
-earlier numbers — [research/diarization-log.md](research/diarization-log.md).
+audio after the chunk end (p50, max 1.3 s).

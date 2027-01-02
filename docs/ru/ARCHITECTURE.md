@@ -48,7 +48,7 @@
 
 ### Решающий гейт в тени (`src/decision_gate.py`)
 
-Опциональный (`sufler.decision_gate_shadow: true`) исследовательский гейт рядом с мгновенными ответами (`⚡`). Пишет в лог только числа и метаданные вердикта (без текста разговора); оценивается через `scripts/gate_bench.py`. См. [research/decision-gate.md](../research/decision-gate.md).
+Опциональный (`sufler.decision_gate_shadow: true`) исследовательский гейт рядом с мгновенными ответами (`⚡`). Пишет в лог только числа и метаданные вердикта (без текста разговора); оценивается через `scripts/gate_bench.py`.
 
 ### Опциональный облачный слой (`src/cloud.py`, `src/privacy.py`)
 

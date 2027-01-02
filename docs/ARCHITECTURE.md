@@ -48,7 +48,7 @@ A live meeting always outranks background jobs (rebuilds, graph extraction, nigh
 
 ### Decision gate in shadow (`src/decision_gate.py`)
 
-Opt-in (`sufler.decision_gate_shadow: true`) research gate running alongside instant answers (`⚡`). It logs only numeric scores and verdict metadata (never transcript text) to evaluate when a live answer is warranted; measured with `scripts/gate_bench.py`. See [research/decision-gate.md](research/decision-gate.md).
+Opt-in (`sufler.decision_gate_shadow: true`) research gate running alongside instant answers (`⚡`). It logs only numeric scores and verdict metadata (never transcript text) to evaluate when a live answer is warranted; measured with `scripts/gate_bench.py`.
 
 ### Optional cloud layer (`src/cloud.py`, `src/privacy.py`)
 

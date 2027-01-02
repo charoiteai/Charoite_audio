@@ -2,7 +2,7 @@
 
 *[English](../DIARIZATION.md) · [Русский](../ru/DIARIZATION.md) · **中文***
 
-本文说明当前 `main` 分支上的说话人分离架构：包含哪些引擎、各自如何开启、音频如何流转、模块间契约、阈值位置与已知限制。阈值来源和实验记录见 [research/diarization-log.md](../research/diarization-log.md)。
+本文说明当前 `main` 分支上的说话人分离架构：包含哪些引擎、各自如何开启、音频如何流转、模块间契约、阈值位置与已知限制。
 
 说话人分离只回答一个问题：*这段语音属于哪个声音*。谁是机主、该给声音起什么名字由上层独立规则决定（第 5、6 节）。即使没有安装分离模型，Charoite 也能正常工作：逐字稿按声道署名（麦克风为机主，系统声道为对方）。
 
@@ -115,4 +115,4 @@ nemotron_python: ""
 .venv/bin/python scripts/diar_bench.py --wav recordings/<stamp>_blackhole.wav --engine compare
 ```
 
-在 M1 Max 上对 AMI（Mix-Headset，4 说话人，严格词级参考）的实测：生产 `diarize.diarize` DER 为 0.606 / 0.453（RTF 0.35）；Nemotron 整文件为 **0.269** / **0.277**（RTF 0.003）；Nemotron 实时流为 0.273 / 0.273（RTF 0.04）。完整记录见 [research/diarization-log.md](../research/diarization-log.md)。
+在 M1 Max 上对 AMI（Mix-Headset，4 说话人，严格词级参考）的实测：生产 `diarize.diarize` DER 为 0.606 / 0.453（RTF 0.35）；Nemotron 整文件为 **0.269** / **0.277**（RTF 0.003）；Nemotron 实时流为 0.273 / 0.273（RTF 0.04）。
